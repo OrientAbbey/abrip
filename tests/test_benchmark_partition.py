@@ -104,6 +104,12 @@ class _ApiSyntaxError404:
             ]
         )
 
+    def whoami(self):
+        return {"name": "compte_test"}
+
+    def list_datasets(self, **kwargs):
+        return [SimpleNamespace(id="compte_test/abrip-data")]
+
 
 def test_partition_absente_liste_les_partitions_reelles(monkeypatch):
     module = _module()
@@ -130,3 +136,4 @@ def test_partition_absente_liste_les_partitions_reelles(monkeypatch):
         module.main()
 
     assert "jeton_de_test" not in str(erreur.value)
+    assert "datasets visibles : compte_test/abrip-data" in str(erreur.value)

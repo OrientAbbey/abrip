@@ -111,6 +111,18 @@ def _diagnostic(api: Any, repo: str) -> str:
     racine = [chemin for chemin, _ in _entrees_chemin(api, repo, "")[:30]]
     if racine:
         messages.append(f"Racine du dataset : {', '.join(racine)}.")
+    try:
+        compte = api.whoami()["name"]
+        visibles = [
+            getattr(dataset, "id", str(dataset))
+            for dataset in api.list_datasets(author=compte, limit=20)
+        ]
+        messages.append(
+            f"Compte HF du jeton : {compte} ; datasets visibles : "
+            f"{', '.join(visibles) if visibles else 'aucun'}."
+        )
+    except Exception:
+        pass
     return " ".join(messages)
 
 
