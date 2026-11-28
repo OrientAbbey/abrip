@@ -21,6 +21,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _COLLECTEUR = re.compile(r"[A-Za-z0-9._-]+")
@@ -57,6 +58,30 @@ def _fichiers_partition(fichiers: list[tuple[str, int]], prefixe: str) -> list[t
     return sorted(retenus)
 
 
+def _lister_chemin(api: Any, repo: str, chemin: str) -> list[str]:
+    """Noms immédiats sous `chemin`, sans jamais afficher le jeton."""
+    try:
+        entrees = list(
+            api.list_repo_tree(repo_id=repo, repo_type="dataset", path=chemin, recursive=False)
+        )
+    except Exception:
+        return []
+    return sorted(PurePosixPath(item.path).name for item in entrees if getattr(item, "path", None))
+
+
+def _partitions_disponibles(api: Any, repo: str) -> list[str]:
+    """Dates/collecteurs présents, pour guider le choix d'une partition réelle."""
+    dates = [
+        nom for nom in _lister_chemin(api, repo, "curated/bgp_elements/") if nom.startswith("date=")
+    ]
+    partitions = []
+    for jour in dates:
+        for collecteur in _lister_chemin(api, repo, f"curated/bgp_elements/{jour}/"):
+            if collecteur.startswith("collector="):
+                partitions.append(f"{jour}/{collecteur}")
+    return partitions
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="identifiant du dataset Hugging Face")
@@ -86,17 +111,28 @@ def main() -> None:
     prefixe = f"curated/bgp_elements/date={jour}/collector={collecteur}/"
     api = HfApi(token=token)
     try:
-        arbre = api.list_repo_tree(
-            repo_id=args.repo, repo_type="dataset", path_in_repo=prefixe, recursive=True
+        entrees = list(
+            api.list_repo_tree(
+                repo_id=args.repo, repo_type="dataset", path_in_repo=prefixe, recursive=True
+            )
         )
-    except Exception as exc:  # erreur réseau ou dépôt inaccessible : message sans jeton
-        raise SystemExit(f"Impossible de lister {args.repo}/{prefixe} : {exc}") from exc
+    except Exception as exc:  # erreur réseau ou chemin absent : message sans jeton
+        disponibles = _partitions_disponibles(api, args.repo)
+        raise SystemExit(
+            f"Partition introuvable dans {args.repo}/{prefixe}. "
+            + (f"Disponibles : {', '.join(disponibles)}. " if disponibles else "")
+            + f"Détail : {exc}"
+        ) from exc
 
     fichiers = _fichiers_partition(
-        [(item.path, int(getattr(item, "size", 0) or 0)) for item in arbre], prefixe
+        [(item.path, int(getattr(item, "size", 0) or 0)) for item in entrees], prefixe
     )
     if not fichiers:
-        raise SystemExit(f"Aucun Parquet dans {args.repo}/{prefixe}")
+        disponibles = _partitions_disponibles(api, args.repo)
+        raise SystemExit(
+            f"Aucun Parquet dans {args.repo}/{prefixe}. "
+            + (f"Disponibles : {', '.join(disponibles)}." if disponibles else "")
+        )
 
     total = sum(taille for _, taille in fichiers)
     limite = int(args.max_gib * 1024**3)

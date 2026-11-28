@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,3 +64,52 @@ def test_collecteurs_valides(valeur):
 def test_collecteurs_invalides(valeur):
     with pytest.raises(SystemExit):
         _module()._valider_collecteur(valeur)
+
+
+class _ApiSyntaxError404:
+    """HfApi minimal : la date demandée est absente, une autre existe."""
+
+    def __init__(self, token=None):
+        self.token = token
+
+    def list_repo_tree(self, **kwargs):
+        chemin = kwargs.get("path") or kwargs.get("path_in_repo") or ""
+        if "date=2026-11-21" in chemin:
+
+            def absent():
+                raise RuntimeError("Entry Not Found")
+                yield  # pragma: no cover
+
+            return absent()
+        if chemin == "curated/bgp_elements/":
+            return iter([SimpleNamespace(path="curated/bgp_elements/date=2026-11-20")])
+        if chemin.startswith("curated/bgp_elements/date=2026-11-20"):
+            return iter([SimpleNamespace(path=f"{chemin}collector=rrc19", size=1024)])
+        return iter([])
+
+
+def test_partition_absente_liste_les_partitions_reelles(monkeypatch):
+    module = _module()
+    faux_hub = SimpleNamespace(HfApi=_ApiSyntaxError404, hf_hub_download=lambda **kwargs: None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", faux_hub)
+    monkeypatch.setenv("HF_TOKEN", "jeton_de_test")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "telecharger_partition_hf.py",
+            "--repo",
+            "compte/dataset",
+            "--date",
+            "2026-11-21",
+            "--collector",
+            "rrc19",
+            "--destination",
+            "destination",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match=r"date=2026-11-20/collector=rrc19") as erreur:
+        module.main()
+
+    assert "jeton_de_test" not in str(erreur.value)
