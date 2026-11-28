@@ -228,7 +228,9 @@ Sur le dataset Hugging Face privé, deux chemins :
   (`.github/workflows/benchmark-sort.yml`), disponible uniquement sur `main`.
   Il télécharge une seule partition (`date` + `collecteur`) via
   `scripts/bench/telecharger_partition_hf.py`, qui liste d'abord les fichiers,
-  refuse tout chemin hors partition ou au-delà de `max_input_gib` (plafond 2 Gio).
+  refuse tout chemin hors partition ou au-delà de `max_input_gib` (plafond 2 Gio)
+  et, si la date/collecteur demandé est absent, liste les partitions réellement
+  disponibles dans le message d'erreur (sans exposer le jeton).
   Avant tout téléchargement, `scripts/bench/valider_benchmark.py` vérifie la date,
   le collecteur et borne les paramètres (threads 1–8, échantillon 1–100,
   répétitions 1–10, mémoire 512 Mio–8 Gio, spill ≤ 3 Gio) ; le workflow vérifie
