@@ -11,7 +11,9 @@ variantes sur une partition locale :
 Chaque variante est lancée dans un processus isolé. Le rapport donne la durée,
 le pic mémoire, le pic de fichiers temporaires, et vérifie que le contenu de
 sortie est identique à l'entrée (nombre de lignes et empreinte de toutes les
-colonnes, indépendamment de l'ordre).
+colonnes, indépendamment de l'ordre). Il compare aussi les lectures « fiche
+préfixe » sur un échantillon déterministe de préfixes réels, baseline non triée
+puis variantes triées.
 
 Exemple :
 
@@ -26,6 +28,7 @@ comparé les résultats sur une vraie partition représentative.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -36,7 +39,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import zlib
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -244,34 +246,36 @@ def _echantillon_prefixes(source: str, taille: int) -> list[str]:
     try:
         lignes = con.execute(
             f"""
-            SELECT DISTINCT prefix
-            FROM {source}
-            USING SAMPLE reservoir({taille * 20} ROWS) REPEATABLE(42)
+            SELECT prefix
+            FROM (SELECT DISTINCT prefix FROM {source})
+            USING SAMPLE reservoir({taille} ROWS) REPEATABLE(42)
             """
         ).fetchall()
     finally:
         con.close()
-    prefixes = sorted(str(ligne[0]) for ligne in lignes if ligne[0] is not None)
+    prefixes = [str(ligne[0]) for ligne in lignes if ligne[0] is not None]
     if not prefixes:
         raise SystemExit("La partition ne contient aucun préfixe exploitable.")
     return prefixes[:taille]
 
 
-def _lire_prefixe(con: Any, source: str, prefixe: str) -> tuple[list[tuple], tuple | None]:
+def _lire_prefixe(con: Any, source: str, prefixe: str) -> tuple[list[tuple], list[tuple]]:
     """Requêtes de la fiche préfixe, limitées aux colonnes de `bgp_elements`."""
     origines = con.execute(
         f"""SELECT origin_asn, count(*) AS announcements, min(ts) AS first_seen,
                    max(ts) AS last_seen, count(DISTINCT peer_asn) AS peers
             FROM {source}
             WHERE prefix = ? AND elem_type = 'A' AND origin_asn IS NOT NULL
-            GROUP BY 1 ORDER BY origin_asn""",
+            GROUP BY 1 ORDER BY announcements DESC, origin_asn""",
         [prefixe],
     ).fetchall()
     chemins = con.execute(
-        f"""SELECT count(*) AS observations, count(DISTINCT peer_asn) AS peers
-            FROM {source} WHERE prefix = ? AND elem_type = 'A'""",
+        f"""SELECT list_aggregate(as_path_dedup, 'string_agg', ' ') AS as_path,
+                   count(*) AS observations, count(DISTINCT peer_asn) AS peers
+            FROM {source} WHERE prefix = ? AND elem_type = 'A'
+            GROUP BY 1 ORDER BY observations DESC, as_path LIMIT 15""",
         [prefixe],
-    ).fetchone()
+    ).fetchall()
     return origines, chemins
 
 
@@ -296,19 +300,29 @@ def _lectures_prefixes(
         for prefixe in prefixes:
             _lire_prefixe(con, source, prefixe)
         mesures: list[float] = []
-        empreinte = 0
-        for _ in range(repetitions):
+        empreinteurs = [hashlib.sha256() for _ in range(repetitions)]
+        for empreinteur in empreinteurs:
             for prefixe in prefixes:
                 debut = time.perf_counter()
                 resultat = _lire_prefixe(con, source, prefixe)
                 mesures.append((time.perf_counter() - debut) * 1000)
-                empreinte ^= zlib.crc32(repr((prefixe, resultat)).encode("utf-8"))
+                empreinteur.update(repr((prefixe, resultat)).encode("utf-8"))
+                empreinteur.update(b"\0")
+        empreinte = int.from_bytes(empreinteurs[0].digest()[:8], "big")
+        if any(
+            empreinteur.digest() != empreinteurs[0].digest() for empreinteur in empreinteurs[1:]
+        ):
+            raise SystemExit("Les résultats des lectures varient d'une répétition à l'autre.")
     finally:
         con.close()
     if attendu is not None and empreinte != attendu:
         raise SystemExit("Les requêtes de lecture ne renvoient pas les mêmes résultats.")
     mediane = statistics.median(mesures)
-    p95 = statistics.quantiles(mesures, n=20)[18] if len(mesures) >= 20 else max(mesures)
+    p95 = (
+        statistics.quantiles(mesures, n=20, method="inclusive")[18]
+        if len(mesures) >= 2
+        else max(mesures)
+    )
     return round(mediane, 2), round(p95, 2), empreinte
 
 
@@ -399,12 +413,12 @@ def _variante_polars(
 
 
 def _valider_reglages(args: argparse.Namespace) -> None:
-    if args.threads < 1:
-        raise SystemExit("--threads doit être supérieur ou égal à 1")
-    if args.query_samples < 1:
-        raise SystemExit("--query-samples doit être supérieur ou égal à 1")
-    if args.query_repeats < 1:
-        raise SystemExit("--query-repeats doit être supérieur ou égal à 1")
+    if not 1 <= args.threads <= 8:
+        raise SystemExit("--threads doit être compris entre 1 et 8")
+    if not 1 <= args.query_samples <= 100:
+        raise SystemExit("--query-samples doit être compris entre 1 et 100")
+    if not 1 <= args.query_repeats <= 10:
+        raise SystemExit("--query-repeats doit être compris entre 1 et 10")
     motif = r"\d+(?:\.\d+)?(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)"
     for option, valeur in (
         ("--memory-limit", args.memory_limit),
@@ -572,6 +586,8 @@ def main() -> None:
                 empreinte_lecture,
             )
         )
+        if args.delete_outputs:
+            _nettoyer_sortie(*sorties[0])
         resultats.append(
             _variante_duckdb(
                 str(entree),
@@ -590,6 +606,8 @@ def main() -> None:
                 empreinte_lecture,
             )
         )
+        if args.delete_outputs:
+            _nettoyer_sortie(*sorties[1])
         resultats.append(
             _variante_polars(
                 str(entree),
@@ -604,6 +622,8 @@ def main() -> None:
                 empreinte_lecture,
             )
         )
+        if args.delete_outputs:
+            _nettoyer_sortie(*sorties[2])
         _imprimer_resultats(resultats, baseline_ms, baseline_p95_ms)
         if not all(resultat.conforme for resultat in resultats):
             raise SystemExit("Une sortie ne contient pas le même contenu que l'entrée.")
@@ -617,9 +637,6 @@ def main() -> None:
                 args.query_repeats,
                 ordre,
             )
-        if args.delete_outputs:
-            for destination, spill in sorties:
-                _nettoyer_sortie(destination, spill)
     finally:
         if not args.out_dir:
             shutil.rmtree(dossier_temporaire, ignore_errors=True)

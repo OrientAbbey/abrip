@@ -188,7 +188,8 @@ curation par collecteur si elle reste le goulot.
 partition locale :
 
 1. DuckDB référence (`threads=1`, `memory_limit=1GB`) ;
-2. DuckDB réglé (`threads=4`, `memory_limit=4GB`, `max_temp_directory_size=10GiB`) ;
+2. DuckDB réglé (`threads=4`, `memory_limit=4GB`, `max_temp_directory_size` de
+   10GiB en local et plafonné à 3GiB par le workflow) ;
 3. Polars avec moteur streaming (`scan_parquet().sort(...).sink_parquet()`).
 
 Pour chacune : durée isolée, pic RAM du processus, pic des fichiers DuckDB
@@ -213,10 +214,10 @@ l'autre.
         --report-json .data/bench/benchmark.json --delete-outputs
 
 `--report-json` écrit un rapport lisible par machine (environnement, entrée,
-baseline, variantes et écarts) ; `--delete-outputs` supprime les Parquet de
-sortie après mesure, ce qui évite de saturer le disque d'un runner. Les sorties
-ne doivent jamais être placées dans le dossier d'entrée ; sans `--out-dir`, le
-script nettoie son dossier de travail à la fin.
+baseline, variantes et écarts) ; `--delete-outputs` supprime chaque Parquet de
+sortie juste après sa mesure, ce qui évite de garder plusieurs variantes sur le
+disque d'un runner. Les sorties ne doivent jamais être placées dans le dossier
+d'entrée ; sans `--out-dir`, le script nettoie son dossier de travail à la fin.
 
 Sur le dataset Hugging Face privé, deux chemins :
 
@@ -227,9 +228,12 @@ Sur le dataset Hugging Face privé, deux chemins :
   (`.github/workflows/benchmark-sort.yml`), disponible uniquement sur `main`.
   Il télécharge une seule partition (`date` + `collecteur`) via
   `scripts/bench/telecharger_partition_hf.py`, qui liste d'abord les fichiers,
-  refuse tout chemin hors partition ou au-delà de `max_input_gib`, puis appelle
-  `hf_hub_download`. Le workflow vérifie l'espace disque, lance le benchmark
-  avec `--delete-outputs`, publie le tableau dans le résumé du run et ne
+  refuse tout chemin hors partition ou au-delà de `max_input_gib` (plafond 2 Gio).
+  Avant tout téléchargement, `scripts/bench/valider_benchmark.py` vérifie la date,
+  le collecteur et borne les paramètres (threads 1–8, échantillon 1–100,
+  répétitions 1–10, mémoire 512 Mio–8 Gio, spill ≤ 3 Gio) ; le workflow vérifie
+  aussi l'espace disque. Le script supprime chaque sortie immédiatement après
+  l'avoir mesurée ; le workflow publie le tableau dans le résumé du run et ne
   conserve en artefact (30 jours) que `benchmark.json` et `benchmark.md` —
   jamais la partition privée. Le tri du pipeline reste désactivé dans ce
   workflow (`ABRIP_ETL__SORT_PARTITIONS=false`).

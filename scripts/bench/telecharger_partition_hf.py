@@ -51,6 +51,8 @@ def _fichiers_partition(fichiers: list[tuple[str, int]], prefixe: str) -> list[t
             continue
         if pur.suffix != ".parquet":
             continue
+        if any(part.startswith(".") for part in pur.parts):
+            continue
         retenus.append((chemin, taille))
     return sorted(retenus)
 
@@ -65,17 +67,19 @@ def main() -> None:
         "--max-gib",
         type=float,
         default=2.0,
-        help="taille cumulée maximale des Parquet téléchargés (2 Gio par défaut)",
+        help="taille cumulée maximale des Parquet téléchargés (2 Gio par défaut, 2 Gio au plus)",
     )
     args = parser.parse_args()
 
     jour = _valider_date(args.date)
     collecteur = _valider_collecteur(args.collector)
-    if args.max_gib <= 0:
-        parser.error("--max-gib doit être strictement positif")
+    if not 0 < args.max_gib <= 2:
+        parser.error("--max-gib doit être supérieur à 0 et inférieur ou égal à 2 Gio")
     token = os.environ.get("HF_TOKEN")
     if not token:
         parser.error("HF_TOKEN doit être défini")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
+        parser.error("--repo doit être un identifiant dataset Hugging Face owner/name")
 
     from huggingface_hub import HfApi, hf_hub_download
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import subprocess
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 
 import duckdb
+import pytest
 
 RACINE = Path(__file__).resolve().parents[1]
 SCRIPT = RACINE / "scripts" / "bench" / "benchmark_sort.py"
@@ -33,9 +35,10 @@ def _ecrire_partition(path: Path) -> None:
                        TIMESTAMP '2026-11-20 00:00:00' AS ts,
                        37100 AS peer_asn,
                        37100 AS origin_asn,
-                       'A' AS elem_type
+                       'A' AS elem_type,
+                       [37100, 174]::INTEGER[] AS as_path_dedup
                 UNION ALL
-                SELECT '197.0.0.0/24', TIMESTAMP '2026-11-21 00:00:00', 174, 174, 'A'
+                SELECT '197.0.0.0/24', TIMESTAMP '2026-11-21 00:00:00', 174, 174, 'A', [174, 6453]::INTEGER[]
             ) TO ? (FORMAT PARQUET)""",
             [str(path / "part-00000.parquet")],
         )
@@ -152,3 +155,63 @@ def test_suppression_des_sorties_apres_mesure(tmp_path):
     assert resultat.returncode == 0, resultat.stdout + resultat.stderr
     assert not list(sorties.glob("*.parquet"))
     assert not list(sorties.glob("spill-*"))
+
+
+def _reglages(**valeurs):
+    defauts = {
+        "threads": 4,
+        "query_samples": 20,
+        "query_repeats": 3,
+        "memory_limit": "4GB",
+        "max_temp_size": "3GiB",
+    }
+    defauts.update(valeurs)
+    return argparse.Namespace(**defauts)
+
+
+def test_reglages_du_benchmark_bornees():
+    module = _module_benchmark()
+    module._valider_reglages(_reglages())
+
+    for invalide in (
+        _reglages(threads=0),
+        _reglages(threads=9),
+        _reglages(query_samples=0),
+        _reglages(query_samples=101),
+        _reglages(query_repeats=0),
+        _reglages(query_repeats=11),
+        _reglages(memory_limit="4 Go"),
+        _reglages(max_temp_size="3G"),
+    ):
+        with pytest.raises(SystemExit):
+            module._valider_reglages(invalide)
+
+
+def test_echantillon_de_prefixes_deterministe_et_sans_doublon(tmp_path):
+    module = _module_benchmark()
+    entree = tmp_path / "entree"
+    entree.mkdir()
+    con = duckdb.connect()
+    try:
+        con.execute(
+            """COPY (
+                SELECT '10.0.' || i || '.0/24' AS prefix,
+                       TIMESTAMP '2026-11-20 00:00:00' AS ts,
+                       37100 AS peer_asn,
+                       37100 AS origin_asn,
+                       'A' AS elem_type,
+                       [37100, 174]::INTEGER[] AS as_path_dedup
+                FROM range(50) r(i)
+            ) TO ? (FORMAT PARQUET)""",
+            [str(entree / "part-00000.parquet")],
+        )
+    finally:
+        con.close()
+    source = module._source_sql(str(entree))
+
+    premier = module._echantillon_prefixes(source, 5)
+    second = module._echantillon_prefixes(source, 5)
+
+    assert premier == second
+    assert len(premier) == len(set(premier)) == 5
+    assert all(prefixe.startswith("10.0.") for prefixe in premier)

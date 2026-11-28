@@ -26,8 +26,10 @@ def test_filtre_les_parquet_de_la_partition_et_refuse_les_traversées():
     module = _module()
     fichiers = [
         (f"{PREFIXE}part-00001.parquet", 10),
-        (f"{PREFIXE}part-00000.parquet", 20),
+        ("curated/bgp_elements/date=2026-11-21/collector=rrc19/part-00000.parquet", 20),
         (f"{PREFIXE}notes.txt", 5),
+        (f"{PREFIXE}.gitattributes", 1),
+        (f"{PREFIXE}.cache/part-00002.parquet", 2),
         ("curated/bgp_elements/date=2026-11-20/collector=rrc19/part-00000.parquet", 30),
         ("curated/bgp_elements/date=2026-11-21/collector=rrc19/../secret.parquet", 40),
         ("/etc/passwd", 50),

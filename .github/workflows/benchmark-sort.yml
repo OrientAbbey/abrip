@@ -29,12 +29,12 @@ on:
         default: "4GB"
         type: string
       max_temp_size:
-        description: "Espace temporaire DuckDB maximal (ex. 10GiB)"
+        description: "Espace temporaire DuckDB maximal (plafond 3GiB)"
         required: true
-        default: "10GiB"
+        default: "3GiB"
         type: string
       max_input_gib:
-        description: "Taille maximale de la partition téléchargée (Gio)"
+        description: "Taille maximale de la partition téléchargée, plafonnée à 2 Gio"
         required: true
         default: "2"
         type: string
@@ -59,7 +59,7 @@ permissions:
 jobs:
   benchmark:
     # Seule la branche principale peut lire le jeton du dataset privé.
-    if: github.ref == 'refs/heads/main'
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -84,10 +84,18 @@ jobs:
         run: |
           DISPONIBLE=$(df -Pk / | awk 'NR==2 {print $4}')
           echo "Espace disponible : $((DISPONIBLE / 1024 / 1024)) Gio"
-          if [ "$DISPONIBLE" -lt $((8 * 1024 * 1024)) ]; then
-            echo "Moins de 8 Gio libres : benchmark annulé."
+          if [ "$DISPONIBLE" -lt $((10 * 1024 * 1024)) ]; then
+            echo "Moins de 10 Gio libres : benchmark annulé."
             exit 1
           fi
+
+      - name: Valider la taille et les limites du benchmark
+        run: |
+          uv run --locked python scripts/bench/valider_benchmark.py \
+            --day "$JOUR" --collector "$COLLECTEUR" --threads "$THREADS" \
+            --memory-limit "$MEMORY_LIMIT" --max-temp-size "$MAX_TEMP_SIZE" \
+            --max-input-gib "$MAX_INPUT_GIB" \
+            --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS"
 
       - name: Télécharger une partition du dataset privé
         env:
