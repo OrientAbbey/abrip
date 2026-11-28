@@ -58,28 +58,60 @@ def _fichiers_partition(fichiers: list[tuple[str, int]], prefixe: str) -> list[t
     return sorted(retenus)
 
 
-def _lister_chemin(api: Any, repo: str, chemin: str) -> list[str]:
-    """Noms immédiats sous `chemin`, sans jamais afficher le jeton."""
+def _entrees_chemin(api: Any, repo: str, chemin: str) -> list[tuple[str, str]]:
+    """Entrées immédiates sous `chemin`, sans jamais afficher le jeton."""
     try:
         entrees = list(
             api.list_repo_tree(repo_id=repo, repo_type="dataset", path=chemin, recursive=False)
         )
     except Exception:
         return []
-    return sorted(PurePosixPath(item.path).name for item in entrees if getattr(item, "path", None))
+    return [
+        (item.path, str(getattr(item, "type", "") or ""))
+        for item in entrees
+        if getattr(item, "path", None)
+    ]
+
+
+def _lister_chemin(api: Any, repo: str, chemin: str) -> list[str]:
+    """Noms immédiats sous `chemin`."""
+    return sorted(
+        PurePosixPath(chemin_entree).name for chemin_entree, _ in _entrees_chemin(api, repo, chemin)
+    )
 
 
 def _partitions_disponibles(api: Any, repo: str) -> list[str]:
-    """Dates/collecteurs présents, pour guider le choix d'une partition réelle."""
-    dates = [
-        nom for nom in _lister_chemin(api, repo, "curated/bgp_elements/") if nom.startswith("date=")
-    ]
-    partitions = []
-    for jour in dates:
-        for collecteur in _lister_chemin(api, repo, f"curated/bgp_elements/{jour}/"):
-            if collecteur.startswith("collector="):
-                partitions.append(f"{jour}/{collecteur}")
-    return partitions
+    """Jusqu'à 40 partitions date/collecteur trouvées dans l'arbre du dataset."""
+    partitions: set[str] = set()
+    a_visiter = [""]
+    visites = 0
+    while a_visiter and visites < 80 and len(partitions) < 40:
+        chemin = a_visiter.pop(0)
+        visites += 1
+        for sous_chemin, type_entree in _entrees_chemin(api, repo, chemin):
+            if sous_chemin.endswith(".parquet"):
+                parties = [
+                    partie
+                    for partie in PurePosixPath(sous_chemin).parts
+                    if partie.startswith("date=") or partie.startswith("collector=")
+                ]
+                if parties:
+                    partitions.add("/".join(parties))
+            elif type_entree == "directory" and len(a_visiter) < 200:
+                a_visiter.append(sous_chemin.rstrip("/") + "/")
+    return sorted(partitions)
+
+
+def _diagnostic(api: Any, repo: str) -> str:
+    """Aide au choix d'une partition, sans exposer le jeton ni les données."""
+    messages = []
+    disponibles = _partitions_disponibles(api, repo)
+    if disponibles:
+        messages.append(f"Disponibles : {', '.join(disponibles)}.")
+    racine = [chemin for chemin, _ in _entrees_chemin(api, repo, "")[:30]]
+    if racine:
+        messages.append(f"Racine du dataset : {', '.join(racine)}.")
+    return " ".join(messages)
 
 
 def main() -> None:
@@ -117,22 +149,16 @@ def main() -> None:
             )
         )
     except Exception as exc:  # erreur réseau ou chemin absent : message sans jeton
-        disponibles = _partitions_disponibles(api, args.repo)
         raise SystemExit(
             f"Partition introuvable dans {args.repo}/{prefixe}. "
-            + (f"Disponibles : {', '.join(disponibles)}. " if disponibles else "")
-            + f"Détail : {exc}"
+            f"{_diagnostic(api, args.repo)} Détail : {exc}"
         ) from exc
 
     fichiers = _fichiers_partition(
         [(item.path, int(getattr(item, "size", 0) or 0)) for item in entrees], prefixe
     )
     if not fichiers:
-        disponibles = _partitions_disponibles(api, args.repo)
-        raise SystemExit(
-            f"Aucun Parquet dans {args.repo}/{prefixe}. "
-            + (f"Disponibles : {', '.join(disponibles)}." if disponibles else "")
-        )
+        raise SystemExit(f"Aucun Parquet dans {args.repo}/{prefixe}. {_diagnostic(api, args.repo)}")
 
     total = sum(taille for _, taille in fichiers)
     limite = int(args.max_gib * 1024**3)
