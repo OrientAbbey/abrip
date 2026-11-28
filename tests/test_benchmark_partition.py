@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -69,6 +70,21 @@ def test_collecteurs_invalides(valeur):
 class _ApiSyntaxError404:
     """HfApi minimal : la date demandée est absente, une autre existe."""
 
+    ARBRE: ClassVar[dict[str, list[tuple[str, str]]]] = {
+        "": [("README.md", "file"), ("curated", "directory")],
+        "curated/": [("curated/bgp_elements", "directory")],
+        "curated/bgp_elements/": [("curated/bgp_elements/date=2026-11-20", "directory")],
+        "curated/bgp_elements/date=2026-11-20/": [
+            ("curated/bgp_elements/date=2026-11-20/collector=rrc19", "directory")
+        ],
+        "curated/bgp_elements/date=2026-11-20/collector=rrc19/": [
+            (
+                "curated/bgp_elements/date=2026-11-20/collector=rrc19/part-00000.parquet",
+                "file",
+            )
+        ],
+    }
+
     def __init__(self, token=None):
         self.token = token
 
@@ -81,11 +97,12 @@ class _ApiSyntaxError404:
                 yield  # pragma: no cover
 
             return absent()
-        if chemin == "curated/bgp_elements/":
-            return iter([SimpleNamespace(path="curated/bgp_elements/date=2026-11-20")])
-        if chemin.startswith("curated/bgp_elements/date=2026-11-20"):
-            return iter([SimpleNamespace(path=f"{chemin}collector=rrc19", size=1024)])
-        return iter([])
+        return iter(
+            [
+                SimpleNamespace(path=chemin_entree, type=type_entree, size=1024)
+                for chemin_entree, type_entree in self.ARBRE.get(chemin, [])
+            ]
+        )
 
 
 def test_partition_absente_liste_les_partitions_reelles(monkeypatch):
