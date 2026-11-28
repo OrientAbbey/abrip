@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -30,9 +31,11 @@ def _ecrire_partition(path: Path) -> None:
             """COPY (
                 SELECT '197.1.0.0/24' AS prefix,
                        TIMESTAMP '2026-11-20 00:00:00' AS ts,
-                       37100 AS peer_asn
+                       37100 AS peer_asn,
+                       37100 AS origin_asn,
+                       'A' AS elem_type
                 UNION ALL
-                SELECT '197.0.0.0/24', TIMESTAMP '2026-11-21 00:00:00', 174
+                SELECT '197.0.0.0/24', TIMESTAMP '2026-11-21 00:00:00', 174, 174, 'A'
             ) TO ? (FORMAT PARQUET)""",
             [str(path / "part-00000.parquet")],
         )
@@ -68,6 +71,7 @@ def test_benchmark_complet_sur_une_partition_locale(tmp_path):
     entree = tmp_path / "entree"
     _ecrire_partition(entree)
     sorties = tmp_path / "sorties"
+    rapport = tmp_path / "rapport.json"
 
     resultat = subprocess.run(
         [
@@ -83,6 +87,12 @@ def test_benchmark_complet_sur_une_partition_locale(tmp_path):
             "1GB",
             "--max-temp-size",
             "1GiB",
+            "--query-samples",
+            "2",
+            "--query-repeats",
+            "2",
+            "--report-json",
+            str(rapport),
         ],
         capture_output=True,
         text=True,
@@ -94,9 +104,51 @@ def test_benchmark_complet_sur_une_partition_locale(tmp_path):
     assert "DuckDB référence" in resultat.stdout
     assert "DuckDB réglé" in resultat.stdout
     assert "Polars streaming" in resultat.stdout
+    assert "Entrée non triée" in resultat.stdout
+    assert "lecture préfixe médiane (ms)" in resultat.stdout
     assert resultat.stdout.count("| oui |") == 3
     assert sorted(p.name for p in sorties.glob("*.parquet")) == [
         "duckdb-reference.parquet",
         "duckdb-regle.parquet",
         "polars-streaming.parquet",
     ]
+    mesures = json.loads(rapport.read_text(encoding="utf-8"))
+    assert mesures["lecture_prefixe"]["prefixes"] == 2
+    assert len(mesures["variantes"]) == 3
+    assert all(variante["conforme"] for variante in mesures["variantes"])
+
+
+def test_suppression_des_sorties_apres_mesure(tmp_path):
+    entree = tmp_path / "entree"
+    _ecrire_partition(entree)
+    sorties = tmp_path / "sorties"
+
+    resultat = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--input",
+            str(entree),
+            "--out-dir",
+            str(sorties),
+            "--threads",
+            "2",
+            "--memory-limit",
+            "1GB",
+            "--max-temp-size",
+            "1GiB",
+            "--query-samples",
+            "1",
+            "--query-repeats",
+            "1",
+            "--delete-outputs",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert resultat.returncode == 0, resultat.stdout + resultat.stderr
+    assert not list(sorties.glob("*.parquet"))
+    assert not list(sorties.glob("spill-*"))

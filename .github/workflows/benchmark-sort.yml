@@ -1,0 +1,141 @@
+name: Benchmark tri (manuel)
+
+# Compare DuckDB et Polars sur une vraie partition du dataset privé, sans
+# exécuter quoi que ce soit sur une machine locale. Le workflow ne fait que
+# produire des mesures : il ne réactive jamais le tri dans le pipeline.
+#
+# À déclencher depuis `main` après fusion : le jeton HF n'est exposé qu'à des
+# branches protégées.
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Jour de la partition (AAAA-MM-JJ)"
+        required: true
+        type: string
+      collector:
+        description: "Collecteur (ex. rrc19)"
+        required: true
+        default: "rrc19"
+        type: string
+      threads:
+        description: "Threads DuckDB réglé et Polars"
+        required: true
+        default: "4"
+        type: string
+      memory_limit:
+        description: "Limite mémoire DuckDB réglé (ex. 4GB)"
+        required: true
+        default: "4GB"
+        type: string
+      max_temp_size:
+        description: "Espace temporaire DuckDB maximal (ex. 10GiB)"
+        required: true
+        default: "10GiB"
+        type: string
+      max_input_gib:
+        description: "Taille maximale de la partition téléchargée (Gio)"
+        required: true
+        default: "2"
+        type: string
+      query_samples:
+        description: "Préfixes réels utilisés pour mesurer les fiches"
+        required: true
+        default: "20"
+        type: string
+      query_repeats:
+        description: "Passages sur l'échantillon de préfixes"
+        required: true
+        default: "3"
+        type: string
+
+concurrency:
+  group: benchmark-tri
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    # Seule la branche principale peut lire le jeton du dataset privé.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      ABRIP_ETL__SORT_PARTITIONS: "false"
+      JOUR: ${{ inputs.day }}
+      COLLECTEUR: ${{ inputs.collector }}
+      THREADS: ${{ inputs.threads }}
+      MEMORY_LIMIT: ${{ inputs.memory_limit }}
+      MAX_TEMP_SIZE: ${{ inputs.max_temp_size }}
+      MAX_INPUT_GIB: ${{ inputs.max_input_gib }}
+      QUERY_SAMPLES: ${{ inputs.query_samples }}
+      QUERY_REPEATS: ${{ inputs.query_repeats }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Installer le projet depuis le verrou
+        run: uv sync --locked
+
+      - name: Vérifier la place disque
+        run: |
+          DISPONIBLE=$(df -Pk / | awk 'NR==2 {print $4}')
+          echo "Espace disponible : $((DISPONIBLE / 1024 / 1024)) Gio"
+          if [ "$DISPONIBLE" -lt $((8 * 1024 * 1024)) ]; then
+            echo "Moins de 8 Gio libres : benchmark annulé."
+            exit 1
+          fi
+
+      - name: Télécharger une partition du dataset privé
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --with huggingface_hub python scripts/bench/telecharger_partition_hf.py \
+            --repo "$HF_DATASET_REPO" --date "$JOUR" --collector "$COLLECTEUR" \
+            --destination "$RUNNER_TEMP/partition" --max-gib "$MAX_INPUT_GIB"
+
+      - name: Mesurer le tri et les lectures
+        run: |
+          set -o pipefail
+          PARTITION="$RUNNER_TEMP/partition/curated/bgp_elements/date=$JOUR/collector=$COLLECTEUR"
+          uv run --locked python scripts/bench/benchmark_sort.py \
+            --input "$PARTITION" \
+            --out-dir "$RUNNER_TEMP/bench-sorties" \
+            --threads "$THREADS" --memory-limit "$MEMORY_LIMIT" \
+            --max-temp-size "$MAX_TEMP_SIZE" \
+            --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS" \
+            --report-json "$RUNNER_TEMP/benchmark.json" \
+            --delete-outputs | tee "$RUNNER_TEMP/benchmark.md"
+
+      - name: Publier le rapport dans le résumé du run
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/benchmark.md" ]; then
+            {
+              echo "## Benchmark tri — $JOUR / $COLLECTEUR"
+              echo ""
+              echo "> Mesures locales sur le runner, cache chaud. Le tri cloud reste"
+              echo "> désactivé tant que la décision n'est pas documentée."
+              echo ""
+              cat "$RUNNER_TEMP/benchmark.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Conserver les mesures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-tri-${{ inputs.day }}-${{ inputs.collector }}
+          path: |
+            ${{ runner.temp }}/benchmark.json
+            ${{ runner.temp }}/benchmark.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Afficher l'espace restant
+        if: always()
+        run: df -h /

@@ -192,18 +192,47 @@ partition locale :
 3. Polars avec moteur streaming (`scan_parquet().sort(...).sink_parquet()`).
 
 Pour chacune : durée isolée, pic RAM du processus, pic des fichiers DuckDB
-volatils dans son répertoire propre et **empreinte de contenu** (toutes les
-colonnes, nombre de lignes + somme de hachages) identique à l'entrée. Le script
-refuse une sortie non conforme. Exemple :
+volatils dans son répertoire propre, **empreinte de contenu** (toutes les
+colonnes, nombre de lignes + somme de hachages) identique à l'entrée et
+**temps de lecture « fiche préfixe »**. Le script refuse une sortie non
+conforme.
+
+La mesure de lecture est la partie qui décide vraiment : le tri n'a d'intérêt
+que s'il accélère les requêtes par préfixe qui motivent la couche curée. Le
+script tire un échantillon **déterministe de préfixes réels** de la partition
+(`--query-samples`, 20 par défaut), chronomètre leur lecture sur une baseline
+**non triée** puis sur chaque variante triée, et rapporte médiane et p95 sur
+`--query-repeats` passages (3 par défaut, cache chaud). La colonne
+`lecture_prefix_ms` du rapport est directement comparable d'une variante à
+l'autre.
 
     uv run --locked python scripts/bench/benchmark_sort.py \
         --input .data/curated/bgp_elements/date=2026-11-21/collector=rrc19 \
-        --out-dir .data/bench/2026-11-21-rrc19
+        --out-dir .data/bench/2026-11-21-rrc19 \
+        --query-samples 20 --query-repeats 3 \
+        --report-json .data/bench/benchmark.json --delete-outputs
 
-Sur un dataset Hugging Face privé, télécharger d'abord les fichiers Parquet
-ciblés avec `hf download <compte>/abrip-data <chemin>` puis passer leur dossier
-local avec `--input`. Les sorties ne doivent jamais être placées dans le dossier
-d'entrée ; sans `--out-dir`, le script nettoie son dossier de travail à la fin.
+`--report-json` écrit un rapport lisible par machine (environnement, entrée,
+baseline, variantes et écarts) ; `--delete-outputs` supprime les Parquet de
+sortie après mesure, ce qui évite de saturer le disque d'un runner. Les sorties
+ne doivent jamais être placées dans le dossier d'entrée ; sans `--out-dir`, le
+script nettoie son dossier de travail à la fin.
+
+Sur le dataset Hugging Face privé, deux chemins :
+
+- localement, télécharger les fichiers Parquet ciblés avec
+  `hf download <compte>/abrip-data <chemin>` puis passer leur dossier avec
+  `--input` ;
+- en CI, déclencher le workflow manuel **`Benchmark tri (manuel)`**
+  (`.github/workflows/benchmark-sort.yml`), disponible uniquement sur `main`.
+  Il télécharge une seule partition (`date` + `collecteur`) via
+  `scripts/bench/telecharger_partition_hf.py`, qui liste d'abord les fichiers,
+  refuse tout chemin hors partition ou au-delà de `max_input_gib`, puis appelle
+  `hf_hub_download`. Le workflow vérifie l'espace disque, lance le benchmark
+  avec `--delete-outputs`, publie le tableau dans le résumé du run et ne
+  conserve en artefact (30 jours) que `benchmark.json` et `benchmark.md` —
+  jamais la partition privée. Le tri du pipeline reste désactivé dans ce
+  workflow (`ABRIP_ETL__SORT_PARTITIONS=false`).
 
 **Smoke test local (jeu de démonstration, 27 577 lignes, 5 fragments,
 ~64 Ko)** — ce jeu est beaucoup trop petit pour tirer une conclusion sur le
@@ -217,8 +246,10 @@ contenu :
 | Polars streaming (4 threads) | 0,22 s | 87 Mo | 0 Mo | oui |
 
 Ces chiffres ne sont **pas** le benchmark représentatif exigé : il reste à
-lancer le script sur une partition réelle de taille significative. Le tri reste
-désactivé dans le cloud.
+lancer le script sur une partition réelle de taille significative. La mesure
+des fiches préfixe n'était pas encore branchée lors de ce smoke test ; elle
+apparaît désormais dans le tableau et dans le rapport JSON, avec la baseline
+non triée en première ligne. Le tri reste désactivé dans le cloud.
 
 Le tri ne sera réactivé (`etl.sort_partitions=true`) que si une variante tient
 sous la mémoire du runner **et** apporte un gain net sur les requêtes « fiche

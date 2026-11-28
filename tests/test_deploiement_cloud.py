@@ -65,6 +65,7 @@ def test_carte_dataset_attribue_les_sources(module, tmp_path):
     "fichier",
     [
         ".github/workflows/pipeline.yml",
+        ".github/workflows/benchmark-sort.yml",
         ".github/workflows/keep-awake.yml",
         "render.yaml",
         "configs/allowlist.yaml",
@@ -106,6 +107,19 @@ def test_chaque_phase_est_une_etape_visible():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):
         assert f"--stage {phase}" in pipeline, phase
+
+
+def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
+    workflow = (RACINE / ".github" / "workflows" / "benchmark-sort.yml").read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in workflow
+    assert "github.ref == 'refs/heads/main'" in workflow
+    assert "telecharger_partition_hf.py" in workflow
+    assert "benchmark_sort.py" in workflow
+    assert "--delete-outputs" in workflow
+    assert "retention-days: 30" in workflow
+    # L'artefact ne doit contenir que les mesures, jamais la partition privée.
+    assert "${{ runner.temp }}/benchmark.json" in workflow
+    assert "${{ runner.temp }}/partition" not in workflow.split("Conserver les mesures")[1]
 
 
 def test_phases_du_script(module):
