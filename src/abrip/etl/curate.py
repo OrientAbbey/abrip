@@ -143,7 +143,13 @@ def curate_day(
         rib_rows = _curate_rib(settings, catalog, day, collector, run_id, synthetic)
         totals["rib_rows"] += rib_rows
 
-    log.info("journée curée", extra={"date": day.isoformat(), **totals})
+    log.info(
+        "journée curée: date=%s éléments=%d lignes_rib=%d",
+        day.isoformat(),
+        totals["elements"],
+        totals["rib_rows"],
+        extra={"date": day.isoformat(), **totals},
+    )
     return totals
 
 

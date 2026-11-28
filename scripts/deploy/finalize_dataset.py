@@ -62,11 +62,10 @@ def main() -> None:
                 repo_type="dataset",
             )
 
+    resume = ", ".join(f"{nom}={len(fichiers)}" for nom, fichiers in sorted(tables.items()))
     print(
-        json.dumps(
-            {"repository": args.hf_repo, "tables": {k: len(v) for k, v in tables.items()}},
-            indent=2,
-        )
+        f"Manifeste publié pour {args.hf_repo} : "
+        f"{sum(len(fichiers) for fichiers in tables.values())} fichiers Parquet — {resume}"
     )
 
 

@@ -94,11 +94,63 @@ def test_pipeline_par_jour_et_job_parseurs():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     parsers = (RACINE / ".github" / "workflows" / "parsers.yml").read_text(encoding="utf-8")
     assert "matrix:" in pipeline
+    assert "max-parallel: 7" in pipeline
     assert "--no-manifest" in pipeline
     assert "finalize_dataset.py" in pipeline
     assert "ABRIP_ETL__SORT_PARTITIONS" in pipeline
     assert "--all-extras" in parsers
     assert "ABRIP_TEST_MRT_PATH" in parsers
+
+
+def test_chaque_phase_est_une_etape_visible():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):
+        assert f"--stage {phase}" in pipeline, phase
+
+
+def test_phases_du_script(module):
+    assert set(module.PHASES) == {
+        "ingest",
+        "curate",
+        "analytics",
+        "detect",
+        "precompute",
+        "publish",
+    }
+
+
+def test_publication_sans_manifeste(module, tmp_path, monkeypatch):
+    appels: list[dict] = []
+    monkeypatch.setattr(module, "publier", lambda *a, **k: appels.append(k))
+    module.etape_publish(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=[],
+        repo_id="compte/abrip-data",
+        token="jeton",
+        prive=True,
+        manifest=False,
+    )
+    assert appels == [{"prive": True}]
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_curation_passe_les_collecteurs_au_cli(module, tmp_path, monkeypatch):
+    appels: list[tuple[str, ...]] = []
+    monkeypatch.setattr(module, "run", lambda *args: appels.append(args))
+    partition = tmp_path / "curated" / "rib_snapshots" / "date=2026-11-20" / "collector=rrc00"
+    partition.mkdir(parents=True)
+    (partition / "part-00000.parquet").touch()
+
+    module.etape_curate(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=["--collectors", "rrc00"],
+    )
+
+    assert appels == [
+        ("etl", "curate", "--from", "2026-11-20", "--to", "2026-11-20", "--collectors", "rrc00")
+    ]
 
 
 def test_manifest_final_depuis_fichiers_distants():

@@ -184,6 +184,14 @@ class EnrichmentSettings(BaseModel):
     # L1 — confirmation par le plan de données (IODA, RIPE Atlas probes).
     dataplane_enabled: bool = True
     dataplane_min_severity: str = "watch"  # ne pas dépenser d'appels réseau sur des `info`
+    # Confirmation en parallèle : chaque événement éligible coûte jusqu'à trois
+    # appels HTTP. Séquentiel avec un timeout de 15 s, quelques milliers
+    # d'événements dépassaient la limite de 6 h d'un job GitHub Actions.
+    dataplane_concurrency: int = Field(default=8, ge=1, le=64)
+    # Plafond d'événements confirmés, les plus graves d'abord. Au-delà, le
+    # verdict reste inconnu (`dataplane_verdict` nul) plutôt que de bloquer
+    # la publication. 0 = pas de plafond.
+    dataplane_max_events: int = Field(default=500, ge=0)
     ioda_base_url: str = "https://api.ioda.inetintel.cc.gatech.edu/v2"
     ripe_atlas_base_url: str = "https://atlas.ripe.net/api/v2"
     # Seuils de lecture des deux sources (0 = normalité, 1 = coupure totale

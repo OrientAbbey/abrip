@@ -64,11 +64,7 @@ de déversement se règle avec `POLARS_OOC_SPILL_DIR`.
 Une implémentation possible serait :
 
 ```python
-(
-    pl.scan_parquet(paths)
-      .sort(["prefix", "ts"])
-      .sink_parquet(destination)
-)
+(pl.scan_parquet(paths).sort(["prefix", "ts"]).sink_parquet(destination))
 ```
 
 **Réserves** : l'issue Polars #30174 montre que le tri OOC peut être plus lent
@@ -129,21 +125,107 @@ Cela évite les conflits d'écriture sur le manifeste et n'utilise pas les artef
 
 ## 8. Accélération du parsing
 
-`pybgpkit-parser` expose `iter_tuple_batches(fields, batch_size=10_000)`, recommandé par sa documentation pour les grands fichiers : il réduit le nombre de crossings Python↔Rust en ne convertissant que les champs nécessaires. Champs à conserver pour `to_element_dict` : `timestamp`, `elem_type`, `peer_ip`, `peer_asn`, `prefix`, `as_path`, `next_hop`, `communities`, `med`, `local_pref`.
+`pybgpkit-parser` expose `iter_tuple_batches(fields, batch_size=20_000)` ; le parseur ne convertit que les champs nécessaires et évite de créer un dict Python par élément. Champs conservés pour `to_element_dict` : `timestamp`, `elem_type`, `peer_ip`, `peer_asn`, `prefix`, `as_path`, `next_hop`, `communities`, `med`, `local_pref`.
 
 Source : [bgpkit-parser-py](https://github.com/bgpkit/bgpkit-parser-py).
 
 ## 9. Plan d'implémentation du lot recommandé
 
 - [x] Document d'analyse (ce fichier).
-- [ ] Configurer et désactiver le tri dans le workflow cloud.
-- [ ] Ajouter le job CI des parseurs optionnels avec vrai MRT.
-- [ ] Paralléliser le pipeline par jour (matrix + job de finalisation).
-- [ ] Utiliser `iter_tuple_batches` dans `BgpkitParser`.
-- [ ] Mettre à jour les tests et la procédure de déploiement.
+- [x] Configurer et désactiver le tri dans le workflow cloud.
+- [x] Ajouter le job CI des parseurs optionnels avec vrai MRT.
+- [x] Paralléliser le pipeline par jour (matrix + job de finalisation).
+- [x] Utiliser `iter_tuple_batches` dans `BgpkitParser`.
+- [x] Mettre à jour les tests et la procédure de déploiement.
 
-## 10. Non retenu
+## 10. Mesures après le premier run parallèle
+
+Le run `46126686402` (matrix 1 jour/job, tri désactivé) a été **annulé par la
+limite de 6 h** (`timeout-minutes: 360`) sur les quatre premiers jours, sans
+qu'aucune étape ne soit visible : tout le pipeline tenait dans un seul step.
+Les logs du run précédent permettent déjà de séparer les coûts :
+
+| Étape | Durée mesurée | Volume |
+|---|---|---|
+| Ingestion `updates` | 6 min 40 s | 768 fichiers, 2,3 Go |
+| Ingestion `rib` | 43 s | 30 fichiers, 4,0 Go |
+| Curation | 2 h 56 min (puis OOM du tri) | ~800 fichiers MRT |
+
+Les phases visibles sont désormais chacune un step GitHub ; une panne ne
+masque donc plus les durées des étapes précédentes.
+
+Le téléchargement n'est donc pas le goulot : c'est le parsing. Trois
+corrections ont été appliquées :
+
+1. **`iter_tuple_batches`** : plus de dict Python par élément. Sur le fichier
+   public d'exemple (8 160 éléments), le parsing passe de 5 720 à 8 270
+   éléments/s (~1,4×), à chaud sur un poste de développement.
+2. **Mémoïsation des préfixes** (`prefix_info`/`is_bogon_prefix`) : un jour de
+   MRT contient des millions de lignes pour quelques millions de préfixes
+   distincts ; `ipaddress.ip_network` n'est plus appelé qu'une fois par préfixe.
+3. **Enrichissement en parallèle et borné** : `enrich_events` faisait jusqu'à
+   trois appels HTTP séquentiels par événement `watch`/`critical`, avec un
+   timeout de 15 s chacun. Il utilise désormais un pool de threads
+   (`enrichment.dataplane_concurrency`, 8 par défaut) et un plafond
+   (`enrichment.dataplane_max_events`, 500, les plus graves d'abord).
+
+Le précalcul des fiches AS est aussi partitionné par jour
+(`asn_prefix_stats/date=AAAA-MM-JJ/`) et par pair : chaque job journalier publie
+sa propre partition au lieu d'écraser une table globale construite à partir
+d'une seule journée, et l'API agrège les partitions sans perdre l'exactitude
+du nombre de pairs distincts sur la fenêtre.
+
+Le workflow expose maintenant **une étape GitHub par phase** (`ingest`,
+`curate`, `analytics`, `detect`, `precompute`, `publish`) et affiche la durée de
+chacune. Les étapes restent sérialisées dans un seul job/jour : les phases
+analytics, détection, précalcul et publication sont globales à la date ou au
+dataset ; la prochaine optimisation doit d'abord mesurer puis paralléliser la
+curation par collecteur si elle reste le goulot.
+
+## 11. Benchmark Polars / DuckDB
+
+`scripts/bench/benchmark_sort.py` compare trois variantes sur une vraie
+partition locale :
+
+1. DuckDB référence (`threads=1`, `memory_limit=1GB`) ;
+2. DuckDB réglé (`threads=4`, `memory_limit=4GB`, `max_temp_directory_size=10GiB`) ;
+3. Polars avec moteur streaming (`scan_parquet().sort(...).sink_parquet()`).
+
+Pour chacune : durée isolée, pic RAM du processus, pic des fichiers DuckDB
+volatils dans son répertoire propre et **empreinte de contenu** (toutes les
+colonnes, nombre de lignes + somme de hachages) identique à l'entrée. Le script
+refuse une sortie non conforme. Exemple :
+
+    uv run --locked python scripts/bench/benchmark_sort.py \
+        --input .data/curated/bgp_elements/date=2026-11-21/collector=rrc19 \
+        --out-dir .data/bench/2026-11-21-rrc19
+
+Sur un dataset Hugging Face privé, télécharger d'abord les fichiers Parquet
+ciblés avec `hf download <compte>/abrip-data <chemin>` puis passer leur dossier
+local avec `--input`. Les sorties ne doivent jamais être placées dans le dossier
+d'entrée ; sans `--out-dir`, le script nettoie son dossier de travail à la fin.
+
+**Smoke test local (jeu de démonstration, 27 577 lignes, 5 fragments,
+~64 Ko)** — ce jeu est beaucoup trop petit pour tirer une conclusion sur le
+runner ou la curation réelle. Les trois variantes ont préservé exactement le
+contenu :
+
+| Variante | Durée | Pic RAM | Pic temporaire | Conforme |
+|---|---:|---:|---:|:---:|
+| DuckDB référence (1 thread, 1 Go) | 1,76 s | 67 Mo | 0 Mo | oui |
+| DuckDB réglé (4 threads, 4 Go) | 0,70 s | 69 Mo | 0 Mo | oui |
+| Polars streaming (4 threads) | 0,22 s | 87 Mo | 0 Mo | oui |
+
+Ces chiffres ne sont **pas** le benchmark représentatif exigé : il reste à
+lancer le script sur une partition réelle de taille significative. Le tri reste
+désactivé dans le cloud.
+
+Le tri ne sera réactivé (`etl.sort_partitions=true`) que si une variante tient
+sous la mémoire du runner **et** apporte un gain net sur les requêtes « fiche
+préfixe ».
+
+## 12. Non retenu
 
 - BGPStream (§ 5).
-- Polars pour le tri maintenant : à benchmarker après déblocage.
+- Réactiver le tri avant d'avoir exécuté et analysé le benchmark Polars/DuckDB sur des données réelles.
 - Réactiver le tri sans réglage : cause directe de l'OOM.

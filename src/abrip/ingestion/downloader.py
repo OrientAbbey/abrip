@@ -132,7 +132,10 @@ class Downloader:
             sha256=digest.hexdigest(),
         )
         log.info(
-            "fichier ingéré",
+            "fichier ingéré: collecteur=%s fichier=%s octets=%d",
+            mrt.collector,
+            mrt.filename,
+            size,
             extra={"collector": mrt.collector, "bytes": size, "file": mrt.filename},
         )
         return size

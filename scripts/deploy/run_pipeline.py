@@ -4,8 +4,16 @@ Enchaîne ingestion, curation, analytics, détection, précalcul, puis publie le
 Parquet et un `manifest.json` dans un dataset Hugging Face. Les fichiers bruts
 sont supprimés jour par jour pour rester sous la limite de 14 Go du runner.
 
+Chaque phase peut être lancée séparément avec ``--stage`` : le workflow GitHub
+en fait une étape visible (durée, logs) au lieu d'un bloc unique opaque.
+
     uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
         --from 2026-11-01 --to 2026-11-07 --hf-repo <compte>/abrip-data
+
+    # Une seule phase, pour la matrice journalière du workflow :
+    uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+        --from 2026-11-21 --to 2026-11-21 --hf-repo <compte>/abrip-data \
+        --stage curate --no-manifest
 """
 
 from __future__ import annotations
@@ -16,8 +24,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+
+STAGES: tuple[str, ...] = ("ingest", "curate", "analytics", "detect", "precompute", "publish")
 
 
 def run(*arguments: str) -> None:
@@ -55,16 +67,112 @@ except ModuleNotFoundError:  # exécution directe : scripts/deploy est dans sys.
 
 
 def publier(data_dir: Path, repo_id: str, token: str, prive: bool) -> None:
+    """Téléverse le dossier de travail, en réessayant les conflits de commit.
+
+    Les jobs de la matrice publient en parallèle dans le même dépôt : deux
+    commits simultanés peuvent se disputer la référence. Un nouvel essai
+    rejoue l'envoi sur la dernière version, sans perdre de fichier.
+    """
     from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError
 
     api = HfApi(token=token)
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=prive, exist_ok=True)
-    api.upload_folder(
-        folder_path=str(data_dir),
-        repo_id=repo_id,
-        repo_type="dataset",
-        commit_message="Mise à jour automatique du pipeline ABRIP",
-    )
+    for tentative in range(1, 4):
+        try:
+            api.upload_folder(
+                folder_path=str(data_dir),
+                repo_id=repo_id,
+                repo_type="dataset",
+                commit_message="Mise à jour automatique du pipeline ABRIP",
+            )
+            return
+        except HfHubHTTPError as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status not in {409, 429, 500, 502, 503, 504} or tentative == 3:
+                raise
+            print(
+                f"publication: conflit HTTP {status}, nouvelle tentative {tentative + 1}/3",
+                flush=True,
+            )
+            time.sleep(5 * tentative)
+
+
+# --- phases ---------------------------------------------------------------
+def etape_ingest(data_dir: Path, jour: str, collecteurs: list[str], **_contexte: object) -> None:
+    """Télécharge les MRT du jour : mises à jour BGP et tables de routage."""
+    for file_type in ("updates", "rib"):
+        run(
+            "ingest",
+            "broker",
+            "--from",
+            jour,
+            "--to",
+            jour,
+            "--type",
+            file_type,
+            *collecteurs,
+        )
+
+
+def etape_curate(data_dir: Path, jour: str, collecteurs: list[str], **_contexte: object) -> None:
+    """Normalise les MRT en Parquet, puis libère les fichiers bruts du jour."""
+    run("etl", "curate", "--from", jour, "--to", jour, *collecteurs)
+    partition_rib = data_dir / "curated" / "rib_snapshots" / f"date={jour}"
+    if not any(partition_rib.glob("collector=*/*.parquet")):
+        raise SystemExit(
+            f"Aucune partition rib_snapshots pour {jour} : vérifier l'ingestion RIB "
+            "et le parseur MRT (l'extra bgpkit doit être installé)."
+        )
+    # Le runner n'a que 14 Go : on ne garde pas les MRT du jour curé.
+    for brut in (data_dir / "raw").glob(f"*/date={jour}"):
+        shutil.rmtree(brut, ignore_errors=True)
+
+
+def etape_analytics(data_dir: Path, jour: str, collecteurs: list[str], **_contexte: object) -> None:
+    run("analytics", "compute", "--from", jour, "--to", jour)
+
+
+def etape_detect(
+    data_dir: Path, jour: str, collecteurs: list[str], notifier: list[str], **_contexte: object
+) -> None:
+    run("detect", "run", "--from", jour, "--to", jour, *notifier)
+
+
+def etape_precompute(
+    data_dir: Path, jour: str, collecteurs: list[str], **_contexte: object
+) -> None:
+    run("analytics", "precompute", "--day", jour)
+
+
+def etape_publish(
+    data_dir: Path,
+    jour: str,
+    collecteurs: list[str],
+    repo_id: str,
+    token: str,
+    prive: bool,
+    manifest: bool,
+    **_contexte: object,
+) -> None:
+    tables: dict[str, list[str]] = {}
+    if manifest:
+        tables = ecrire_manifest(data_dir)
+        ecrire_carte_dataset(data_dir)
+    publier(data_dir, repo_id, token, prive=prive)
+    if tables:
+        resume = ", ".join(f"{nom}={len(fichiers)}" for nom, fichiers in sorted(tables.items()))
+        print(f"[{jour}] publication terminée : fichiers Parquet par table — {resume}", flush=True)
+
+
+PHASES: dict[str, Callable[..., None]] = {
+    "ingest": etape_ingest,
+    "curate": etape_curate,
+    "analytics": etape_analytics,
+    "detect": etape_detect,
+    "precompute": etape_precompute,
+    "publish": etape_publish,
+}
 
 
 def main() -> None:
@@ -74,6 +182,12 @@ def main() -> None:
     parser.add_argument("--collectors")
     parser.add_argument("--hf-repo", required=True)
     parser.add_argument("--public", action="store_true", help="dataset public au lieu de privé")
+    parser.add_argument(
+        "--stage",
+        choices=(*STAGES, "all"),
+        default="all",
+        help="phase à exécuter (par défaut : toutes, dans l'ordre)",
+    )
     parser.add_argument(
         "--no-manifest",
         action="store_true",
@@ -91,49 +205,26 @@ def main() -> None:
     end = date.fromisoformat(args.end)
     collecteurs = ["--collectors", args.collectors] if args.collectors else []
     notifier = ["--notify"] if os.environ.get("ABRIP_ALERTS__WEBHOOK_URL") else []
+    phases = STAGES if args.stage == "all" else (args.stage,)
 
     for jour in jours(start, end):
         jour_str = jour.isoformat()
-        # Updates ET RIB : analytics compute a besoin des snapshots RIB.
-        for file_type in ("updates", "rib"):
-            run(
-                "ingest",
-                "broker",
-                "--from",
-                jour_str,
-                "--to",
-                jour_str,
-                "--type",
-                file_type,
-                *collecteurs,
+        for phase in phases:
+            fonction = PHASES[phase]
+            debut = time.perf_counter()
+            print(f"[{jour_str}] étape {phase} démarrée", flush=True)
+            fonction(
+                data_dir=data_dir,
+                jour=jour_str,
+                collecteurs=collecteurs,
+                notifier=notifier,
+                repo_id=args.hf_repo,
+                token=token,
+                prive=not args.public,
+                manifest=not args.no_manifest,
             )
-        run("etl", "curate", "--from", jour_str, "--to", jour_str)
-        if not any((data_dir / "curated" / "rib_snapshots").glob("date=*/*.parquet")):
-            raise SystemExit(
-                f"Aucune partition rib_snapshots pour {jour_str} : vérifier l'ingestion RIB "
-                "et le parseur MRT (l'extra bgpkit doit être installé)."
-            )
-        run("analytics", "compute", "--from", jour_str, "--to", jour_str)
-        run("detect", "run", "--from", jour_str, "--to", jour_str, *notifier)
-        # Le runner n'a que 14 Go : on ne garde pas les MRT du jour curé.
-        for brut in (data_dir / "raw").glob(f"*/date={jour_str}"):
-            shutil.rmtree(brut, ignore_errors=True)
-
-    run("analytics", "precompute")
-
-    tables: dict[str, list[str]] = {}
-    if not args.no_manifest:
-        tables = ecrire_manifest(data_dir)
-        ecrire_carte_dataset(data_dir)
-    publier(data_dir, args.hf_repo, token, prive=not args.public)
-    bilan = {
-        "days": (end - start).days + 1,
-        "repository": args.hf_repo,
-        "manifest": not args.no_manifest,
-    }
-    if tables:
-        bilan["tables"] = {name: len(paths) for name, paths in tables.items()}
-    print(json.dumps(bilan, indent=2))
+            duree = time.perf_counter() - debut
+            print(f"[{jour_str}] étape {phase} terminée en {duree:.0f}s", flush=True)
 
 
 if __name__ == "__main__":

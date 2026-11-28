@@ -162,11 +162,26 @@ def list_asns(
 @router.get("/asns/{asn}", response_model=AsnDetail, summary="Fiche d'un système autonome")
 def asn_detail(asn: int, data: DataAccess = Depends(get_data_access)) -> AsnDetail:
     settings = get_settings()
-    if data.exists(ASN_PREFIX_STATS) and stats_is_current(settings):
+    # En production, les Parquet viennent du dataset distant : `stats_is_current`
+    # ne peut pas comparer les dates de modification locales. Le manifeste est
+    # regénéré après la matrice journalière, sa présence suffit donc à faire foi.
+    if data.remote_base is not None:
+        jours_curés = data.partition_values("bgp_elements", "date")
+        jours_précalculés = data.partition_values(ASN_PREFIX_STATS, "date")
+        stats_disponibles = bool(jours_curés) and jours_curés <= jours_précalculés
+    else:
+        stats_disponibles = data.exists(ASN_PREFIX_STATS) and stats_is_current(settings)
+    if stats_disponibles:
+        # Une partition par jour et par pair : agréger compteurs/dates par
+        # préfixe, puis compter les pairs distincts sur toute la fenêtre.
         prefixes = data.query(
-            f"""SELECT prefix, updates, first_seen, last_seen, peers
+            f"""SELECT prefix,
+                       sum(updates) AS updates,
+                       min(first_seen) AS first_seen,
+                       max(last_seen) AS last_seen,
+                       count(DISTINCT peer_asn) AS peers
                 FROM {data.table(ASN_PREFIX_STATS)} WHERE asn = ?
-                ORDER BY updates DESC LIMIT 200""",
+                GROUP BY 1 ORDER BY updates DESC LIMIT 200""",
             [asn],
         )
     else:

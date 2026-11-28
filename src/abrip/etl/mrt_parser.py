@@ -41,6 +41,23 @@ class MRTParser(abc.ABC):
 class BgpkitParser(MRTParser):
     name = "bgpkit"
 
+    # Champs demandés à `iter_tuple_batches`, dans l'ordre des tuples produits.
+    # `as_path` arrive en chaîne, `communities` en liste, `med`/`local_pref` en
+    # entiers — mêmes valeurs que `Elem.to_dict()`, sans le dict par élément.
+    FIELDS: tuple[str, ...] = (
+        "timestamp",
+        "elem_type",
+        "peer_ip",
+        "peer_asn",
+        "prefix",
+        "as_path",
+        "next_hop",
+        "communities",
+        "med",
+        "local_pref",
+    )
+    BATCH_SIZE = 20_000
+
     def available(self) -> bool:
         try:
             import pybgpkit_parser  # noqa: F401
@@ -51,27 +68,28 @@ class BgpkitParser(MRTParser):
     def parse(self, path: Path, collector: str) -> Iterator[dict[str, Any]]:
         from pybgpkit_parser import Parser
 
-        source = str(path)
-        # pybgpkit-parser >= 0.24 : Parser est itérable et Elem s'expose via
-        # to_dict() ; l'ancien `parse_iter()` n'existe plus.
-        for elem in Parser(url=source):
-            fields = elem.to_dict()
-            record = to_element_dict(
-                timestamp=fields.get("timestamp"),
-                collector=collector,
-                peer_asn=fields.get("peer_asn"),
-                peer_ip=fields.get("peer_ip", ""),
-                elem_type=fields.get("elem_type", "A"),
-                prefix=fields.get("prefix", ""),
-                as_path=fields.get("as_path"),
-                next_hop=fields.get("next_hop"),
-                communities=fields.get("communities"),
-                med=fields.get("med"),
-                local_pref=fields.get("local_pref"),
-                source_file=path.name,
-            )
-            if record is not None:
-                yield record
+        # pybgpkit-parser >= 0.24 : `Parser` est itérable et expose
+        # `iter_tuple_batches(fields, batch_size)`. On évite ainsi un dict
+        # Python par élément (`to_dict()`), qui dominait le temps de curation.
+        parser = Parser(url=str(path))
+        for batch in parser.iter_tuple_batches(list(self.FIELDS), self.BATCH_SIZE):
+            for values in batch:
+                record = to_element_dict(
+                    timestamp=values[0],
+                    collector=collector,
+                    peer_asn=values[3],
+                    peer_ip=values[2] or "",
+                    elem_type=values[1] or "A",
+                    prefix=values[4] or "",
+                    as_path=values[5],
+                    next_hop=values[6],
+                    communities=values[7],
+                    med=values[8],
+                    local_pref=values[9],
+                    source_file=path.name,
+                )
+                if record is not None:
+                    yield record
 
 
 class MrtparseParser(MRTParser):
@@ -205,7 +223,11 @@ def get_parser(name: str = "auto") -> MRTParser:
         parser = _IMPLEMENTATIONS[candidate]()
         if parser.available():
             if candidate != _PREFERENCE[0]:
-                log.warning("repli de parseur", extra={"parser": candidate})
+                log.warning(
+                    "repli de parseur: %s (le parseur préféré n'est pas installé)",
+                    candidate,
+                    extra={"parser": candidate},
+                )
             return parser
     raise RuntimeError(
         "Aucun parseur MRT réel disponible. Installer l'extra bgpkit "

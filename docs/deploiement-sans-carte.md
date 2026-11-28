@@ -42,11 +42,13 @@ Le disque de 14 Go impose de **traiter jour par jour** et de supprimer les MRT b
 ```
 GitHub Actions (cron quotidien, 03:00 UTC)
   ├─ job dates : calcule la liste des jours (JSON)
-  ├─ job pipeline (matrix, 1 jour par job, max 4 en parallèle)
+  ├─ job pipeline (matrix, 1 jour par job, max 7 en parallèle)
   │    ├─ uv sync --locked --extra bgpkit
   │    ├─ ABRIP_ETL__SORT_PARTITIONS=false
-  │    ├─ ingest updates + rib → curate → analytics → detect → precompute
-  │    └─ upload des Parquet du jour vers le dataset HF
+  │    ├─ 1/6 ingest updates + rib
+  │    ├─ 2/6 curate   3/6 analytics   4/6 detect
+  │    ├─ 5/6 precompute   6/6 upload du jour vers le dataset HF
+  │    └─ durées affichées par étape (progression visible)
   └─ job finalize : manifest.json + README.md (carte de licence)
                     │
                     ▼
@@ -183,7 +185,7 @@ Si tu lances manuellement le workflow, les champs `from` et `to` sont facultatif
 ### 9.4 Premier remplissage du dataset
 
 1. GitHub → onglet **Actions** → workflow **Pipeline données** → **Run workflow**. Laisse les dates vides pour les 7 derniers jours, ou saisis une plage.
-2. Suis les logs : le job `dates` calcule les jours, puis le job `pipeline` traite **un jour par job** (matrix, 4 en parallèle maximum). Chaque job installe `--extra bgpkit`, télécharge les `updates` **et** les `rib`, cure, calcule les métriques, exécute la détection et le précalcul, puis publie ses Parquet sur HF. Le tri des partitions est désactivé (`ABRIP_ETL__SORT_PARTITIONS=false`) pour éviter l'OOM observé sur de vraies données. Le job `finalize` génère ensuite `manifest.json` et la carte de données.
+2. Suis les logs : le job `dates` calcule les jours, puis le job `pipeline` traite **un jour par job** (matrix, 7 en parallèle maximum). Chaque job installe `--extra bgpkit`, puis exécute **six étapes visibles** : `1/6 Ingestion MRT`, `2/6 Curation`, `3/6 Indicateurs`, `4/6 Détection`, `5/6 Précalcul`, `6/6 Publication Hugging Face`. Le script affiche la durée de chaque étape (`étape curate terminée en 3721s`), ce qui permet d'identifier immédiatement le goulot. Les sorties sont des messages lisibles en texte, pas du JSON. Le tri des partitions est désactivé (`ABRIP_ETL__SORT_PARTITIONS=false`) pour éviter l'OOM observé sur de vraies données. Le job `finalize` génère ensuite `manifest.json` et la carte de données.
 3. Dans le dataset HF, vérifie la présence de `manifest.json`, `README.md`, et des dossiers `curated/`, `analytics/`, `reference/`.
 
 ### 9.5 Vérification
@@ -202,11 +204,12 @@ La réponse de `/api/health` doit lister `bgp_elements`, `metric_*` et `events` 
 
 | Symptôme dans les logs | Cause | Correction |
 |---|---|---|
-| `repli de parseur` | Le parseur rapide `bgpkit` n'était pas installé ; le code tombait sur le parseur synthétique | Le workflow installe maintenant `--extra bgpkit`. Si le message persiste, vérifier l'étape d'installation. |
-| `'Parser' object has no attribute 'parse_iter'` | API de `pybgpkit-parser` 0.24 : `Parser` est itérable et les champs passent par `elem.to_dict()` | Corrigé dans `mrt_parser.py` ; relancer le workflow après mise à jour du dépôt. |
+| `repli de parseur` | Le parseur rapide `bgpkit` n'était pas installé ; le repli peut être lent | Le workflow installe `--extra bgpkit`. Vérifier l'étape d'installation et la présence de vrais MRT ; le mode synthétique n'est pas utilisé en production. |
+| `'Parser' object has no attribute 'parse_iter'` ou `iter_tuple_batches` | Ancienne version locale de `pybgpkit-parser` | La version 0.24 est épinglée et testée sur un MRT réel dans la CI ; relancer le workflow après mise à jour du dépôt. |
 | `OutOfMemoryException ... max_temp_directory_size` | Tri DuckDB débordé sur le disque temporaire | `ABRIP_ETL__SORT_PARTITIONS=false` dans le workflow. Voir `docs/analyse-optimisation-pipeline.md`. |
-| `Aucune partition rib_snapshots` | Seules les `updates` étaient téléchargées | Le pipeline ingère désormais aussi le type `rib`. |
 | `Aucune partition dans .../rib_snapshots` | Seules les `updates` étaient ingestées | Le workflow ingère désormais aussi le type `rib` ; le script échoue explicitement plus tôt si aucune partition RIB n'est produite. |
+| Job `cancelled` à exactement 6 h | `timeout-minutes: 360` atteint ; l'étape en cours est celle qui n'a pas de coche verte | Lire la dernière étape terminée et sa durée affichée. Réduire `PIPELINE_DAYS` ou traiter la cause (voir `docs/analyse-optimisation-pipeline.md`). |
+| `enrichissement plan de données: N événements au-delà du plafond` | Plus de `dataplane_max_events` événements `watch`/`critical` | Normal sur une grosse journée : les plus graves sont confirmés, les autres restent sans verdict. Augmenter la valeur si nécessaire. |
 | `HF_TOKEN doit être défini` | Secret GitHub absent | Ajouter le secret `HF_TOKEN` dans GitHub. |
 | `401 unauthorized` sur Render | Clé API configurée sans en-tête | Ajouter `X-API-Key` à la requête. |
 | `/api/health` en `degraded` | Dataset pas encore publié ou `manifest.json` absent | Relancer le pipeline puis vérifier le dataset HF. |

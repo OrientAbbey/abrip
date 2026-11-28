@@ -303,10 +303,15 @@ abrip analytics precompute                                          # fiches AS
 
 La seconde commande produit les tables journalières (`daily_prefix_origin`,
 `daily_adjacency`) qui rendent rapides les pages par AS et la liste des préfixes.
-La troisième prépare les fiches AS : `asn_prefix_stats` est recalculée en une
-passe et l'API la juge périmée dès qu'une partition curée est plus récente. Sans
-ces tables — ou après une nouvelle curation — l'API répond quand même, par le
-calcul direct, plus lent mais identique.
+La troisième prépare les fiches AS : `asn_prefix_stats` est écrite en une
+partition par journée curée (`analytics/asn_prefix_stats/date=AAAA-MM-JJ/`).
+Le pipeline cloud ne recalcule que la journée traitée
+(`abrip analytics precompute --day <jour>`) et l'API agrège les partitions au
+moment de la lecture. La table est jugée incomplète — donc ignorée — dès qu'une
+journée curée n'a pas sa partition. Le précalcul conserve une ligne par paire
+`(asn, préfixe, jour, peer)` ; la fiche peut donc compter les pairs distincts
+sur l'ensemble de la fenêtre. Sans ces tables, ou après une nouvelle curation,
+l'API répond quand même, par le calcul direct, plus lent mais identique.
 
 La vue d'ensemble peut être préchauffée dans chaque worker au démarrage avec
 `ABRIP_API__PREWARM=true` : cela évite le pic de latence du premier appel, mais

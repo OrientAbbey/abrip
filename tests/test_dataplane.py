@@ -171,3 +171,21 @@ class TestEnrichEvents:
         events = [_event(severity=Severity.INFO, score=0.1)]
         enriched = enrich_events(events, _ioda(0.9), _atlas(connected=1, total=10))
         assert enriched[0].dataplane_verdict is DataplaneVerdict.NOT_ATTEMPTED
+
+    def test_plafond_priorise_les_plus_graves(self):
+        events = [
+            _event(event_id="info", severity=Severity.INFO, score=0.1),
+            _event(event_id="watch", severity=Severity.WATCH),
+            _event(event_id="critique", severity=Severity.CRITICAL),
+        ]
+        enriched = enrich_events(
+            events, _ioda(0.9), _atlas(connected=1), concurrency=4, max_events=1
+        )
+        assert enriched[0].dataplane_verdict is DataplaneVerdict.NOT_ATTEMPTED
+        assert enriched[1].dataplane_verdict is DataplaneVerdict.NOT_ATTEMPTED
+        assert enriched[2].dataplane_verdict is DataplaneVerdict.CONFIRMED
+
+    def test_ordre_preserve_en_parallele(self):
+        events = [_event(event_id=f"evt-{i}", prefix=f"197.{i}.0.0/16") for i in range(12)]
+        enriched = enrich_events(events, _ioda(0.9), _atlas(connected=1), concurrency=4)
+        assert [e.event_id for e in enriched] == [e.event_id for e in events]
