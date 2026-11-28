@@ -286,9 +286,11 @@ def _enrich_dataplane(settings: Settings, events: list[Event]) -> list[Event]:
                 ioda,
                 atlas,
                 radar,
-                cfg.dataplane_min_severity,
-                cfg.ioda_outage_threshold,
-                cfg.atlas_connected_floor,
+                min_severity=cfg.dataplane_min_severity,
+                outage_threshold=cfg.ioda_outage_threshold,
+                connected_floor=cfg.atlas_connected_floor,
+                concurrency=cfg.dataplane_concurrency,
+                max_events=cfg.dataplane_max_events,
             )
     except Exception as exc:
         log_http_error(log, "enrichissement plan de données indisponible", exc)

@@ -125,7 +125,11 @@ def ingest_broker(
         run.rows_out = report.downloaded
 
     console.print(f"Fichiers identifiés : {len(files)}")
-    console.print(json.dumps(report.as_dict(), indent=2))
+    console.print(
+        "Téléchargement : "
+        f"réussis={report.downloaded}, ignorés={report.skipped}, "
+        f"échecs={report.failed}, volume={report.bytes_total} octets"
+    )
     if not dry_run and report.failed and not report.downloaded:
         typer.secho(
             f"Aucun fichier téléchargé ({report.failed} échecs) : vérifier l'accès réseau — "
@@ -200,7 +204,10 @@ def etl_curate(
     totals = curate_range(
         settings, catalog, _parse_date(from_), _parse_date(to), _split(collectors), synthetic
     )
-    console.print(json.dumps(totals, indent=2))
+    console.print(
+        "Curation terminée : "
+        f"éléments={totals.get('elements', 0)}, lignes RIB={totals.get('rib_rows', 0)}"
+    )
 
 
 @etl_app.command("compact")
@@ -256,16 +263,26 @@ def analytics_compute(
     written = compute_all(
         settings, catalog, _parse_date(from_), _parse_date(to), window, _split(collectors)
     )
-    console.print(json.dumps(written, indent=2))
+    bilan = ", ".join(f"{nom}={nombre}" for nom, nombre in sorted(written.items()))
+    console.print(f"Indicateurs calculés : {bilan or 'aucune table écrite'}")
 
 
 @analytics_app.command("precompute")
-def analytics_precompute() -> None:
-    """Prépare la table des préfixes par AS utilisée par les fiches AS."""
+def analytics_precompute(
+    day: str | None = typer.Option(
+        None, "--day", help="Journée AAAA-MM-JJ à recalculer (défaut : toutes)"
+    ),
+) -> None:
+    """Prépare la table des préfixes par AS utilisée par les fiches AS.
+
+    La table est partitionnée par date : le pipeline cloud ne recalcule que la
+    journée en cours, sans relire les partitions des autres jours.
+    """
     settings, catalog = _bootstrap_runtime()
     from abrip.analytics.precompute import build_asn_prefix_stats
 
-    console.print(json.dumps(build_asn_prefix_stats(settings, catalog), indent=2))
+    result = build_asn_prefix_stats(settings, catalog, _parse_date(day) if day else None)
+    console.print(f"Précalcul des préfixes par AS terminé : {result['rows']} lignes")
 
 
 # --- détection -------------------------------------------------------------
@@ -295,7 +312,19 @@ def detect_run(
         fenetre = (_parse_date(to) - _parse_date(from_)).days + 2
         incidents = load_recent_incidents(settings, fenetre)
         result["alerting"] = notify_incidents(settings, catalog, incidents)
-    console.print(json.dumps(result, indent=2))
+    evenements = ", ".join(
+        f"{nom}={nombre}"
+        for nom, nombre in sorted(result.items())
+        if isinstance(nombre, int) and nom != "alerting"
+    )
+    console.print(f"Détection terminée : {evenements or 'aucun événement'}")
+    if "alerting" in result:
+        alerte = result["alerting"]
+        if isinstance(alerte, dict):
+            details = ", ".join(f"{nom}={nombre}" for nom, nombre in sorted(alerte.items()))
+            console.print(f"Alertes : {details}")
+        else:
+            console.print(f"Alertes : {alerte}")
 
 
 @detect_app.command("alert")

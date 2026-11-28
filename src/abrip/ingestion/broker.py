@@ -125,7 +125,10 @@ class BrokerClient:
                 raw = self._search_pages(collector, start, end, file_type)
                 files.extend(self._to_files(raw, collector, file_type))
                 log.info(
-                    "broker interrogé",
+                    "broker interrogé: collecteur=%s type=%s fichiers=%d",
+                    collector.name,
+                    file_type,
+                    len(raw),
                     extra={"collector": collector.name, "files": len(raw), "type": file_type},
                 )
             except Exception as exc:

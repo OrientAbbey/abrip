@@ -331,7 +331,12 @@ class RunContext:
         self.run_id = self.catalog.start_run(self.stage, self.params)
         self._token = current_run_id.set(self.run_id)
         self._t0 = time.perf_counter()
-        log.info("étape démarrée", extra={"stage": self.stage, "params": self.params})
+        log.info(
+            "étape démarrée: %s (paramètres: %s)",
+            self.stage,
+            self.params or {},
+            extra={"stage": self.stage, "params": self.params},
+        )
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -346,7 +351,11 @@ class RunContext:
             notes=None if exc is None else f"{exc_type.__name__}: {exc}",
         )
         log.info(
-            "étape terminée",
+            "étape terminée: %s — statut=%s durée=%.2fs lignes=%d",
+            self.stage,
+            status,
+            duration,
+            self.rows_out,
             extra={
                 "stage": self.stage,
                 "status": status,

@@ -134,21 +134,29 @@ pourtant dans de petites tables, une par jour (`analytics/daily.py`) :
 
 ## Précalcul des fiches AS
 
-`abrip analytics precompute` écrit une table `asn_prefix_stats` (une ligne par
-`asn`, `prefix` : mises à jour, première et dernière date, pairs distincts) en
-une seule passe sur `bgp_elements`. La fiche d'un AS la lit au lieu de
-regrouper les cinquante millions de lignes à chaque appel ; à défaut de table
-courante, l'API retombe sur l'ancien calcul direct, sans changement de réponse.
-La table est jugée périmée dès qu'une partition curée est plus récente qu'elle.
+`abrip analytics precompute` écrit `asn_prefix_stats` (une ligne par `asn`,
+`prefix` et par jour : mises à jour, première et dernière date, pairs
+distincts), en une partition par journée curée. Le pipeline cloud ne recalcule
+que le jour traité (`--day`) ; l'API agrège les partitions à la lecture (somme
+des mises à jour, minimum/maximum des bornes et nombre de pairs distincts sur
+toute la fenêtre). Le précalcul conserve une ligne par paire `(asn, prefix,
+jour, peer)`, ce qui permet de retrouver exactement les `peers` distincts de
+l'ancien calcul. La fiche d'un AS lit cette table au lieu de regrouper les
+cinquante millions de lignes à chaque appel ; à défaut de table complète et
+courante, l'API retombe sur l'ancien calcul direct sans changement de réponse.
+
+En production, les Parquet sont distants : l'API fait foi sur la présence de la
+table dans le manifeste (regénéré après une matrice entièrement réussie), faute
+d'accès aux dates de modification locales.
 
 La vue d'ensemble peut être préchauffée au démarrage de chaque worker avec
 `ABRIP_API__PREWARM=true` : le cache mémoire de la synthèse 7 jours est rempli
 avant le premier appel, au prix d'un démarrage un peu plus long. Cela déplace le
 coût, il ne le supprime pas.
 
-Les tests vérifient l'égalité stricte entre les deux chemins sur le jeu de
-démo (`tests/test_precalcul.py`) ; le gain à 50 M de lignes n'a pas été
-re-mesuré après cette passe.
+Les tests vérifient l'égalité des compteurs et bornes temporelles entre les deux
+chemins sur le jeu de démo (`tests/test_precalcul.py`), ainsi que la borne des
+pairs ; le gain à 50 M de lignes n'a pas été re-mesuré après cette passe.
 
 ## Ce qui ne passe pas encore à l'échelle
 

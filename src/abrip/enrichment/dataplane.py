@@ -23,6 +23,7 @@ deux domaines continue de fonctionner normalement, simplement sans confirmation.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -346,31 +347,74 @@ def enrich_events(
     min_severity: str = "watch",
     outage_threshold: float = IODA_OUTAGE_THRESHOLD,
     connected_floor: float = ATLAS_CONNECTED_FLOOR,
+    concurrency: int = 8,
+    max_events: int = 0,
 ) -> list[Event]:
     """Confirme chaque événement éligible et rétrograde les faux positifs probables.
 
     Seuls les événements ``watch`` ou ``critical`` sont soumis à confirmation
     (configurable via ``enrichment.dataplane_min_severity``) : dépenser un
     appel réseau sur un événement déjà ``info`` n'apporterait rien.
+
+    Les confirmations sont menées en parallèle (``concurrency``) car chacune
+    coûte jusqu'à trois appels HTTP. ``max_events`` borne le travail total, les
+    événements les plus graves étant traités en priorité : au-delà du plafond,
+    le verdict reste inconnu au lieu de retarder toute la publication.
     """
     from abrip.models import Severity
 
     order = {Severity.INFO: 0, Severity.WATCH: 1, Severity.CRITICAL: 2}
-    floor = order[Severity(min_severity)]
+    try:
+        floor = order[Severity(min_severity)]
+    except ValueError as exc:
+        raise ValueError(f"gravité minimale inconnue : {min_severity}") from exc
+
+    eligibles = [index for index, event in enumerate(events) if order[event.severity] >= floor]
+    ignores = 0
+    if max_events > 0 and len(eligibles) > max_events:
+        # Les plus graves d'abord, à gravité égale l'ordre d'origine.
+        prioritaires = sorted(
+            eligibles, key=lambda index: order[events[index].severity], reverse=True
+        )
+        ignores = len(eligibles) - max_events
+        eligibles = sorted(prioritaires[:max_events])
+
+    def confirmer(index: int) -> tuple[int, DataplaneReport]:
+        try:
+            report = confirm_event(
+                events[index], ioda, atlas, radar, outage_threshold, connected_floor
+            )
+        except Exception as exc:  # une source qui casse ne doit pas arrêter la détection
+            log_http_error(log, "confirmation plan de données impossible", exc)
+            report = DataplaneReport(DataplaneVerdict.INCONCLUSIVE, {})
+        return index, report
+
+    rapports: dict[int, DataplaneReport] = {}
+    if eligibles:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            for index, report in pool.map(confirmer, eligibles):
+                rapports[index] = report
 
     enriched: list[Event] = []
-    for event in events:
-        if order[event.severity] < floor:
+    for index, event in enumerate(events):
+        rapport = rapports.get(index)
+        if rapport is None:
             enriched.append(event)
             continue
-        report = confirm_event(event, ioda, atlas, radar, outage_threshold, connected_floor)
         updated = event.model_copy(
-            update={"dataplane_verdict": report.verdict, "dataplane_evidence": report.evidence}
+            update={"dataplane_verdict": rapport.verdict, "dataplane_evidence": rapport.evidence}
         )
         # Un `critical` contredit par les sources consultées est probablement
         # un changement de routage sans impact réel : on le rétrograde plutôt
         # que de laisser une fausse alerte au sommet.
-        if report.verdict is DataplaneVerdict.CONTRADICTED and event.severity is Severity.CRITICAL:
+        if rapport.verdict is DataplaneVerdict.CONTRADICTED and event.severity is Severity.CRITICAL:
             updated = updated.model_copy(update={"severity": Severity.WATCH})
         enriched.append(updated)
+
+    if ignores:
+        log.info(
+            "enrichissement plan de données: %d événements au-delà du plafond laissés sans verdict",
+            ignores,
+            extra={"skipped": ignores, "max_events": max_events},
+        )
     return enriched

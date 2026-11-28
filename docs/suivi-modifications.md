@@ -319,6 +319,23 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - [x] `.github/workflows/parsers.yml` + `tests/test_parseurs_optionnels.py` : job dédié avec `--all-extras` et un vrai fichier MRT public, testé localement sur `bgpkit` et `mrtparse` (2 tests réussis).
 - [x] Vérification : 19 tests dédiés, 40 tests de tri/précalcul/détection/qualification, ruff et mypy OK.
 
+## Lot 19 — Visibilité et vitesse du pipeline — **terminé**
+
+### 19.1 Diagnostic du run annulé — **fait**
+- [x] Run `46126686402` : les quatre premiers jobs ont été **annulés à 6 h 00** par `timeout-minutes: 360`, sans indication d'étape. Mesures du run précédent : ingestion 7 min 23 s (798 fichiers, 6,3 Go), curation 2 h 56 min puis OOM du tri.
+- [x] Causes identifiées : parsing élément par élément (`to_dict()`), analyse `ipaddress` répétée par ligne, sept détecteurs relisant la journée, et **enrichissement séquentiel** (trois appels HTTP par événement, timeout 15 s).
+
+### 19.2 Corrections — **fait**
+- [x] `BgpkitParser` utilise `iter_tuple_batches` (champs explicites, lots de 20 000) : 5 720 → 8 270 éléments/s sur le fichier public d'exemple.
+- [x] `normalize.prefix_info`/`is_bogon_prefix` mémoïsent l'analyse des préfixes (`lru_cache`, 500 k entrées, soit ~150 Mo au pire).
+- [x] `enrich_events` confirme en parallèle (`dataplane_concurrency`, 8) et borne le travail (`dataplane_max_events`, 500, les plus graves d'abord) ; l'ordre des événements est préservé.
+- [x] `analytics/precompute.py` : `asn_prefix_stats` partitionnée par jour et par pair (`date=AAAA-MM-JJ/`), option `--day` pour le job journalier ; l'API agrège les partitions et recalcule les pairs distincts sur toute la fenêtre. En mode distant, le manifeste fait foi ; une journée curée sans partition rend la table incomplète (repli sur le calcul direct).
+- [x] `pipeline.yml` : `max-parallel: 7`, **une étape GitHub par phase** (`--stage ingest|curate|analytics|detect|precompute|publish`), durée de chaque phase affichée, `concurrency` pour empêcher deux runs de se chevaucher ; la liste des jours est résumée sans JSON sur la console.
+- [x] Logs auto-suffisants en texte sur la console CI (pas de JSON) : nom et durée des étapes, collecteur/type/nombre de fichiers du broker, fichier/octet ingérés et bilan de curation.
+- [x] `scripts/bench/benchmark_sort.py` : comparaison DuckDB référence / DuckDB réglé / Polars streaming sur partition locale (durée, pic RAM, fichiers temporaires, empreinte de toutes les colonnes) et **mesure des requêtes « fiche préfixe »** sur un échantillon déterministe de préfixes réels, baseline non triée puis chaque variante, médiane/p95 à cache chaud ; `--report-json` et `--delete-outputs`. Smoke test sur les 27 577 lignes de démonstration ; benchmark sur une partition réelle représentative **à faire**, tri cloud toujours désactivé.
+- [x] `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py` et `.github/workflows/benchmark-sort.yml` : workflow manuel réservé à `main`, qui valide date/collecteur et borne toutes les ressources avant téléchargement, télécharge une seule partition du dataset privé (chemins confinés, plafond 2 Gio), lance le benchmark en supprimant chaque sortie après mesure et ne conserve que le rapport JSON/Markdown en artefact.
+- [x] Vérification : 911 tests réussis et 2 ignorés sur la suite complète, dont 41 tests du benchmark et du workflow (validation des entrées, échantillonnage, lectures fiche préfixe, suppressions et garde-fous) ; ruff et mypy OK ; parsing réel de 8 160 éléments sur un MRT public.
+
 ## Vérification finale du lot 1 + 2
 
 | Vérification | Résultat |
@@ -391,6 +408,7 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 | 2026-11-26 | Lot 16 — détection sub-horaire | `anomaly/subhour.py`, `anomaly/engine.py`, `configs/detection.yaml`, `tests/test_detection_subhoraire.py` | Détecteur 15 min opt-in ; 4 tests dédiés, feuille de route complète |
 | 2026-11-27 | Lot 17 — déploiement cloud | `storage/remote.py`, `api/deps.py`, `scripts/deploy/*`, `.github/workflows/*`, `render.yaml`, `Dockerfile` | Lecture HTTPS sans disque local, pipeline GitHub Actions et publication HF ; 12 tests dédiés |
 | 2026-11-28 | Lot 18 — optimisation pipeline | `analyse-optimisation-pipeline.md`, `storage/parquet.py`, `scripts/deploy/*`, `.github/workflows/{pipeline,parsers}.yml` | Tri désactivé dans le cloud, matrix 1 jour/job, job parseurs --all-extras ; 19 tests dédiés |
+| 2026-11-28 | Lot 19 — visibilité et vitesse | `etl/{mrt_parser,normalize}.py`, `enrichment/dataplane.py`, `config.py`, `analytics/precompute.py`, `api/{deps.py,routers/explore.py}`, `cli.py`, `storage/catalog.py`, `ingestion/*`, `scripts/deploy/run_pipeline.py`, `pipeline.yml`, `scripts/bench/benchmark_sort.py`, `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py`, `.github/workflows/benchmark-sort.yml` | Étapes visibles + durées, parsing par lots, enrichissement parallèle borné, précalcul partitionné par jour, logs explicites, benchmark Polars/DuckDB avec mesure des fiches préfixe et workflow manuel sur partition privée ; 911 tests réussis (dont 41 benchmark/workflow), 2 ignorés |
 
 ## Bilan
 
@@ -412,4 +430,5 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - **Lot 16 :** terminé : détecteur sub-horaire opt-in ; la feuille de route est désormais complète.
 - **Lot 17 :** terminé : déploiement intégralement dans le cloud, sans carte ni machine locale, avec lecture distante des Parquet via DuckDB `httpfs`.
 - **Lot 18 :** terminé : pipeline parallélisé par jour, tri cloud désactivé, test CI des parseurs sur un vrai MRT ; BGPStream écarté.
-- **Réserves restantes :** calibrer `subhour_withdrawal` sur de vraies données, réactiver le tri après benchmark ou corriger les endpoints « fiche préfixe » directs, re-mesurer le précalcul à 50 M de lignes, et poursuivre la qualification humaine (tâche organisationnelle).
+- **Lot 19 :** terminé : six étapes visibles avec durées, parsing par lots (`iter_tuple_batches`), mémoïsation des préfixes, enrichissement parallèle plafonné, précalcul journalier partitionné et logs auto-suffisants ; benchmark Polars/DuckDB outillé.
+- **Réserves restantes :** mesurer le premier run étagé pour décider d'une parallélisation de la curation par collecteur, exécuter le benchmark Polars/DuckDB avant toute réactivation du tri, calibrer `subhour_withdrawal` sur de vraies données, re-mesurer le précalcul à 50 M de lignes, et poursuivre la qualification humaine (tâche organisationnelle).

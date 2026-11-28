@@ -43,7 +43,7 @@ TABLES: dict[str, tuple[str, str]] = {
     "metric_rpki_coverage": ("analytics", "metric_rpki_coverage/**/*.parquet"),
     "daily_prefix_origin": ("analytics", "daily_prefix_origin/**/*.parquet"),
     "daily_adjacency": ("analytics", "daily_adjacency/**/*.parquet"),
-    "asn_prefix_stats": ("analytics", "asn_prefix_stats/*.parquet"),
+    "asn_prefix_stats": ("analytics", "asn_prefix_stats/**/*.parquet"),
     "ref_asn": ("reference", "ref_asn/*.parquet"),
     "ref_roa": ("reference", "ref_roa/*.parquet"),
     "ref_as_rel": ("reference", "ref_as_rel/*.parquet"),
@@ -124,6 +124,30 @@ class DataAccess:
         root_name, pattern = TABLES[table]
         base = self._roots[root_name] / pattern.split("/")[0]
         return base.exists() and any(base.rglob("*.parquet"))
+
+    def partition_values(self, table: str, key: str) -> set[str]:
+        """Retourne les valeurs d'une partition Hive (par ex. ``date=...``)."""
+        if table not in TABLES:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "unknown_table", "message": f"Table inconnue : {table}"},
+            )
+        if self.remote_base is not None:
+            paths = self._manifest.get(table, []) if self._manifest else []
+            return {
+                segment.split("=", 1)[1]
+                for path in paths
+                for segment in path.split("/")
+                if segment.startswith(f"{key}=")
+            }
+
+        root_name, pattern = TABLES[table]
+        base = self._roots[root_name] / pattern.split("/")[0]
+        return {
+            partition.name.split("=", 1)[1]
+            for partition in base.glob(f"{key}=*")
+            if partition.is_dir()
+        }
 
     def require(self, table: str) -> str:
         if not self.exists(table):

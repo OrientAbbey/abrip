@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from abrip.analytics.precompute import ASN_PREFIX_STATS
 from abrip.api.deps import DataAccess, DataUnavailable
 from abrip.config import get_settings
 from abrip.storage.remote import file_url, load_manifest
@@ -67,6 +68,26 @@ def test_table_distante_sans_fichier_local():
         pass
     else:
         raise AssertionError("une table absente doit lever DataUnavailable")
+
+
+def test_valeurs_de_partitions_depuis_manifest_distant():
+    settings = get_settings().model_copy(deep=True)
+    settings.remote_data_url = BASE
+    data = DataAccess(
+        settings,
+        manifest={
+            "bgp_elements": [
+                f"{BASE}/curated/bgp_elements/date=2026-11-20/part-00000.parquet",
+                f"{BASE}/curated/bgp_elements/date=2026-11-21/part-00000.parquet",
+            ],
+            "asn_prefix_stats": [
+                f"{BASE}/analytics/asn_prefix_stats/date=2026-11-20/part-00000.parquet",
+            ],
+        },
+    )
+
+    assert data.partition_values("bgp_elements", "date") == {"2026-11-20", "2026-11-21"}
+    assert data.partition_values(ASN_PREFIX_STATS, "date") == {"2026-11-20"}
 
 
 def test_mode_local_reste_identique():

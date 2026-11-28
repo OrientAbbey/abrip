@@ -12,6 +12,12 @@ on:
         description: "Dernier jour (AAAA-MM-JJ), par défaut hier"
         required: false
 
+# Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
+# ils écriraient les mêmes partitions du dataset HF.
+concurrency:
+  group: pipeline-donnees
+  cancel-in-progress: false
+
 jobs:
   dates:
     runs-on: ubuntu-latest
@@ -38,15 +44,23 @@ jobs:
                             for i in range((end - start).days + 1)]))
           ')
           echo "days=$DAYS" >> "$GITHUB_OUTPUT"
-          echo "Fenêtre : $DEBUT → $FIN ($DAYS)"
+          NB_JOURS=$(DEBUT="$DEBUT" FIN="$FIN" python3 -c '
+          import datetime as dt, os
+          debut = dt.date.fromisoformat(os.environ["DEBUT"])
+          fin = dt.date.fromisoformat(os.environ["FIN"])
+          print(max(0, (fin - debut).days + 1))
+          ')
+          echo "Fenêtre : $DEBUT → $FIN ($NB_JOURS jours)"
 
   pipeline:
     needs: dates
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
-      # Un job lourd par jour, au plus 4 en parallèle sur le quota gratuit.
-      max-parallel: 4
+      # Un job par jour : chaque journée tient largement sous la limite de 6 h.
+      # Le quota gratuit autorise 20 jobs concurrents, 7 jours partent donc
+      # ensemble ; au-delà, GitHub met simplement les suivants en file.
+      max-parallel: 7
       fail-fast: false
       matrix:
         day: ${{ fromJson(needs.dates.outputs.days) }}
@@ -56,6 +70,10 @@ jobs:
       # Le tri des partitions est désactivé dans le cloud : il débordait du
       # disque temporaire sur de vraies données (voir docs/analyse-optimisation-pipeline.md).
       ABRIP_ETL__SORT_PARTITIONS: "false"
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      JOUR: ${{ matrix.day }}
     steps:
       - uses: actions/checkout@v7
 
@@ -64,15 +82,43 @@ jobs:
       - name: Installer le projet et le parseur MRT rapide
         run: uv sync --locked --extra bgpkit
 
-      - name: Ingestion, curation, détection du ${{ matrix.day }}
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
-          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      # Une étape par phase : la progression devient visible dans l'interface
+      # et chaque durée est affichée par le script.
+      - name: "1/6 Ingestion MRT (updates + RIB)"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
-            --from "${{ matrix.day }}" --to "${{ matrix.day }}" \
-            --hf-repo "$HF_DATASET_REPO" --no-manifest
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage ingest --no-manifest
+
+      - name: "2/6 Curation"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage curate --no-manifest
+
+      - name: "3/6 Indicateurs"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage analytics --no-manifest
+
+      - name: "4/6 Détection"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage detect --no-manifest
+
+      - name: "5/6 Précalcul"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage precompute --no-manifest
+
+      - name: "6/6 Publication Hugging Face"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage publish --no-manifest
 
   finalize:
     needs: pipeline

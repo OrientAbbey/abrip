@@ -11,6 +11,7 @@ import ipaddress
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 # ASN reserves (RFC 6996, 7300, 5398) : ne doivent pas apparaitre en origine publique.
@@ -56,9 +57,20 @@ def is_private_asn(asn: int) -> bool:
     return asn in RESERVED_ASNS or any(low <= asn <= high for low, high in PRIVATE_ASN_RANGES)
 
 
+@lru_cache(maxsize=500_000)
+def _network(prefix: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """Analyse un préfixe une seule fois.
+
+    ``ipaddress.ip_network`` coûte plusieurs microsecondes ; sur une journée de
+    MRT (dizaines de millions d'éléments, quelques millions de préfixes
+    distincts) la mémoïsation représente l'essentiel du gain de ``to_element_dict``.
+    """
+    return ipaddress.ip_network(prefix, strict=False)
+
+
 def is_bogon_prefix(prefix: str) -> bool:
     try:
-        network = ipaddress.ip_network(prefix, strict=False)
+        network = _network(prefix)
     except ValueError:
         return True
     return any(
@@ -69,7 +81,7 @@ def is_bogon_prefix(prefix: str) -> bool:
 
 def prefix_info(prefix: str) -> tuple[int, int]:
     """Retourne (version IP, longueur du masque)."""
-    network = ipaddress.ip_network(prefix, strict=False)
+    network = _network(prefix)
     return network.version, network.prefixlen
 
 
