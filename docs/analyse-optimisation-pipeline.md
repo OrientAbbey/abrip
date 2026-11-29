@@ -285,13 +285,23 @@ variantes DuckDB préservent exactement le contenu ; Polars produit le même
 nombre de lignes mais une empreinte différente et est donc disqualifié tant que
 la divergence n'est pas expliquée.
 
-**Décision : le tri cloud reste désactivé.** Le gain est réel mais mesuré sur
-une heure de données seulement : la curation d'une journée complète dépasse le
-timeout CI de 6 h (run `46196792346`, annulé après 5 h 55), et rien ne prouve
-qu'un tri sur une partition complète tienne dans la mémoire et le disque du
-runner — c'est précisément la cause de l'OOM initiale. Il faut d'abord rendre
-la curation journalière soutenable, puis refaire la mesure sur une journée
-entière avant d'envisager `etl.sort_partitions=true`.
+La curation journalière est désormais soutenable : sur le run
+[`46261022274`](https://github.com/OrientAbbey/abrip/actions/runs/46261022274),
+`ingest,curate,publish` pour `rrc19` a terminé en 14 min 12, avec **59 650 291
+éléments** curés en parallèle (contre 5 h 55 et un timeout auparavant). Le
+benchmark a alors été relancé sur cette partition complète
+(`date=2026-11-20`, run [`46262453043`](https://github.com/OrientAbbey/abrip/actions/runs/46262453043)) :
+le tri DuckDB échoue avec `_duckdb.OutOfMemoryException` à **2,9 / 3,0 Gio**
+de répertoire temporaire utilisé. Le budget disque prudemment plafonné du
+workflow (3 Gio) empêche ainsi la saturation du runner, mais confirme qu'une
+journée entière ne peut pas être triée dans ces limites.
+
+**Décision finale : le tri cloud reste désactivé** (`etl.sort_partitions=false`).
+Le gain de lecture mesuré sur l'échantillon d'une heure (~71 %) ne se
+transpose pas : la partition réelle complète dépasse le budget mémoire/disque
+disponible, qui était déjà la cause de l'OOM initiale. Une réactivation
+nécessiterait un runner nettement plus capacitaire ou un tri partitionné par
+préfixe, et une nouvelle mesure sur une journée entière.
 
 ## 12. Non retenu
 
