@@ -26,7 +26,7 @@ def _module_benchmark():
 
 
 def _ecrire_partition(path: Path) -> None:
-    path.mkdir(parents=True)
+    path.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
     try:
         con.execute(
@@ -207,6 +207,35 @@ def test_empreintes_par_colonne_isolent_la_divergence(tmp_path):
     assert set(avant) == {"prefix", "ts", "peer_asn", "origin_asn", "elem_type", "as_path_dedup"}
     assert apres["peer_asn"] != avant["peer_asn"]
     assert apres["prefix"] == avant["prefix"]
+
+
+def test_polars_preserve_les_colonnes_de_partition(tmp_path):
+    racine = tmp_path / "entree"
+    partition = racine / "date=2026-11-21" / "collector=rrc19"
+    _ecrire_partition(partition)
+
+    resultat = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--input",
+            str(racine),
+            "--variantes",
+            "polars",
+            "--query-samples",
+            "1",
+            "--query-repeats",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert resultat.returncode == 0, resultat.stdout + resultat.stderr
+    assert "Divergence Polars" not in resultat.stdout
+    assert "| oui |" in resultat.stdout
 
 
 def test_variantes_inconnues_refusees(tmp_path):

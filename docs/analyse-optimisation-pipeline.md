@@ -286,7 +286,10 @@ nombre de lignes mais une empreinte différente et est donc disqualifié tant qu
 la divergence n'est pas expliquée. Le benchmark affiche désormais, en cas
 d'écart, la liste des colonnes concernées et leurs types avant/après ; le
 paramètre `--variantes` (et l'entrée du workflow du même nom) permet de ne
-lancer que `polars` pour isoler son comportement.
+lancer que `polars` pour isoler son comportement. Deux causes ont été
+identifiées et corrigées : Polars ne lisait pas la colonne Hive `date` sans
+`hive_partitioning=True`, et l'empreinte globale dépendait de l'ordre des
+colonnes (les colonnes sont désormais projetées par ordre alphabétique).
 
 La curation journalière est désormais soutenable : sur le run
 [`46261022274`](https://github.com/OrientAbbey/abrip/actions/runs/46261022274),
