@@ -102,7 +102,7 @@ def test_curate_day_utilise_le_pool_au_dela_de_deux_fichiers(tmp_path, monkeypat
 def test_worker_rib_ne_garde_que_les_etats_de_table(tmp_path):
     class ParseurRib:
         def parse(self, path, collector):
-            for elem_type in ("R", "A"):
+            for elem_type in ("R", "A", "W"):
                 yield {
                     "elem_type": elem_type,
                     "ts": 1_700_000_000,
@@ -123,6 +123,6 @@ def test_worker_rib_ne_garde_que_les_etats_de_table(tmp_path):
         (Path("rib.gz"), "rrc19", ParseurRib(), cible, 0, 10, "zstd", datetime(2026, 11, 21))
     )
 
-    assert lignes == 1
-    assert pl.read_parquet(sorted(cible.glob("*.parquet"))).height == 1
+    assert lignes == 2
+    assert pl.read_parquet(sorted(cible.glob("*.parquet"))).height == 2
     assert BGP_ELEMENTS_SCHEMA  # le schéma de la table sœur reste inchangé
