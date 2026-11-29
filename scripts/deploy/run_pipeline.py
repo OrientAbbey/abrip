@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -194,6 +195,11 @@ def main() -> None:
         help="ne pas écrire manifest.json/README : un job final s'en charge (matrix journalière)",
     )
     args = parser.parse_args()
+
+    if args.collectors and not re.fullmatch(
+        r"[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*", args.collectors
+    ):
+        parser.error("--collectors doit être une liste de noms séparés par des virgules")
 
     token = os.environ.get("HF_TOKEN")
     if not token:

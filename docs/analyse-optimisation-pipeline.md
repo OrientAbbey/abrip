@@ -244,7 +244,10 @@ Le pipeline complet d'une journée ne tient pas dans la limite CI de 6 h :
 mesure faite sur un vrai fichier MRT, la curation traite ~18 000 éléments/s,
 soit plusieurs dizaines de millions d'éléments pour cinq collecteurs. Le run
 `46196792346` a ainsi été annulé après 5 h 55 sans atteindre la publication.
-Le workflow propose donc un échantillon **réel mais partiel** : en cochant
+La curation parallélise désormais les fichiers sur quatre processus et le
+workflow accepte un paramètre `collectors`, ce qui permet de traiter une
+journée complète d'un seul collecteur dans la limite de temps. Le workflow
+propose aussi un échantillon **réel mais partiel** : en cochant
 `prepare_sample` et en choisissant une heure,
 `scripts/bench/preparer_partition_bench.py` cure au plus 12 fichiers `updates`
 de 5 minutes d'un collecteur RIPE public, puis les publie dans le dataset HF au

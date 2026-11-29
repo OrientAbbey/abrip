@@ -11,8 +11,11 @@ import gc
 import shutil
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import polars as pl
 
@@ -75,6 +78,80 @@ def curate_file(
         yield record
 
 
+# Au-delà de deux fichiers, le parsing est parallélisé : un fichier d'updates
+# de 5 min contient ~90 000 éléments et prend ~1 s, mais une journée en contient
+# des dizaines de millions. Quatre processus suffisent sur un runner GitHub.
+_PARALLELE_MAX = 4
+_SEUIL_PARALLELE = 2
+_BATCH_WORKER = 200_000
+
+
+def _worker_elements(
+    tache: tuple[Path, str, MRTParser, Path, int, bool, bool, int, str],
+) -> int:
+    """Cure un fichier dans un fragment Parquet distinct (processus isolé)."""
+    (
+        chemin,
+        collecteur,
+        parser,
+        dossier,
+        index,
+        drop_v6,
+        keep_communities,
+        batch_rows,
+        compression,
+    ) = tache
+    settings = cast(
+        Any,
+        SimpleNamespace(etl=SimpleNamespace(drop_ipv6=drop_v6, keep_communities=keep_communities)),
+    )
+    with ParquetBatchWriter(
+        dossier,
+        BGP_ELEMENTS_SCHEMA,
+        batch_rows=batch_rows,
+        compression=compression,
+        prefix=f"part-{index:05d}",
+    ) as writer:
+        writer.extend(curate_file(chemin, collecteur, settings, parser))
+    return writer.rows_written
+
+
+def _worker_rib(
+    tache: tuple[Path, str, MRTParser, Path, int, int, str, datetime],
+) -> int:
+    """Cure un fichier RIB dans un fragment Parquet distinct."""
+    chemin, collecteur, parser, dossier, index, batch_rows, compression, snapshot = tache
+    with ParquetBatchWriter(
+        dossier,
+        RIB_SNAPSHOT_SCHEMA,
+        batch_rows=batch_rows,
+        compression=compression,
+        prefix=f"part-{index:05d}",
+    ) as writer:
+        for record in parser.parse(chemin, collecteur):
+            if record["elem_type"] != "R":
+                continue
+            writer.add(
+                {
+                    "snapshot_ts": record["ts"] or snapshot,
+                    "collector": collecteur,
+                    "peer_asn": record["peer_asn"],
+                    "prefix": record["prefix"],
+                    "prefix_ip_version": record["prefix_ip_version"],
+                    "prefix_len": record["prefix_len"],
+                    "origin_asn": record["origin_asn"],
+                    "as_path_dedup": record["as_path_dedup"],
+                    "as_path_len": record["as_path_len"],
+                }
+            )
+    return writer.rows_written
+
+
+def _parallele(taches: list) -> list[int]:
+    with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
+        return list(pool.map(_worker_elements, taches))
+
+
 def curate_day(
     settings: Settings,
     catalog: Catalog,
@@ -107,25 +184,50 @@ def curate_day(
         for stale in target.glob("*.parquet"):  # idempotence
             stale.unlink()
 
-        with ParquetBatchWriter(
-            target,
-            BGP_ELEMENTS_SCHEMA,
-            batch_rows=settings.etl.batch_rows,
-            compression=settings.etl.compression,
-        ) as writer:
-            for path, _file_type in entries:
-                if synthetic:
-                    from abrip.demo.generator import generate_day
+        if not synthetic and len(entries) > _SEUIL_PARALLELE:
+            taches = [
+                (
+                    path,
+                    collector,
+                    parser,
+                    target,
+                    index,
+                    settings.etl.drop_ipv6,
+                    settings.etl.keep_communities,
+                    min(settings.etl.batch_rows, _BATCH_WORKER),
+                    settings.etl.compression,
+                )
+                for index, (path, _file_type) in enumerate(entries)
+            ]
+            rows_written = sum(_parallele(taches))
+            log.info(
+                "curation parallèle: collecteur=%s fichiers=%d éléments=%d",
+                collector,
+                len(taches),
+                rows_written,
+                extra={"collecteur": collector, "fichiers": len(taches), "elements": rows_written},
+            )
+        else:
+            with ParquetBatchWriter(
+                target,
+                BGP_ELEMENTS_SCHEMA,
+                batch_rows=settings.etl.batch_rows,
+                compression=settings.etl.compression,
+            ) as writer:
+                for path, _file_type in entries:
+                    if synthetic:
+                        from abrip.demo.generator import generate_day
 
-                    writer.extend(
-                        generate_day(collector, datetime.combine(day, datetime.min.time()))
-                    )
-                else:
-                    writer.extend(curate_file(path, collector, settings, parser))
-                gc.collect()  # liberation explicite entre fichiers
-        totals["elements"] += writer.rows_written
+                        writer.extend(
+                            generate_day(collector, datetime.combine(day, datetime.min.time()))
+                        )
+                    else:
+                        writer.extend(curate_file(path, collector, settings, parser))
+                    gc.collect()  # liberation explicite entre fichiers
+            rows_written = writer.rows_written
+        totals["elements"] += rows_written
 
-        if writer.rows_written:
+        if rows_written:
             if settings.etl.sort_partitions:
                 sort_partition(
                     target,
@@ -136,9 +238,7 @@ def curate_day(
                     max_temp_size=settings.etl.sort_max_temp_size,
                 )
             size = sum(f.stat().st_size for f in target.glob("*.parquet"))
-            catalog.register_partition(
-                "bgp_elements", str(target), writer.rows_written, size, run_id
-            )
+            catalog.register_partition("bgp_elements", str(target), rows_written, size, run_id)
 
         rib_rows = _curate_rib(settings, catalog, day, collector, run_id, synthetic)
         totals["rib_rows"] += rib_rows
@@ -165,43 +265,66 @@ def _curate_rib(
     tmp = target.parent / f".{target.name}.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
 
-    with ParquetBatchWriter(
-        tmp,
-        RIB_SNAPSHOT_SCHEMA,
-        batch_rows=settings.etl.batch_rows,
-        compression=settings.etl.compression,
-    ) as writer:
-        if synthetic:
-            from abrip.demo.generator import generate_rib
+    rib_files = (
+        []
+        if synthetic
+        else [(p, c) for p, c, t in _raw_files(settings, day, [collector]) if t in ("rib", "ribs")]
+    )
 
-            for hour in (0, 8, 16):
-                snapshot = datetime.combine(day, datetime.min.time()) + timedelta(hours=hour)
-                writer.extend(generate_rib(collector, snapshot))
-        else:
-            rib_files = [
-                (p, c) for p, c, t in _raw_files(settings, day, [collector]) if t in ("rib", "ribs")
-            ]
-            parser = _parser_for(settings, collector)
-            for path, _ in rib_files:
-                snapshot = datetime.combine(day, datetime.min.time())
-                for record in parser.parse(path, collector):
-                    if record["elem_type"] != "R":
-                        continue
-                    writer.add(
-                        {
-                            "snapshot_ts": record["ts"] or snapshot,
-                            "collector": collector,
-                            "peer_asn": record["peer_asn"],
-                            "prefix": record["prefix"],
-                            "prefix_ip_version": record["prefix_ip_version"],
-                            "prefix_len": record["prefix_len"],
-                            "origin_asn": record["origin_asn"],
-                            "as_path_dedup": record["as_path_dedup"],
-                            "as_path_len": record["as_path_len"],
-                        }
-                    )
+    if not synthetic and len(rib_files) > 1:
+        parser = _parser_for(settings, collector)
+        snapshot = datetime.combine(day, datetime.min.time())
+        taches = [
+            (
+                path,
+                collecteur,
+                parser,
+                tmp,
+                index,
+                min(settings.etl.batch_rows, _BATCH_WORKER),
+                settings.etl.compression,
+                snapshot,
+            )
+            for index, (path, collecteur) in enumerate(rib_files)
+        ]
+        with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
+            rows_written = sum(pool.map(_worker_rib, taches))
+    else:
+        with ParquetBatchWriter(
+            tmp,
+            RIB_SNAPSHOT_SCHEMA,
+            batch_rows=settings.etl.batch_rows,
+            compression=settings.etl.compression,
+        ) as writer:
+            if synthetic:
+                from abrip.demo.generator import generate_rib
 
-    if not writer.rows_written:
+                for hour in (0, 8, 16):
+                    snapshot = datetime.combine(day, datetime.min.time()) + timedelta(hours=hour)
+                    writer.extend(generate_rib(collector, snapshot))
+            else:
+                parser = _parser_for(settings, collector)
+                for path, _ in rib_files:
+                    snapshot = datetime.combine(day, datetime.min.time())
+                    for record in parser.parse(path, collector):
+                        if record["elem_type"] != "R":
+                            continue
+                        writer.add(
+                            {
+                                "snapshot_ts": record["ts"] or snapshot,
+                                "collector": collector,
+                                "peer_asn": record["peer_asn"],
+                                "prefix": record["prefix"],
+                                "prefix_ip_version": record["prefix_ip_version"],
+                                "prefix_len": record["prefix_len"],
+                                "origin_asn": record["origin_asn"],
+                                "as_path_dedup": record["as_path_dedup"],
+                                "as_path_len": record["as_path_len"],
+                            }
+                        )
+        rows_written = writer.rows_written
+
+    if not rows_written:
         shutil.rmtree(tmp, ignore_errors=True)
         return 0
 
@@ -210,11 +333,11 @@ def _curate_rib(
     catalog.register_partition(
         "rib_snapshots",
         str(target),
-        writer.rows_written,
+        rows_written,
         sum(f.stat().st_size for f in target.glob("*.parquet")),
         run_id,
     )
-    return writer.rows_written
+    return rows_written
 
 
 def curate_ris_live_window(
