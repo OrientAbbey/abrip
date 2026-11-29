@@ -15,6 +15,10 @@ on:
         description: "Collecteurs ciblés, séparés par des virgules (vide = tous)"
         required: false
         default: ""
+      stages:
+        description: "Phases à exécuter, séparées par des virgules"
+        required: false
+        default: "ingest,curate,analytics,detect,precompute,publish"
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -78,6 +82,7 @@ jobs:
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
       COLLECTEURS: ${{ inputs.collectors }}
+      STAGES: ${{ inputs.stages }}
       JOUR: ${{ matrix.day }}
     steps:
       - uses: actions/checkout@v7
@@ -89,6 +94,16 @@ jobs:
 
       # Une étape par phase : la progression devient visible dans l'interface
       # et chaque durée est affichée par le script.
+      - name: Valider les phases demandées
+        run: |
+          IFS=',' read -ra PHASES <<< "$STAGES"
+          for phase in "${PHASES[@]}"; do
+            case "$phase" in
+              ingest|curate|analytics|detect|precompute|publish) ;;
+              *) echo "Phase inconnue : $phase"; exit 1 ;;
+            esac
+          done
+
       - name: Valider les collecteurs ciblés
         run: |
           if [ -n "$COLLECTEURS" ] && ! [[ "$COLLECTEURS" =~ ^[A-Za-z0-9._,-]+$ ]]; then
@@ -98,36 +113,42 @@ jobs:
           echo "OPTIONS=--collectors $COLLECTEURS" >> "$GITHUB_ENV"
 
       - name: "1/6 Ingestion MRT (updates + RIB)"
+        if: ${{ contains(inputs.stages, 'ingest') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage ingest --no-manifest $OPTIONS
 
       - name: "2/6 Curation"
+        if: ${{ contains(inputs.stages, 'curate') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage curate --no-manifest $OPTIONS
 
       - name: "3/6 Indicateurs"
+        if: ${{ contains(inputs.stages, 'analytics') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage analytics --no-manifest $OPTIONS
 
       - name: "4/6 Détection"
+        if: ${{ contains(inputs.stages, 'detect') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage detect --no-manifest $OPTIONS
 
       - name: "5/6 Précalcul"
+        if: ${{ contains(inputs.stages, 'precompute') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage precompute --no-manifest $OPTIONS
 
       - name: "6/6 Publication Hugging Face"
+        if: ${{ contains(inputs.stages, 'publish') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
@@ -135,6 +156,7 @@ jobs:
 
   finalize:
     needs: pipeline
+    if: ${{ contains(inputs.stages, 'publish') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

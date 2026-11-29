@@ -153,6 +153,8 @@ def test_workflow_accepte_des_collecteurs_cibles():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
 
     assert "collectors:" in pipeline
+    assert "stages:" in pipeline
+    assert "if: ${{ contains(inputs.stages, 'curate') }}" in pipeline
     assert "OPTIONS=--collectors $COLLECTEURS" in pipeline
     assert "--stage curate --no-manifest $OPTIONS" in pipeline
     assert "max-parallel: 7" in pipeline
