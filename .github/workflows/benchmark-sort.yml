@@ -68,6 +68,11 @@ on:
         required: false
         default: "0"
         type: string
+      ooc_memory_budget_mb:
+        description: "Budget mémoire out-of-core Polars en Mio (0 = automatique)"
+        required: false
+        default: "0"
+        type: string
 
 concurrency:
   group: benchmark-tri
@@ -95,6 +100,7 @@ jobs:
       SAMPLE_HOUR: ${{ inputs.sample_hour }}
       VARIANTES: ${{ inputs.variantes }}
       STREAMING_CHUNK_SIZE: ${{ inputs.streaming_chunk_size }}
+      OOC_MEMORY_BUDGET_MB: ${{ inputs.ooc_memory_budget_mb }}
     steps:
       - uses: actions/checkout@v7
 
@@ -152,6 +158,7 @@ jobs:
             --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS" \
             --variantes "$VARIANTES" \
             --streaming-chunk-size "$STREAMING_CHUNK_SIZE" \
+            --ooc-memory-budget-mb "$OOC_MEMORY_BUDGET_MB" \
             --report-json "$RUNNER_TEMP/benchmark.json" \
             --delete-outputs | tee "$RUNNER_TEMP/benchmark.md"
 
