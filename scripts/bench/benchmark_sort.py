@@ -149,13 +149,21 @@ def _pic_memoire_mo() -> float | None:
 def _taille_dossier(chemin: Path) -> int:
     if not chemin.exists():
         return 0
-    return sum(f.stat().st_size for f in chemin.rglob("*") if f.is_file())
+    return sum(_taille_fichier(f) for f in chemin.rglob("*") if f.is_file())
+
+
+def _taille_fichier(fichier: Path) -> int:
+    """Un fichier de spill peut disparaître entre l'énumération et le stat."""
+    try:
+        return fichier.stat().st_size
+    except OSError:
+        return 0
 
 
 def _taille_dossier_sans_sorties(chemin: Path) -> int:
     """Exclut les fichiers Parquet finaux du volume temporaire."""
     return sum(
-        fichier.stat().st_size
+        _taille_fichier(fichier)
         for fichier in chemin.rglob("*")
         if fichier.is_file() and fichier.suffix != ".parquet"
     )
