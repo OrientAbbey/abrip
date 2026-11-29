@@ -188,6 +188,15 @@ def test_reglages_du_benchmark_bornees():
             module._valider_reglages(invalide)
 
 
+def test_taille_fichier_tolere_une_suppression_concurrente(tmp_path):
+    module = _module_benchmark()
+
+    assert module._taille_fichier(tmp_path / "disparu.ipc") == 0
+    present = tmp_path / "present.ipc"
+    present.write_bytes(b"12345")
+    assert module._taille_fichier(present) == 5
+
+
 def test_worker_polars_borne_le_chunk_streaming(monkeypatch, tmp_path):
     module = _module_benchmark()
     entree = tmp_path / "entree"
