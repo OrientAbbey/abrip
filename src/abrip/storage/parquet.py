@@ -12,6 +12,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import duckdb
 import polars as pl
 
 from abrip.logging_conf import get_logger
@@ -177,6 +178,28 @@ def drop_partition(root: Path, table: str, date: str, collector: str | None = No
         shutil.rmtree(path)
 
 
+def _trier_polars(
+    fragments: list[Path],
+    tmp: Path,
+    spill: Path,
+    by: tuple[str, ...],
+    *,
+    row_group_size: int,
+    compression: str,
+) -> int:
+    """Tri streaming avec débordement disque (Polars 2.x)."""
+    colonnes = [colonne.strip('"') for colonne in by]
+    fichiers = [fichier.as_posix() for fichier in fragments]
+    spill.mkdir(exist_ok=True)
+    pl.scan_parquet(fichiers).sort(colonnes).sink_parquet(
+        tmp,
+        compression=cast(Any, compression),
+        row_group_size=int(row_group_size),
+        engine="streaming",
+    )
+    return int(pl.scan_parquet(tmp).select(pl.len()).collect().item())
+
+
 def sort_partition(
     directory: Path,
     by: tuple[str, ...] = ("prefix", "ts"),
@@ -186,6 +209,7 @@ def sort_partition(
     compression: str = "zstd",
     threads: int = 1,
     max_temp_size: str | None = None,
+    engine: str = "duckdb",
 ) -> int:
     """Réécrit une partition en un seul fichier trié, et renvoie son nombre de lignes.
 
@@ -195,49 +219,64 @@ def sort_partition(
     ne couvre qu'une plage étroite et DuckDB saute les autres grâce aux
     statistiques min/max.
 
-    Le tri passe par DuckDB et non par polars : il déborde sur disque au-delà de
-    ``memory_limit`` (un portable à 4 Go doit pouvoir trier une journée d'un gros
-    collecteur), là où le tri en mémoire de polars coûte environ 200 octets par
-    ligne. Contrepartie : DuckDB n'écrit pas de ``Categorical``, d'où le texte
-    pour ``collector`` dans ``BGP_ELEMENTS_SCHEMA``.
+    Deux moteurs : DuckDB (historique, déborde sur disque mais OOM sur une
+    journée complète) et Polars 2.x en mode streaming (out-of-core). Le budget
+    mémoire de Polars se règle avec ``POLARS_OOC_MEMORY_BUDGET_MB`` dans
+    l'environnement **avant** l'import du module : 1024 Mio mesurent ~1,8 Go de
+    pic RAM sur 60 M lignes, contre ~12 Go sans budget.
 
     Atomique et idempotent : écriture temporaire, puis remplacement des anciens
     fragments par ``part-00000.parquet``.
     """
-    import duckdb
-
     fragments = sorted(directory.glob("*.parquet"))
     if not fragments:
         return 0
     spill = directory / ".sort-tmp"
-    spill.mkdir(exist_ok=True)
     tmp = directory / ".part-00000.sorted.tmp"
-    con = duckdb.connect()
     try:
-        con.execute("SET memory_limit = ?", [memory_limit])
-        con.execute("SET temp_directory = ?", [str(spill)])
-        # Le nouveau tri de DuckDB (1.4+) est plus rapide avec plusieurs
-        # threads ; la valeur par défaut reste 1 pour les portables.
-        con.execute(f"SET threads = {max(1, int(threads))}")
-        con.execute("SET preserve_insertion_order = false")
-        if max_temp_size:
-            safe_size = max_temp_size.replace("'", "''")
-            con.execute(f"SET max_temp_directory_size = '{safe_size}'")
-        order = ", ".join(f'"{column}"' for column in by)
-        source = ", ".join(f"'{f.as_posix()}'" for f in fragments)
-        con.execute(
-            f"COPY (SELECT * FROM read_parquet([{source}], union_by_name = true) ORDER BY {order}) "
-            f"TO '{tmp.as_posix()}' (FORMAT PARQUET, COMPRESSION {compression.upper()}, "
-            f"ROW_GROUP_SIZE {int(row_group_size)})"
-        )
-        rows = int(
-            con.execute(f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0]  # type: ignore[index]
-        )
+        if engine == "polars":
+            rows = _trier_polars(
+                fragments,
+                tmp,
+                spill,
+                by,
+                row_group_size=row_group_size,
+                compression=compression,
+            )
+        elif engine == "duckdb":
+            spill.mkdir(exist_ok=True)
+            con = duckdb.connect()
+            try:
+                con.execute("SET memory_limit = ?", [memory_limit])
+                con.execute("SET temp_directory = ?", [str(spill)])
+                # Le nouveau tri de DuckDB (1.4+) est plus rapide avec plusieurs
+                # threads ; la valeur par défaut reste 1 pour les portables.
+                con.execute(f"SET threads = {max(1, int(threads))}")
+                con.execute("SET preserve_insertion_order = false")
+                if max_temp_size:
+                    safe_size = max_temp_size.replace("'", "''")
+                    con.execute(f"SET max_temp_directory_size = '{safe_size}'")
+                order = ", ".join(f'"{column}"' for column in by)
+                source = ", ".join(f"'{f.as_posix()}'" for f in fragments)
+                con.execute(
+                    f"COPY (SELECT * FROM read_parquet([{source}], union_by_name = true) "
+                    f"ORDER BY {order}) TO '{tmp.as_posix()}' "
+                    f"(FORMAT PARQUET, COMPRESSION {compression.upper()}, "
+                    f"ROW_GROUP_SIZE {int(row_group_size)})"
+                )
+                rows = int(
+                    con.execute(
+                        f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')"
+                    ).fetchone()[0]  # type: ignore[index]
+                )
+            finally:
+                con.close()
+        else:
+            raise ValueError(f"Moteur de tri inconnu : {engine}")
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
     finally:
-        con.close()
         shutil.rmtree(spill, ignore_errors=True)
     for fragment in fragments:
         fragment.unlink()

@@ -108,6 +108,19 @@ class TestSortPartition:
         (tmp_path / "vide").mkdir()
         assert sort_partition(tmp_path / "vide") == 0
 
+    def test_moteur_polars_donne_le_memes_resultat(self, tmp_path):
+        source = _frame(3000, seed=3)
+        classique = tmp_path / "duckdb"
+        streaming = tmp_path / "polars"
+        _fragments(classique, source)
+        _fragments(streaming, source)
+
+        assert sort_partition(classique) == 3000
+        assert sort_partition(streaming, engine="polars") == 3000
+        a = pl.read_parquet(classique / "part-00000.parquet")
+        b = pl.read_parquet(streaming / "part-00000.parquet")
+        assert a.equals(b)
+
     def test_pas_de_residu_apres_tri(self, tmp_path):
         _fragments(tmp_path / "p", _frame(300))
         sort_partition(tmp_path / "p")

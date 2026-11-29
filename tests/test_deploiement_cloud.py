@@ -98,7 +98,9 @@ def test_pipeline_par_jour_et_job_parseurs():
     assert "max-parallel: 7" in pipeline
     assert "--no-manifest" in pipeline
     assert "finalize_dataset.py" in pipeline
-    assert "ABRIP_ETL__SORT_PARTITIONS" in pipeline
+    assert 'ABRIP_ETL__SORT_PARTITIONS: "true"' in pipeline
+    assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
+    assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
     assert "--all-extras" in parsers
     assert "ABRIP_TEST_MRT_PATH" in parsers
 

@@ -75,9 +75,11 @@ jobs:
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
-      # Le tri des partitions est désactivé dans le cloud : il débordait du
-      # disque temporaire sur de vraies données (voir docs/analyse-optimisation-pipeline.md).
-      ABRIP_ETL__SORT_PARTITIONS: "false"
+      # Tri cloud désormais activé : le moteur Polars 2.x est streaming/out-of-core
+      # avec un budget mémoire de 1 Gio (pic RAM mesuré à 1,8 Go sur 60 M lignes).
+      ABRIP_ETL__SORT_PARTITIONS: "true"
+      ABRIP_ETL__SORT_ENGINE: polars
+      POLARS_OOC_MEMORY_BUDGET_MB: "1024"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}

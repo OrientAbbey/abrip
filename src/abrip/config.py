@@ -105,6 +105,7 @@ class EtlSettings(BaseModel):
     # de lignes Parquet permettent alors aux requêtes par préfixe de n'en lire qu'une
     # petite partie (3 à 4 fois plus rapide à 10 M de lignes, voir docs/performances.md).
     sort_partitions: bool = True
+    sort_engine: Literal["duckdb", "polars"] = "duckdb"
     row_group_size: int = 100_000
     sort_memory_limit: str = "1GB"  # le tri déborde sur disque au-delà
     # Réglages avancés ; valeurs par défaut adaptées à un portable. Sur un
