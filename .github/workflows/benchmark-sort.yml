@@ -63,6 +63,11 @@ on:
         required: false
         default: "duckdb-reference,duckdb-regle,polars"
         type: string
+      streaming_chunk_size:
+        description: "Lignes par lot du moteur streaming Polars (0 = automatique)"
+        required: false
+        default: "0"
+        type: string
 
 concurrency:
   group: benchmark-tri
@@ -89,6 +94,7 @@ jobs:
       QUERY_REPEATS: ${{ inputs.query_repeats }}
       SAMPLE_HOUR: ${{ inputs.sample_hour }}
       VARIANTES: ${{ inputs.variantes }}
+      STREAMING_CHUNK_SIZE: ${{ inputs.streaming_chunk_size }}
     steps:
       - uses: actions/checkout@v7
 
@@ -145,6 +151,7 @@ jobs:
             --max-temp-size "$MAX_TEMP_SIZE" \
             --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS" \
             --variantes "$VARIANTES" \
+            --streaming-chunk-size "$STREAMING_CHUNK_SIZE" \
             --report-json "$RUNNER_TEMP/benchmark.json" \
             --delete-outputs | tee "$RUNNER_TEMP/benchmark.md"
 

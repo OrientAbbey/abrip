@@ -290,6 +290,9 @@ lancer que `polars` pour isoler son comportement. Deux causes ont été
 identifiées et corrigées : Polars ne lisait pas la colonne Hive `date` sans
 `hive_partitioning=True`, et l'empreinte globale dépendait de l'ordre des
 colonnes (les colonnes sont désormais projetées par ordre alphabétique).
+Le réglage `--streaming-chunk-size` (entrée du workflow du même nom) borne le
+nombre de lignes par lot du moteur streaming ; `0` conserve le réglage
+automatique de Polars.
 
 La curation journalière est désormais soutenable : sur le run
 [`46261022274`](https://github.com/OrientAbbey/abrip/actions/runs/46261022274),

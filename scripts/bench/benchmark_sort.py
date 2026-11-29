@@ -222,11 +222,15 @@ def _worker_duckdb(
     _rapport_worker(debut)
 
 
-def _worker_polars(entree: str, destination: Path, ordre: str, threads: int, spill: Path) -> None:
+def _worker_polars(
+    entree: str, destination: Path, ordre: str, threads: int, spill: Path, chunk_size: int = 0
+) -> None:
     os.environ["POLARS_MAX_THREADS"] = str(threads)
     os.environ["POLARS_OOC_SPILL_DIR"] = str(spill)
     import polars as pl
 
+    if chunk_size:
+        pl.Config.set_streaming_chunk_size(chunk_size)
     fichiers = [str(fichier) for fichier in _fichiers_parquet(entree)]
     colonnes = [c.strip().strip('"') for c in ordre.split(",")]
     debut = time.perf_counter()
@@ -434,6 +438,7 @@ def _variante_polars(
     prefixes: list[str],
     repetitions: int,
     empreinte_lecture: int,
+    chunk_size: int = 0,
 ) -> Resultat:
     destination.unlink(missing_ok=True)
     spill.mkdir(parents=True, exist_ok=True)
@@ -446,6 +451,7 @@ def _variante_polars(
         ordre,
         str(threads),
         str(spill),
+        str(chunk_size),
     ]
     duree, pic_memoire, pic_disque = _mesurer_processus(commande, spill)
     lignes, empreinte = _empreinte_duckdb(_source_sql(str(destination)))
@@ -556,8 +562,8 @@ def main() -> None:
         _worker_duckdb(entree, Path(destination), ordre, Path(spill), json.loads(reglages))
         return
     if len(sys.argv) > 1 and sys.argv[1] == "--_worker-polars":
-        _, _, entree, destination, ordre, threads, spill = sys.argv
-        _worker_polars(entree, Path(destination), ordre, int(threads), Path(spill))
+        _, _, entree, destination, ordre, threads, spill, chunk = sys.argv
+        _worker_polars(entree, Path(destination), ordre, int(threads), Path(spill), int(chunk))
         return
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -592,6 +598,12 @@ def main() -> None:
         help="variantes à mesurer, séparées par des virgules",
     )
     parser.add_argument(
+        "--streaming-chunk-size",
+        type=int,
+        default=0,
+        help="lignes par lot du moteur streaming Polars (0 = réglage automatique)",
+    )
+    parser.add_argument(
         "--delete-outputs",
         action="store_true",
         help="supprime chaque Parquet trié après mesure (disque du runner limité)",
@@ -604,6 +616,8 @@ def main() -> None:
         parser.error(
             f"--variantes doit contenir une ou plusieurs de : {', '.join(sorted(connues))}"
         )
+    if not 0 <= args.streaming_chunk_size <= 1_000_000:
+        parser.error("--streaming-chunk-size doit être compris entre 0 et 1 000 000")
 
     colonnes = [colonne.strip() for colonne in args.key.split(",")]
     if not colonnes or any(
@@ -691,6 +705,7 @@ def main() -> None:
                     prefixes,
                     args.query_repeats,
                     empreinte_lecture,
+                    args.streaming_chunk_size,
                 )
             )
             if args.delete_outputs:
