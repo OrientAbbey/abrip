@@ -246,8 +246,10 @@ soit plusieurs dizaines de millions d'éléments pour cinq collecteurs. Le run
 `46196792346` a ainsi été annulé après 5 h 55 sans atteindre la publication.
 La curation parallélise désormais les fichiers sur quatre processus et le
 workflow accepte un paramètre `collectors`, ce qui permet de traiter une
-journée complète d'un seul collecteur dans la limite de temps. Le workflow
-propose aussi un échantillon **réel mais partiel** : en cochant
+journée complète d'un seul collecteur dans la limite de temps. Le paramètre
+`stages` permet de ne lancer que `ingest,curate,publish` : l'étape des
+indicateurs a fait perdre le runner sur 59,65 M lignes et n'est pas nécessaire
+au benchmark. Le workflow propose aussi un échantillon **réel mais partiel** : en cochant
 `prepare_sample` et en choisissant une heure,
 `scripts/bench/preparer_partition_bench.py` cure au plus 12 fichiers `updates`
 de 5 minutes d'un collecteur RIPE public, puis les publie dans le dataset HF au
