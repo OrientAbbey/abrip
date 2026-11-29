@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import pytest
@@ -185,6 +186,43 @@ def test_reglages_du_benchmark_bornees():
     ):
         with pytest.raises(SystemExit):
             module._valider_reglages(invalide)
+
+
+def test_worker_polars_borne_le_chunk_streaming(monkeypatch, tmp_path):
+    module = _module_benchmark()
+    entree = tmp_path / "entree"
+    _ecrire_partition(entree)
+    appels: dict[str, object] = {}
+
+    class LazyFactice:
+        def sort(self, colonnes):
+            appels["tri"] = colonnes
+            return self
+
+        def sink_parquet(self, destination, **reglages):
+            appels["sink"] = reglages
+            Path(destination).write_bytes(b"x")
+
+    faux_polars = SimpleNamespace(
+        Config=SimpleNamespace(
+            set_streaming_chunk_size=lambda taille: appels.__setitem__("chunk", taille)
+        ),
+        scan_parquet=lambda fichiers, **reglages: LazyFactice(),
+    )
+    monkeypatch.setitem(sys.modules, "polars", faux_polars)
+
+    module._worker_polars(
+        str(entree),
+        tmp_path / "sortie.parquet",
+        '"prefix", "ts"',
+        2,
+        tmp_path / "spill",
+        25_000,
+    )
+
+    assert appels["chunk"] == 25_000
+    assert appels["tri"] == ["prefix", "ts"]
+    assert (appels["sink"] or {})["engine"] == "streaming"
 
 
 def test_empreintes_par_colonne_isolent_la_divergence(tmp_path):
