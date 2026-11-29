@@ -236,6 +236,7 @@ def curate_day(
                     compression=settings.etl.compression,
                     threads=settings.etl.sort_threads,
                     max_temp_size=settings.etl.sort_max_temp_size,
+                    engine=settings.etl.sort_engine,
                 )
             size = sum(f.stat().st_size for f in target.glob("*.parquet"))
             catalog.register_partition("bgp_elements", str(target), rows_written, size, run_id)
@@ -392,6 +393,7 @@ def curate_ris_live_window(
                     compression=settings.etl.compression,
                     threads=settings.etl.sort_threads,
                     max_temp_size=settings.etl.sort_max_temp_size,
+                    engine=settings.etl.sort_engine,
                 )
             size = sum(f.stat().st_size for f in target.glob("*.parquet"))
             catalog.register_partition(
@@ -449,6 +451,7 @@ def compact_bgp_elements(settings: Settings) -> dict[str, int]:
             compression=settings.etl.compression,
             threads=settings.etl.sort_threads,
             max_temp_size=settings.etl.sort_max_temp_size,
+            engine=settings.etl.sort_engine,
         )
         if rows:
             totals["partitions"] += 1

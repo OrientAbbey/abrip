@@ -329,12 +329,16 @@ partition : lots de 25 000 lignes avec 4 threads
 de tri met la partition entière en mémoire, indépendamment de la taille des
 lots et du nombre de threads du moteur streaming.
 
-**Décision : le tri cloud reste désactivé** (`etl.sort_partitions=false`).
-Polars est le seul moteur qualifié et le plus rapide, mais son pic RAM de
-~12,5 Go laisse trop peu de marge sur un runner GitHub. Ni les lots, ni les
-threads ne le réduisent : il faudrait un tri partitionné par préfixe, une
-version de Polars avec tri réellement streaming, ou un runner plus capacitaire,
-puis une nouvelle mesure complète.
+**Décision : tri cloud réactivé avec Polars 2.2 et un budget out-of-core.**
+Les versions 2.1 et 2.2 sans budget avaient un pic de ~12 Go ; le réglage
+`POLARS_OOC_MEMORY_BUDGET_MB=1024` (défini avant l'import de Polars) le ramène à
+**1 796 Mo** pour 59,65 M lignes, avec 1 228 Mo de spill, un tri en 66,0 s, une
+sortie conforme et des lectures à **38,60 ms / p95 41,68 ms** contre 713,72 ms
+non trié (run [`46279746723`](https://github.com/OrientAbbey/abrip/actions/runs/46279746723)).
+Le workflow de pipeline fixe donc `ABRIP_ETL__SORT_ENGINE=polars`,
+`ABRIP_ETL__SORT_PARTITIONS=true` et le budget à 1 024 Mio. Le moteur DuckDB
+reste disponible pour les portables (réglage par défaut) mais n'est plus utilisé
+sur une journée complète.
 
 ## 12. Non retenu
 
