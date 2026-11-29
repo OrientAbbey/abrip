@@ -125,6 +125,39 @@ def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     assert "${{ runner.temp }}/partition" not in workflow.split("Conserver les mesures")[1]
 
 
+def test_collecteurs_cibles_valides_avant_le_token(module, monkeypatch, capsys):
+    base = [
+        "run_pipeline.py",
+        "--from",
+        "2026-11-21",
+        "--to",
+        "2026-11-21",
+        "--hf-repo",
+        "compte/dataset",
+        "--collectors",
+        "rrc19,route-views.napafrica",
+    ]
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(sys, "argv", base)
+    with pytest.raises(SystemExit):
+        module.main()
+    assert "HF_TOKEN" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [*base[:-1], "rrc19;rm -rf /"])
+    with pytest.raises(SystemExit):
+        module.main()
+    assert "--collectors" in capsys.readouterr().err
+
+
+def test_workflow_accepte_des_collecteurs_cibles():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+
+    assert "collectors:" in pipeline
+    assert "OPTIONS=--collectors $COLLECTEURS" in pipeline
+    assert "--stage curate --no-manifest $OPTIONS" in pipeline
+    assert "max-parallel: 7" in pipeline
+
+
 def test_phases_du_script(module):
     assert set(module.PHASES) == {
         "ingest",

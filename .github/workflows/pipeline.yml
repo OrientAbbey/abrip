@@ -11,6 +11,10 @@ on:
       to:
         description: "Dernier jour (AAAA-MM-JJ), par défaut hier"
         required: false
+      collectors:
+        description: "Collecteurs ciblés, séparés par des virgules (vide = tous)"
+        required: false
+        default: ""
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -73,6 +77,7 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      COLLECTEURS: ${{ inputs.collectors }}
       JOUR: ${{ matrix.day }}
     steps:
       - uses: actions/checkout@v7
@@ -84,41 +89,49 @@ jobs:
 
       # Une étape par phase : la progression devient visible dans l'interface
       # et chaque durée est affichée par le script.
+      - name: Valider les collecteurs ciblés
+        run: |
+          if [ -n "$COLLECTEURS" ] && ! [[ "$COLLECTEURS" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+            echo "Collecteurs invalides : $COLLECTEURS"
+            exit 1
+          fi
+          echo "OPTIONS=--collectors $COLLECTEURS" >> "$GITHUB_ENV"
+
       - name: "1/6 Ingestion MRT (updates + RIB)"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage ingest --no-manifest
+            --stage ingest --no-manifest $OPTIONS
 
       - name: "2/6 Curation"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage curate --no-manifest
+            --stage curate --no-manifest $OPTIONS
 
       - name: "3/6 Indicateurs"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage analytics --no-manifest
+            --stage analytics --no-manifest $OPTIONS
 
       - name: "4/6 Détection"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage detect --no-manifest
+            --stage detect --no-manifest $OPTIONS
 
       - name: "5/6 Précalcul"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage precompute --no-manifest
+            --stage precompute --no-manifest $OPTIONS
 
       - name: "6/6 Publication Hugging Face"
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage publish --no-manifest
+            --stage publish --no-manifest $OPTIONS
 
   finalize:
     needs: pipeline
