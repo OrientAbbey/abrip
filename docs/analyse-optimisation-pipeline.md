@@ -262,15 +262,31 @@ contenu :
 | DuckDB réglé (4 threads, 4 Go) | 0,70 s | 69 Mo | 0 Mo | oui |
 | Polars streaming (4 threads) | 0,22 s | 87 Mo | 0 Mo | oui |
 
-Ces chiffres ne sont **pas** le benchmark représentatif exigé : il reste à
-lancer le script sur une partition réelle de taille significative. La mesure
-des fiches préfixe n'était pas encore branchée lors de ce smoke test ; elle
-apparaît désormais dans le tableau et dans le rapport JSON, avec la baseline
-non triée en première ligne. Le tri reste désactivé dans le cloud.
+**Mesure cloud sur données réelles (échantillon borné)** — run
+[`46249085999`](https://github.com/OrientAbbey/abrip/actions/runs/46249085999),
+partition `date=2026-11-21/collector=rrc19`, heure 21 UTC (12 fichiers de 5 min),
+857 943 éléments, 20 préfixes réels × 3 passages à cache chaud :
 
-Le tri ne sera réactivé (`etl.sort_partitions=true`) que si une variante tient
-sous la mémoire du runner **et** apporte un gain net sur les requêtes « fiche
-préfixe ».
+| Variante | Durée de tri | Sortie | Pic RAM | Lecture médiane | p95 | Conforme |
+|---|---:|---:|---:|---:|---:|:---:|
+| Entrée non triée | — | — | — | 32,92 ms | 37,26 ms | référence |
+| DuckDB référence (1 thread, 1 Go) | 2,57 s | 7,9 Mo | 530 Mo | 9,47 ms | 11,66 ms | oui |
+| DuckDB réglé (4 threads, 4 Go) | 1,38 s | 7,9 Mo | 1 083 Mo | 9,31 ms | 10,81 ms | oui |
+| Polars streaming | 0,94 s | 9,0 Mo | 852 Mo | 13,87 ms | 15,81 ms | **non** |
+
+Le tri réduit la latence de lecture des fiches préfixe d'environ **71 %**
+(DuckDB référence) à **72 %** (DuckDB réglé) sur cet échantillon. Les deux
+variantes DuckDB préservent exactement le contenu ; Polars produit le même
+nombre de lignes mais une empreinte différente et est donc disqualifié tant que
+la divergence n'est pas expliquée.
+
+**Décision : le tri cloud reste désactivé.** Le gain est réel mais mesuré sur
+une heure de données seulement : la curation d'une journée complète dépasse le
+timeout CI de 6 h (run `46196792346`, annulé après 5 h 55), et rien ne prouve
+qu'un tri sur une partition complète tienne dans la mémoire et le disque du
+runner — c'est précisément la cause de l'OOM initiale. Il faut d'abord rendre
+la curation journalière soutenable, puis refaire la mesure sur une journée
+entière avant d'envisager `etl.sort_partitions=true`.
 
 ## 12. Non retenu
 
