@@ -71,7 +71,7 @@ on:
       ooc_memory_budget_mb:
         description: "Budget mémoire out-of-core Polars en Mio (0 = automatique)"
         required: false
-        default: "0"
+        default: "1024"
         type: string
 
 concurrency:
