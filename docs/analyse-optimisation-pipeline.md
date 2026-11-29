@@ -320,12 +320,21 @@ préserve exactement le contenu après correction des colonnes Hive et de
 l'ordre de projection. DuckDB reste inutilisable sur cette taille avec le
 budget de spill du workflow.
 
+Deux tentatives de bornage mémoire ont ensuite été mesurées sur la même
+partition : lots de 25 000 lignes avec 4 threads
+(run [`46271923366`](https://github.com/OrientAbbey/abrip/actions/runs/46271923366),
+66,5 s, pic RAM 12 341 Mo) puis lots de 25 000 avec 2 threads
+(run [`46272515881`](https://github.com/OrientAbbey/abrip/actions/runs/46272515881),
+80,5 s, pic RAM 12 576 Mo). Le pic reste identique : dans Polars 2.1, l'opération
+de tri met la partition entière en mémoire, indépendamment de la taille des
+lots et du nombre de threads du moteur streaming.
+
 **Décision : le tri cloud reste désactivé** (`etl.sort_partitions=false`).
-Polars est désormais le seul moteur qualifié, mais son pic RAM de 12,5 Go
-laisse trop peu de marge sur un runner GitHub et le tri du pipeline utilise
-aujourd'hui la voie DuckDB. Une réactivation passe d'abord par un bornage de
-la mémoire Polars (threads/taille de lot) ou un runner plus capacitaire, puis
-une nouvelle mesure.
+Polars est le seul moteur qualifié et le plus rapide, mais son pic RAM de
+~12,5 Go laisse trop peu de marge sur un runner GitHub. Ni les lots, ni les
+threads ne le réduisent : il faudrait un tri partitionné par préfixe, une
+version de Polars avec tri réellement streaming, ou un runner plus capacitaire,
+puis une nouvelle mesure complète.
 
 ## 12. Non retenu
 
