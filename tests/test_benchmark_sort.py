@@ -187,6 +187,44 @@ def test_reglages_du_benchmark_bornees():
             module._valider_reglages(invalide)
 
 
+def test_empreintes_par_colonne_isolent_la_divergence(tmp_path):
+    module = _module_benchmark()
+    entree = tmp_path / "entree"
+    _ecrire_partition(entree)
+    source = module._source_sql(str(entree))
+    modifie = (
+        "(SELECT prefix, ts, peer_asn + 1 AS peer_asn, origin_asn, elem_type, "
+        f"as_path_dedup FROM {source})"
+    )
+
+    con = duckdb.connect()
+    try:
+        avant = module._empreintes_colonnes(con, source)
+        apres = module._empreintes_colonnes(con, modifie)
+    finally:
+        con.close()
+
+    assert set(avant) == {"prefix", "ts", "peer_asn", "origin_asn", "elem_type", "as_path_dedup"}
+    assert apres["peer_asn"] != avant["peer_asn"]
+    assert apres["prefix"] == avant["prefix"]
+
+
+def test_variantes_inconnues_refusees(tmp_path):
+    entree = tmp_path / "entree"
+    _ecrire_partition(entree)
+
+    resultat = subprocess.run(
+        [sys.executable, str(SCRIPT), "--input", str(entree), "--variantes", "inconnu"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert resultat.returncode != 0
+    assert "--variantes" in resultat.stderr
+
+
 def test_echantillon_de_prefixes_deterministe_et_sans_doublon(tmp_path):
     module = _module_benchmark()
     entree = tmp_path / "entree"

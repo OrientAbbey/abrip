@@ -283,7 +283,10 @@ Le tri réduit la latence de lecture des fiches préfixe d'environ **71 %**
 (DuckDB référence) à **72 %** (DuckDB réglé) sur cet échantillon. Les deux
 variantes DuckDB préservent exactement le contenu ; Polars produit le même
 nombre de lignes mais une empreinte différente et est donc disqualifié tant que
-la divergence n'est pas expliquée.
+la divergence n'est pas expliquée. Le benchmark affiche désormais, en cas
+d'écart, la liste des colonnes concernées et leurs types avant/après ; le
+paramètre `--variantes` (et l'entrée du workflow du même nom) permet de ne
+lancer que `polars` pour isoler son comportement.
 
 La curation journalière est désormais soutenable : sur le run
 [`46261022274`](https://github.com/OrientAbbey/abrip/actions/runs/46261022274),

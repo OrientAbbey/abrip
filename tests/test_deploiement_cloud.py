@@ -119,6 +119,7 @@ def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     assert "benchmark_sort.py" in workflow
     assert 'ABRIP_ETL__SORT_PARTITIONS: "false"' in workflow
     assert "--delete-outputs" in workflow
+    assert "--variantes" in workflow
     assert "retention-days: 30" in workflow
     # L'artefact ne doit contenir que les mesures, jamais la partition privée.
     assert "${{ runner.temp }}/benchmark.json" in workflow
