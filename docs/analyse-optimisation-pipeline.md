@@ -299,15 +299,30 @@ benchmark a alors été relancé sur cette partition complète
 (`date=2026-11-20`, run [`46262453043`](https://github.com/OrientAbbey/abrip/actions/runs/46262453043)) :
 le tri DuckDB échoue avec `_duckdb.OutOfMemoryException` à **2,9 / 3,0 Gio**
 de répertoire temporaire utilisé. Le budget disque prudemment plafonné du
-workflow (3 Gio) empêche ainsi la saturation du runner, mais confirme qu'une
-journée entière ne peut pas être triée dans ces limites.
+workflow (3 Gio) empêche ainsi la saturation du runner, mais confirme que
+DuckDB seul ne peut pas trier une journée entière dans ces limites.
 
-**Décision finale : le tri cloud reste désactivé** (`etl.sort_partitions=false`).
-Le gain de lecture mesuré sur l'échantillon d'une heure (~71 %) ne se
-transpose pas : la partition réelle complète dépasse le budget mémoire/disque
-disponible, qui était déjà la cause de l'OOM initiale. Une réactivation
-nécessiterait un runner nettement plus capacitaire ou un tri partitionné par
-préfixe, et une nouvelle mesure sur une journée entière.
+Le même run a ensuite été répété avec **Polars seul**
+(run [`46268386860`](https://github.com/OrientAbbey/abrip/actions/runs/46268386860))
+sur cette partition complète de 584 Mo / 59 650 291 lignes :
+
+| Moteur | Journée complète | Lecture médiane | p95 | Pic RAM | Conforme |
+|---|---|---:|---:|---:|:---:|
+| Entrée non triée | — | 1 078,30 ms | 1 159,88 ms | — | référence |
+| DuckDB | OOM à 2,9/3,0 Gio de spill | — | — | — | — |
+| Polars streaming | 96,3 s, 730 Mo de spill | **54,62 ms** | **56,71 ms** | **12 548 Mo** | oui |
+
+Polars apporte un gain de lecture de **95 %** sur une vraie journée et
+préserve exactement le contenu après correction des colonnes Hive et de
+l'ordre de projection. DuckDB reste inutilisable sur cette taille avec le
+budget de spill du workflow.
+
+**Décision : le tri cloud reste désactivé** (`etl.sort_partitions=false`).
+Polars est désormais le seul moteur qualifié, mais son pic RAM de 12,5 Go
+laisse trop peu de marge sur un runner GitHub et le tri du pipeline utilise
+aujourd'hui la voie DuckDB. Une réactivation passe d'abord par un bornage de
+la mémoire Polars (threads/taille de lot) ou un runner plus capacitaire, puis
+une nouvelle mesure.
 
 ## 12. Non retenu
 
