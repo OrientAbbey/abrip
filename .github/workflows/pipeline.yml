@@ -112,7 +112,11 @@ jobs:
             echo "Collecteurs invalides : $COLLECTEURS"
             exit 1
           fi
-          echo "OPTIONS=--collectors $COLLECTEURS" >> "$GITHUB_ENV"
+          if [ -z "$COLLECTEURS" ]; then
+            echo "OPTIONS=" >> "$GITHUB_ENV"
+          else
+            echo "OPTIONS=--collectors $COLLECTEURS" >> "$GITHUB_ENV"
+          fi
 
       - name: "1/6 Ingestion MRT (updates + RIB)"
         if: ${{ contains(inputs.stages, 'ingest') }}
