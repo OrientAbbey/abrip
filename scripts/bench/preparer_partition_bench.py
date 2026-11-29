@@ -132,8 +132,8 @@ def main() -> None:
     api = HfApi(token=token)
     for fichier in sorted(cible.glob("*.parquet")):
         api.upload_file(
+            path_or_fileobj=str(fichier),
             path_in_repo=prefixe + fichier.name,
-            local_path=str(fichier),
             repo_id=args.repo,
             repo_type="dataset",
         )

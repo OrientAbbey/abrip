@@ -6,6 +6,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,3 +83,63 @@ def test_entrees_invalides_refusees_sans_reseau(options):
     resultat = subprocess.run(commande, capture_output=True, text=True, check=False, timeout=60)
 
     assert resultat.returncode != 0
+
+
+def test_upload_utilise_l_api_huggingface_compatible(monkeypatch, tmp_path):
+    module = _module()
+    appels: list[tuple[str, str]] = []
+
+    class ApiStricte:
+        def __init__(self, token=None):
+            self.token = token
+
+        def upload_file(self, path_or_fileobj, *, path_in_repo, repo_id, repo_type):
+            assert repo_type == "dataset"
+            appels.append((str(path_or_fileobj), path_in_repo))
+
+    class ParserFactice:
+        def iter_tuple_batches(self, fields, batch_size):
+            yield [
+                [
+                    1700000000,
+                    "A",
+                    "192.0.2.1",
+                    64500,
+                    "10.0.0.0/24",
+                    "64500 64501",
+                    "192.0.2.2",
+                    [],
+                    None,
+                    None,
+                ]
+            ]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=ApiStricte))
+    monkeypatch.setitem(
+        sys.modules, "pybgpkit_parser", SimpleNamespace(Parser=lambda url: ParserFactice())
+    )
+    monkeypatch.setattr(module, "_telecharger", lambda urls, dossier: [tmp_path / "faux.gz"])
+    monkeypatch.setenv("HF_TOKEN", "jeton_de_test")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preparer_partition_bench.py",
+            "--date",
+            "2026-11-21",
+            "--collector",
+            "rrc19",
+            "--hour",
+            "21",
+            "--repo",
+            "compte/dataset",
+            "--destination",
+            str(tmp_path / "sortie"),
+        ],
+    )
+
+    module.main()
+
+    assert len(appels) == 1
+    assert Path(appels[0][0]).exists()
+    assert appels[0][1] == "curated/bgp_elements/date=2026-11-21/collector=rrc19/part-00000.parquet"
