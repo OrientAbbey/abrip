@@ -12,7 +12,7 @@ authors = [{ name = "Orient Francis James Abbey Abbey" }]
 # réponses JSON ou la performance perçue par l'interface. Ces pins sont ceux de
 # l'environnement de référence (Python 3.12).
 dependencies = [
-  "polars==2.1.0",
+  "polars==2.2.0",
   "duckdb==2.0.1",
   "pyarrow==26.0.1",
   "numpy==2.5.5",
