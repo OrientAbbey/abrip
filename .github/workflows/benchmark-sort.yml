@@ -13,6 +13,16 @@ on:
         description: "Jour de la partition (AAAA-MM-JJ)"
         required: true
         type: string
+      prepare_sample:
+        description: "Préparer un échantillon réel borné avant le benchmark"
+        required: false
+        default: false
+        type: boolean
+      sample_hour:
+        description: "Heure UTC de l'échantillon (si préparation)"
+        required: false
+        default: "21"
+        type: string
       collector:
         description: "Collecteur (ex. rrc19)"
         required: true
@@ -72,6 +82,7 @@ jobs:
       MAX_INPUT_GIB: ${{ inputs.max_input_gib }}
       QUERY_SAMPLES: ${{ inputs.query_samples }}
       QUERY_REPEATS: ${{ inputs.query_repeats }}
+      SAMPLE_HOUR: ${{ inputs.sample_hour }}
     steps:
       - uses: actions/checkout@v7
 
@@ -96,6 +107,17 @@ jobs:
             --memory-limit "$MEMORY_LIMIT" --max-temp-size "$MAX_TEMP_SIZE" \
             --max-input-gib "$MAX_INPUT_GIB" \
             --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS"
+
+      - name: Préparer un échantillon réel borné (si demandé)
+        if: ${{ inputs.prepare_sample }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --locked --extra bgpkit --with huggingface_hub \
+            python scripts/bench/preparer_partition_bench.py \
+            --date "$JOUR" --collector "$COLLECTEUR" --hour "$SAMPLE_HOUR" \
+            --repo "$HF_DATASET_REPO" --destination "$RUNNER_TEMP/partition"
 
       - name: Télécharger une partition du dataset privé
         env:

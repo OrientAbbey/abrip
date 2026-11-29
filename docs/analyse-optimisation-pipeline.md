@@ -240,6 +240,17 @@ Sur le dataset Hugging Face privé, deux chemins :
   jamais la partition privée. Le tri du pipeline reste désactivé dans ce
   workflow (`ABRIP_ETL__SORT_PARTITIONS=false`).
 
+Le pipeline complet d'une journée ne tient pas dans la limite CI de 6 h :
+mesure faite sur un vrai fichier MRT, la curation traite ~18 000 éléments/s,
+soit plusieurs dizaines de millions d'éléments pour cinq collecteurs. Le run
+`46196792346` a ainsi été annulé après 5 h 55 sans atteindre la publication.
+Le workflow propose donc un échantillon **réel mais partiel** : en cochant
+`prepare_sample` et en choisissant une heure,
+`scripts/bench/preparer_partition_bench.py` cure au plus 12 fichiers `updates`
+de 5 minutes d'un collecteur RIPE public, puis les publie dans le dataset HF au
+chemin attendu avant le benchmark. Ce mode est explicitement documenté comme
+partiel et ne remplace pas une mesure sur une journée complète.
+
 **Smoke test local (jeu de démonstration, 27 577 lignes, 5 fragments,
 ~64 Ko)** — ce jeu est beaucoup trop petit pour tirer une conclusion sur le
 runner ou la curation réelle. Les trois variantes ont préservé exactement le
