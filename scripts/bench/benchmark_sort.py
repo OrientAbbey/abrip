@@ -85,10 +85,18 @@ def _source_sql(entree: str) -> str:
 
 
 def _empreinte(con: Any, source: str) -> tuple[int, int]:
-    """Nombre de lignes et empreinte de toutes les colonnes, ordre-indépendants."""
+    """Nombre de lignes et empreinte de toutes les colonnes, ordre-indépendants.
+
+    Les colonnes Hive (`date`, `collector`) ne sont pas placées au même endroit
+    par DuckDB et Polars : on projette explicitement dans l'ordre alphabétique
+    avant de sérialiser chaque ligne, sinon l'empreinte change sans perte de
+    données.
+    """
+    colonnes = [ligne[0] for ligne in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()]
+    projection = ", ".join(f'"{colonne}"' for colonne in sorted(colonnes))
     lignes, somme = con.execute(
         "SELECT count(*), coalesce(sum(hash(to_json(row_data))::HUGEINT), 0) "
-        f"FROM (SELECT * FROM {source}) AS row_data"
+        f"FROM (SELECT {projection} FROM {source}) AS row_data"
     ).fetchone()
     return int(lignes), int(somme)
 
@@ -222,7 +230,7 @@ def _worker_polars(entree: str, destination: Path, ordre: str, threads: int, spi
     fichiers = [str(fichier) for fichier in _fichiers_parquet(entree)]
     colonnes = [c.strip().strip('"') for c in ordre.split(",")]
     debut = time.perf_counter()
-    pl.scan_parquet(fichiers).sort(colonnes).sink_parquet(
+    pl.scan_parquet(fichiers, hive_partitioning=True).sort(colonnes).sink_parquet(
         destination, compression="zstd", engine="streaming"
     )
     _rapport_worker(debut)
