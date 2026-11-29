@@ -58,6 +58,11 @@ on:
         required: true
         default: "3"
         type: string
+      variantes:
+        description: "Variantes à mesurer (duckdb-reference,duckdb-regle,polars)"
+        required: false
+        default: "duckdb-reference,duckdb-regle,polars"
+        type: string
 
 concurrency:
   group: benchmark-tri
@@ -83,6 +88,7 @@ jobs:
       QUERY_SAMPLES: ${{ inputs.query_samples }}
       QUERY_REPEATS: ${{ inputs.query_repeats }}
       SAMPLE_HOUR: ${{ inputs.sample_hour }}
+      VARIANTES: ${{ inputs.variantes }}
     steps:
       - uses: actions/checkout@v7
 
@@ -138,6 +144,7 @@ jobs:
             --threads "$THREADS" --memory-limit "$MEMORY_LIMIT" \
             --max-temp-size "$MAX_TEMP_SIZE" \
             --query-samples "$QUERY_SAMPLES" --query-repeats "$QUERY_REPEATS" \
+            --variantes "$VARIANTES" \
             --report-json "$RUNNER_TEMP/benchmark.json" \
             --delete-outputs | tee "$RUNNER_TEMP/benchmark.md"
 

@@ -238,6 +238,49 @@ def _empreinte_duckdb(source: str) -> tuple[int, int]:
         con.close()
 
 
+def _empreintes_colonnes(con: Any, source: str) -> dict[str, int]:
+    """Empreinte ordre-indépendante de chaque colonne, pour localiser un écart."""
+    colonnes = [ligne[0] for ligne in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()]
+    return {
+        colonne: int(
+            con.execute(
+                f'SELECT coalesce(sum(hash(to_json("{colonne}"))::HUGEINT), 0) FROM {source}'
+            ).fetchone()[0]
+        )
+        for colonne in colonnes
+    }
+
+
+def _diagnostiquer_divergence(source_reference: str, source_sortie: str, nom: str) -> None:
+    """Affiche les colonnes en désaccord, sans jamais exposer les données brutes."""
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        avant = _empreintes_colonnes(con, source_reference)
+        apres = _empreintes_colonnes(con, source_sortie)
+        differentes = [colonne for colonne in avant if avant[colonne] != apres.get(colonne)]
+        print(
+            f"Divergence {nom} : {', '.join(differentes) if differentes else 'empreinte globale'}",
+            flush=True,
+        )
+        types_avant = {
+            ligne[0]: ligne[1]
+            for ligne in con.execute(f"DESCRIBE SELECT * FROM {source_reference}").fetchall()
+        }
+        types_apres = {
+            ligne[0]: ligne[1]
+            for ligne in con.execute(f"DESCRIBE SELECT * FROM {source_sortie}").fetchall()
+        }
+        for colonne in differentes[:5]:
+            print(
+                f"  {colonne}: {types_avant.get(colonne)} -> {types_apres.get(colonne)}",
+                flush=True,
+            )
+    finally:
+        con.close()
+
+
 def _echantillon_prefixes(source: str, taille: int) -> list[str]:
     """Échantillon reproductible de préfixes réels, pour mesurer les fiches."""
     import duckdb
@@ -352,6 +395,9 @@ def _variante_duckdb(
     ]
     duree, pic_memoire, pic_disque = _mesurer_processus(commande, spill)
     lignes, empreinte = _empreinte_duckdb(_source_sql(str(destination)))
+    conforme = (lignes, empreinte) == reference
+    if not conforme:
+        _diagnostiquer_divergence(_source_sql(entree), _source_sql(str(destination)), nom)
     lecture_mediane, lecture_p95, _ = _lectures_prefixes(
         _source_sql(str(destination)), prefixes, repetitions, empreinte_lecture
     )
@@ -365,7 +411,7 @@ def _variante_duckdb(
         deverse_mo=round(pic_disque / (1024 * 1024), 1),
         lecture_prefix_ms=lecture_mediane,
         lecture_prefix_p95_ms=lecture_p95,
-        conforme=(lignes, empreinte) == reference,
+        conforme=conforme,
     )
 
 
@@ -395,6 +441,9 @@ def _variante_polars(
     ]
     duree, pic_memoire, pic_disque = _mesurer_processus(commande, spill)
     lignes, empreinte = _empreinte_duckdb(_source_sql(str(destination)))
+    conforme = (lignes, empreinte) == reference
+    if not conforme:
+        _diagnostiquer_divergence(_source_sql(entree), _source_sql(str(destination)), nom)
     lecture_mediane, lecture_p95, _ = _lectures_prefixes(
         _source_sql(str(destination)), prefixes, repetitions, empreinte_lecture
     )
@@ -408,7 +457,7 @@ def _variante_polars(
         deverse_mo=round(pic_disque / (1024 * 1024), 1),
         lecture_prefix_ms=lecture_mediane,
         lecture_prefix_p95_ms=lecture_p95,
-        conforme=(lignes, empreinte) == reference,
+        conforme=conforme,
     )
 
 
@@ -530,12 +579,23 @@ def main() -> None:
         help="écrit aussi les mesures dans un fichier JSON (artefact CI)",
     )
     parser.add_argument(
+        "--variantes",
+        default="duckdb-reference,duckdb-regle,polars",
+        help="variantes à mesurer, séparées par des virgules",
+    )
+    parser.add_argument(
         "--delete-outputs",
         action="store_true",
         help="supprime chaque Parquet trié après mesure (disque du runner limité)",
     )
     args = parser.parse_args()
     _valider_reglages(args)
+    variantes = {nom.strip() for nom in args.variantes.split(",")}
+    connues = {"duckdb-reference", "duckdb-regle", "polars"}
+    if not variantes or not variantes <= connues:
+        parser.error(
+            f"--variantes doit contenir une ou plusieurs de : {', '.join(sorted(connues))}"
+        )
 
     colonnes = [colonne.strip() for colonne in args.key.split(",")]
     if not colonnes or any(
@@ -572,58 +632,61 @@ def main() -> None:
             source, prefixes, args.query_repeats
         )
 
-        resultats.append(
-            _variante_duckdb(
-                str(entree),
-                sorties[0][0],
-                ordre,
-                sorties[0][1],
-                {"threads": "1", "memory_limit": "1GB"},
-                "DuckDB référence (1 thread, 1 Go)",
-                reference,
-                prefixes,
-                args.query_repeats,
-                empreinte_lecture,
+        if "duckdb-reference" in variantes:
+            resultats.append(
+                _variante_duckdb(
+                    str(entree),
+                    sorties[0][0],
+                    ordre,
+                    sorties[0][1],
+                    {"threads": "1", "memory_limit": "1GB"},
+                    "DuckDB référence (1 thread, 1 Go)",
+                    reference,
+                    prefixes,
+                    args.query_repeats,
+                    empreinte_lecture,
+                )
             )
-        )
-        if args.delete_outputs:
-            _nettoyer_sortie(*sorties[0])
-        resultats.append(
-            _variante_duckdb(
-                str(entree),
-                sorties[1][0],
-                ordre,
-                sorties[1][1],
-                {
-                    "threads": str(args.threads),
-                    "memory_limit": args.memory_limit,
-                    "max_temp_directory_size": args.max_temp_size,
-                },
-                f"DuckDB réglé ({args.threads} threads, {args.memory_limit})",
-                reference,
-                prefixes,
-                args.query_repeats,
-                empreinte_lecture,
+            if args.delete_outputs:
+                _nettoyer_sortie(*sorties[0])
+        if "duckdb-regle" in variantes:
+            resultats.append(
+                _variante_duckdb(
+                    str(entree),
+                    sorties[1][0],
+                    ordre,
+                    sorties[1][1],
+                    {
+                        "threads": str(args.threads),
+                        "memory_limit": args.memory_limit,
+                        "max_temp_directory_size": args.max_temp_size,
+                    },
+                    f"DuckDB réglé ({args.threads} threads, {args.memory_limit})",
+                    reference,
+                    prefixes,
+                    args.query_repeats,
+                    empreinte_lecture,
+                )
             )
-        )
-        if args.delete_outputs:
-            _nettoyer_sortie(*sorties[1])
-        resultats.append(
-            _variante_polars(
-                str(entree),
-                sorties[2][0],
-                ordre,
-                sorties[2][1],
-                args.threads,
-                "Polars streaming (sink_parquet)",
-                reference,
-                prefixes,
-                args.query_repeats,
-                empreinte_lecture,
+            if args.delete_outputs:
+                _nettoyer_sortie(*sorties[1])
+        if "polars" in variantes:
+            resultats.append(
+                _variante_polars(
+                    str(entree),
+                    sorties[2][0],
+                    ordre,
+                    sorties[2][1],
+                    args.threads,
+                    "Polars streaming (sink_parquet)",
+                    reference,
+                    prefixes,
+                    args.query_repeats,
+                    empreinte_lecture,
+                )
             )
-        )
-        if args.delete_outputs:
-            _nettoyer_sortie(*sorties[2])
+            if args.delete_outputs:
+                _nettoyer_sortie(*sorties[2])
         _imprimer_resultats(resultats, baseline_ms, baseline_p95_ms)
         if not all(resultat.conforme for resultat in resultats):
             raise SystemExit("Une sortie ne contient pas le même contenu que l'entrée.")
