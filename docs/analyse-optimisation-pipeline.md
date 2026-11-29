@@ -336,9 +336,19 @@ Les versions 2.1 et 2.2 sans budget avaient un pic de ~12 Go ; le réglage
 sortie conforme et des lectures à **38,60 ms / p95 41,68 ms** contre 713,72 ms
 non trié (run [`46279746723`](https://github.com/OrientAbbey/abrip/actions/runs/46279746723)).
 Le workflow de pipeline fixe donc `ABRIP_ETL__SORT_ENGINE=polars`,
-`ABRIP_ETL__SORT_PARTITIONS=true` et le budget à 1 024 Mio. Le moteur DuckDB
-reste disponible pour les portables (réglage par défaut) mais n'est plus utilisé
-sur une journée complète.
+`ABRIP_ETL__SORT_PARTITIONS=true` et le budget à 1 024 Mio ; le workflow de
+benchmark utilise le même budget par défaut. Le moteur DuckDB reste disponible
+pour les portables (réglage par défaut) mais n'est plus utilisé sur une journée
+complète.
+
+Validation en production : le run
+[`46285740557`](https://github.com/OrientAbbey/abrip/actions/runs/46285740557)
+(2026-11-19, `rrc19`, `ingest,curate,publish`) a publié une partition triée en
+25 min 5. Le benchmark
+[`46288291489`](https://github.com/OrientAbbey/abrip/actions/runs/46288291489)
+lit cette partition en **49,50 ms / p95 51,68 ms** (60 690 043 lignes) contre
+700 à 1 150 ms sur la même journée non triée : le tri actif en cloud est
+confirmé sur des données réelles.
 
 ## 12. Non retenu
 
