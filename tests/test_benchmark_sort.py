@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -219,6 +220,7 @@ def test_worker_polars_borne_le_chunk_streaming(monkeypatch, tmp_path):
         scan_parquet=lambda fichiers, **reglages: LazyFactice(),
     )
     monkeypatch.setitem(sys.modules, "polars", faux_polars)
+    monkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "")
 
     module._worker_polars(
         str(entree),
@@ -227,9 +229,11 @@ def test_worker_polars_borne_le_chunk_streaming(monkeypatch, tmp_path):
         2,
         tmp_path / "spill",
         25_000,
+        1024,
     )
 
     assert appels["chunk"] == 25_000
+    assert os.environ["POLARS_OOC_MEMORY_BUDGET_MB"] == "1024"
     assert appels["tri"] == ["prefix", "ts"]
     assert (appels["sink"] or {})["engine"] == "streaming"
 
