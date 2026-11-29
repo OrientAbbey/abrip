@@ -129,7 +129,7 @@ def _worker_rib(
         prefix=f"part-{index:05d}",
     ) as writer:
         for record in parser.parse(chemin, collecteur):
-            if record["elem_type"] != "R":
+            if record["elem_type"] not in ("A", "R"):
                 continue
             writer.add(
                 {
@@ -307,7 +307,7 @@ def _curate_rib(
                 for path, _ in rib_files:
                     snapshot = datetime.combine(day, datetime.min.time())
                     for record in parser.parse(path, collector):
-                        if record["elem_type"] != "R":
+                        if record["elem_type"] not in ("A", "R"):
                             continue
                         writer.add(
                             {
