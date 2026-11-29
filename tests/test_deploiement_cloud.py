@@ -115,6 +115,7 @@ def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     assert "github.ref == 'refs/heads/main'" in workflow
     assert "telecharger_partition_hf.py" in workflow
     assert "valider_benchmark.py" in workflow
+    assert "preparer_partition_bench.py" in workflow
     assert "benchmark_sort.py" in workflow
     assert 'ABRIP_ETL__SORT_PARTITIONS: "false"' in workflow
     assert "--delete-outputs" in workflow
