@@ -350,6 +350,14 @@ lit cette partition en **49,50 ms / p95 51,68 ms** (60 690 043 lignes) contre
 700 à 1 150 ms sur la même journée non triée : le tri actif en cloud est
 confirmé sur des données réelles.
 
+Le run complet [`46292062928`](https://github.com/OrientAbbey/abrip/actions/runs/46292062928)
+(2026-11-18, toutes les étapes) a terminé en **31 min 23** : ingestion 136 s,
+curation 946 s (57 981 567 éléments, tri inclus), indicateurs 202 s
+(44 577 756 lignes — l'OOM passée sur cette étape a disparu avec le budget
+Polars), détection 483 s (13 815 événements, 12 632 incidents), précalcul 16 s,
+publication et manifeste. Les six étapes du pipeline sont donc désormais
+soutenables sur une journée réelle d'un collecteur.
+
 ## 12. Non retenu
 
 - BGPStream (§ 5).
