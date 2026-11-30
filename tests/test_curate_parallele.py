@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import polars as pl
 
@@ -46,10 +46,11 @@ class _Catalog:
         self.partitions.append((table_name, rows))
 
 
-def _settings(tmp_path: Path) -> SimpleNamespace:
+def _settings(tmp_path: Path, collector_workers: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         raw_dir=tmp_path / "raw",
         curated_dir=tmp_path / "curated",
+        analytics_dir=tmp_path / "analytics",
         collectors=[],
         etl=SimpleNamespace(
             batch_rows=10,
@@ -57,8 +58,38 @@ def _settings(tmp_path: Path) -> SimpleNamespace:
             drop_ipv6=False,
             keep_communities=True,
             sort_partitions=False,
+            collector_workers=collector_workers,
+            parser="auto",
+            sort_engine="duckdb",
+            row_group_size=100_000,
+            sort_memory_limit="1GB",
+            sort_threads=1,
+            sort_max_temp_size=None,
         ),
     )
+
+
+class _ExecuteurSynchrone:
+    """Remplace ``ProcessPoolExecutor`` : exécute les tâches dans le processus.
+
+    Évite de pickler le parseur factice (défini dans ce module de test) tout en
+    vérifiant l'orchestration : un pool de parsing puis un pool borné de tri.
+    """
+
+    appels: ClassVar[list[int]] = []
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        self.max_workers = max_workers
+        _ExecuteurSynchrone.appels.append(max_workers or 0)
+
+    def __enter__(self) -> _ExecuteurSynchrone:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def map(self, fonction, iterable):
+        return [fonction(element) for element in iterable]
 
 
 def test_worker_elements_ecrit_un_fragment_parquet(tmp_path):
@@ -97,6 +128,79 @@ def test_curate_day_utilise_le_pool_au_dela_de_deux_fichiers(tmp_path, monkeypat
     assert len(taches) == 1
     assert len(taches[0]) == 3
     assert catalog.partitions[-1] == ("bgp_elements", 3)
+
+
+def _ecrire_fichiers_bruts(settings: SimpleNamespace, collecteurs: tuple[str, ...]) -> None:
+    for collecteur in collecteurs:
+        partition = settings.raw_dir / collecteur / "updates" / "date=2026-11-21"
+        partition.mkdir(parents=True)
+        for index in range(2):
+            (partition / f"updates.{index:04d}.gz").write_bytes(b"mrt")
+
+
+def _curer_et_resumer(tmp_path: Path, workers: int, monkeypatch) -> tuple[dict, _Catalog]:
+    settings = _settings(tmp_path, collector_workers=workers)
+    _ecrire_fichiers_bruts(settings, ("rrc00", "rrc01", "rrc02"))
+    monkeypatch.setattr(curate, "_parser_for", lambda _settings, _collector: _ParseurFactice())
+    monkeypatch.setattr(curate, "ProcessPoolExecutor", _ExecuteurSynchrone)
+    catalog = _Catalog()
+    totaux = curate.curate_day(settings, catalog, date(2026, 11, 21))
+    return totaux, catalog
+
+
+def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(tmp_path, monkeypatch):
+    _ExecuteurSynchrone.appels.clear()
+
+    totaux, catalog = _curer_et_resumer(tmp_path / "parallele", 3, monkeypatch)
+
+    assert totaux == {"elements": 12, "rib_rows": 0}
+    assert sorted(catalog.partitions) == [("bgp_elements", 4)] * 3
+    # Un pool de parsing borné par _PARALLELE_MAX, puis un pool de tri borné par
+    # collector_workers : les deux phases ne dépassent pas leur budget.
+    assert sorted(_ExecuteurSynchrone.appels) == [3, 4]
+    for collecteur in ("rrc00", "rrc01", "rrc02"):
+        target = (
+            tmp_path
+            / "parallele"
+            / "curated"
+            / "bgp_elements"
+            / "date=2026-11-21"
+            / f"collector={collecteur}"
+        )
+        assert pl.read_parquet(sorted(target.glob("*.parquet"))).height == 4
+
+    # Mêmes partitions et mêmes volumes qu'un parcours séquentiel.
+    sequentiel, catalog_seq = _curer_et_resumer(tmp_path / "sequentiel", 1, monkeypatch)
+    assert sequentiel == totaux
+    assert sorted(catalog_seq.partitions) == sorted(catalog.partitions)
+
+
+def test_curate_day_un_seul_collecteur_ne_lance_pas_le_pool_borne(tmp_path, monkeypatch):
+    _ExecuteurSynchrone.appels.clear()
+    settings = _settings(tmp_path, collector_workers=4)
+    _ecrire_fichiers_bruts(settings, ("rrc00",))
+    monkeypatch.setattr(curate, "_parser_for", lambda _settings, _collector: _ParseurFactice())
+    monkeypatch.setattr(curate, "ProcessPoolExecutor", _ExecuteurSynchrone)
+
+    totaux = curate.curate_day(settings, _Catalog(), date(2026, 11, 21))
+
+    assert totaux == {"elements": 4, "rib_rows": 0}
+    assert _ExecuteurSynchrone.appels == []  # deux fichiers : écriture séquentielle
+
+
+def test_recure_une_journee_invalide_son_cache_de_stabilite(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    _ecrire_fichiers_bruts(settings, ("rrc00",))
+    monkeypatch.setattr(curate, "_parser_for", lambda _settings, _collector: _ParseurFactice())
+    cache = settings.analytics_dir / "stable_pairs" / "date=2026-11-21"
+    cache.mkdir(parents=True)
+    autre_jour = settings.analytics_dir / "stable_pairs" / "date=2026-11-20"
+    autre_jour.mkdir(parents=True)
+
+    curate.curate_day(settings, _Catalog(), date(2026, 11, 21))
+
+    assert not cache.exists()  # recalculée à la prochaine détection
+    assert autre_jour.exists()  # les autres journées restent mémoïsées
 
 
 def test_worker_rib_ne_garde_que_les_etats_de_table(tmp_path):

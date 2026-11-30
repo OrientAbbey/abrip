@@ -368,6 +368,36 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - [x] `ruff check`, `ruff format --check` et `mypy src` OK.
 - [x] Suite complète : **970 réussis, 2 ignorés** (34 min 20 s), un avertissement de dépréciation Starlette sans rapport avec ces changements.
 
+## Lot 21 — Concurrence de curation et couples stables incrémentaux — **terminé**
+
+### 21.1 Curation bornée par collecteur — **fait**
+- [x] `EtlSettings.collector_workers` (défaut 1, donc comportement local inchangé) : au-delà de 1, la curation passe à deux phases.
+- [x] `_write_elements_parallele` : un seul pool de quatre processus parse les fichiers de **tous** les collecteurs ; aucun collecteur n'attend le précédent.
+- [x] `_finalize_collectors` et `_worker_collector_finalize` : tri Polars et écriture RIB de chaque collecteur dans un pool borné par `collector_workers` ; les tris se recouvrent.
+- [x] Aucun pool imbriqué : le parsing finit avant que les tris ne démarrent, ce qui évite les blocages `fork` + threads Polars.
+- [x] Le catalogue DuckDB reste écrit par le processus père seul : les workers renvoient des `_PartitionWrite`, `_register_outcome` les enregistre.
+- [x] `_write_rib` s'arrête immédiatement quand un collecteur n'a aucun fichier RIB, au lieu de créer puis supprimer un dossier temporaire.
+- [x] Workflow : `vars.ABRIP_ETL__COLLECTOR_WORKERS` (défaut `1`). L'activation est volontairement différée : deux tris OOC cumulent RAM et disque temporaire, et le gain doit être mesuré lors d'un run à deux collecteurs.
+
+### 21.2 Couples stables incrémentaux — **fait**
+- [x] `_compute_stable_pairs` (`anomaly/engine.py`) lit désormais un cache journalier `analytics/stable_pairs/date=AAAA-MM-JJ/` `(day, prefix, origin_asn, collector)` au lieu de relire jusqu'à 14 jours de `bgp_elements` à chaque détection.
+- [x] Une journée absente du cache est recalculée à la demande depuis la couche curée puis persistée, sans changer la sémantique (`stability_min_days_seen` jours distincts).
+- [x] Le cache est calculé sur **tous** les collecteurs ; le filtre `--collectors` n'est appliqué qu'à la lecture, donc une partition partielle n'est jamais réutilisée.
+- [x] `storage.parquet.write_frame` utilise un nom temporaire unique par processus : les jobs de la matrice journalière peuvent reconstruire la même journée en parallèle sans corrompre le fichier (dernier écrivain identique gagne).
+- [x] Re-curer une journée supprime `analytics/stable_pairs/date=…` : le cache dérivé n'est jamais servi après une correction de la couche curée.
+- [x] `scripts/deploy/run_pipeline.py` télécharge au début de la détection **uniquement** `analytics/stable_pairs/**` (quelques dizaines de mégaoctets par jour, contre plusieurs gigaoctets de `bgp_elements`) : les runners GitHub étant éphémères, c'est ce qui rend le filtre de stabilité MOAS réellement actif en cloud. Un échec réseau est journalisé sans bloquer la détection, et le dossier de métadonnées `.cache` n'est jamais publié.
+- [x] Après la détection, la journée curée est préchauffée (`--warm-stable-pairs`) pour que la fenêtre du run suivant contienne la veille ; le préchauffage est désactivé quand un filtre de collecteurs rendrait le cache partiel.
+
+### 21.3 Validation — **fait**
+- [x] `tests/test_moas_stability.py` : classe `TestCacheCouplesStables` (équivalence avec un calcul direct de référence, jour manquant reconstruit, lecture sans couche curée, préchauffage de la veille, filtre de collecteurs, date du `ts` face à la partition) ; 13 tests MOAS réussis.
+- [x] `tests/test_curate_parallele.py` : équivalence séquentiel/parallèle sur 3 collecteurs, budget des deux pools vérifié, un collecteur unique ne déclenche pas le pool borné.
+- [x] Chemin réel multi-processus validé hors tests (2 collecteurs × 3 fichiers) : 12 éléments, 2 partitions enregistrées, fichiers présents.
+- [x] Tests ciblés (optimisations, détection, référence, IRR, métriques, subhoraire, MOAS, curation, déploiement) : **145 réussis**.
+- [x] Mesure locale du cache : sur 14 jours × 1 M de lignes, second appel à 2,37 s contre 4,10 s pour la relecture directe (1,7×), sans rouvrir `bgp_elements`.
+- [x] `abrip demo bootstrap --force` puis `abrip demo verify` : **rappel 1.0, 5/5**.
+- [x] `ruff check`, `ruff format --check` et `mypy src` OK.
+- [x] Suite complète : **982 réussis, 2 ignorés**, 1 avertissement Polars connu.
+
 ## Vérification finale du lot 1 + 2
 
 | Vérification | Résultat |
@@ -441,6 +471,7 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 | 2026-11-27 | Lot 17 — déploiement cloud | `storage/remote.py`, `api/deps.py`, `scripts/deploy/*`, `.github/workflows/*`, `render.yaml`, `Dockerfile` | Lecture HTTPS sans disque local, pipeline GitHub Actions et publication HF ; 12 tests dédiés |
 | 2026-11-28 | Lot 18 — optimisation pipeline | `analyse-optimisation-pipeline.md`, `storage/parquet.py`, `scripts/deploy/*`, `.github/workflows/{pipeline,parsers}.yml` | Tri désactivé dans le cloud, matrix 1 jour/job, job parseurs --all-extras ; 19 tests dédiés |
 | 2026-11-28 | Lot 19 — visibilité et vitesse | `etl/{mrt_parser,normalize}.py`, `enrichment/dataplane.py`, `config.py`, `analytics/precompute.py`, `api/{deps.py,routers/explore.py}`, `cli.py`, `storage/catalog.py`, `ingestion/*`, `scripts/deploy/run_pipeline.py`, `pipeline.yml`, `scripts/bench/benchmark_sort.py`, `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py`, `.github/workflows/benchmark-sort.yml` | Étapes visibles + durées, parsing par lots, enrichissement parallèle borné, précalcul partitionné par jour, logs explicites, benchmark Polars/DuckDB avec mesure des fiches préfixe et workflow manuel sur partition privée ; 911 tests réussis (dont 41 benchmark/workflow), 2 ignorés |
+| 2026-11-30 | Lot 21 — curation bornée et couples stables | `etl/curate.py`, `anomaly/engine.py`, `storage/parquet.py`, `config.py`, `pipeline.yml`, `tests/test_curate_parallele.py`, `tests/test_moas_stability.py`, `docs/plan-optimisations.md`, `docs/suivi-modifications.md` | Parsing mutualisé sur tous les collecteurs puis tri/RIB borné (`collector_workers`, désactivé par défaut, activable par variable de dépôt après mesure), sans pool imbriqué et catalogue écrit par le père ; cache journalier `stable_pairs` qui supprime la relecture de 14 jours ; 145 tests ciblés, suite complète 982 réussis / 2 ignorés, chemin multi-processus réel validé, démo rappel 1.0 ; gain cloud à mesurer |
 | 2026-11-30 | Lot 20 — optimisations mesurées | `analytics/metrics.py`, `anomaly/detectors.py`, `reference/{rpki,irr}.py`, `tests/test_optimisations_equivalence.py`, `docs/plan-optimisations.md`, `docs/suivi-modifications.md` | `dt.truncate`+`group_by` (5,8×), z-score churn fenêtré (19×), index RPKI/IRR entier IPv4/IPv6 (3,5×) ; 35 tests d'équivalence, 68 tests ciblés, **970 réussis et 2 ignorés** sur la suite complète, démo rappel 1.0, ruff/mypy OK ; run multi-collecteurs `46302713299` consigné (curation annulée à 6 h) |
 
 ## Bilan
@@ -465,4 +496,5 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - **Lot 18 :** terminé : pipeline parallélisé par jour, tri cloud désactivé, test CI des parseurs sur un vrai MRT ; BGPStream écarté.
 - **Lot 19 :** terminé : six étapes visibles avec durées, parsing par lots (`iter_tuple_batches`), mémoïsation des préfixes, enrichissement parallèle plafonné, précalcul journalier partitionné et logs auto-suffisants, curation parallélisée sur quatre fichiers, workflow ciblable par collecteur et benchmark Polars/DuckDB exécuté sur un échantillon réel.
 - **Lot 20 :** terminé : fenêtrage par `dt.truncate` (5,8×), score z robuste fenêtré (19×) et index RPKI/IRR entier IPv4/IPv6 (3,5×), avec 35 tests d'équivalence et rappel de démonstration inchangé à 1.0 ; les autres pistes sont priorisées dans `docs/plan-optimisations.md`.
-- **Réserves restantes :** la curation de cinq collecteurs ne tient pas dans la limite de 6 h (run `46302713299`, `napafrica` seul à 422 220 867 éléments en 1 h 44) ; la concurrence entre collecteurs et les couples stables incrémentaux sont les deux prochains chantiers (O5 et O3 du plan). Surveiller le spill Polars si une journée grossit, vectoriser `subhour_withdrawal` avant de l'activer, calibrer ce détecteur sur de vraies données et poursuivre la qualification humaine (tâche organisationnelle). Le pipeline d'un collecteur reste soutenable (31 min 23 sur 58 M éléments) et le précalcul est re-mesuré (16 s).
+- **Lot 21 :** terminé : curation à deux phases (parsing mutualisé sur quatre processus, puis tri/RIB borné par `collector_workers`, désactivé par défaut) et cache journalier des couples stables qui supprime la relecture de 14 jours à chaque détection ; 145 tests ciblés, suite complète 982 réussis / 2 ignorés, démo rappel 1.0.
+- **Réserves restantes :** le gain de la concurrence de curation doit être **mesuré en cloud** (durée, pic RAM, disque temporaire) : sur un runner à 4 vCPU elle recouvre les phases mais n'ajoute pas de CPU, et si cinq collecteurs dépassent encore 6 h, il faudra répartir la curation sur plusieurs runners. Surveiller le spill Polars si une journée grossit, vectoriser `subhour_withdrawal` avant de l'activer, calibrer ce détecteur sur de vraies données et poursuivre la qualification humaine (tâche organisationnelle). Le pipeline d'un collecteur reste soutenable (31 min 23 sur 58 M éléments) et le précalcul est re-mesuré (16 s).

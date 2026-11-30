@@ -39,9 +39,9 @@ permanent ; **P1** = gros gain mesurable ; **P2** = gain moyen, risque faible ;
 |---|---|---|---|---|---|
 | O1 | Base de détection partagée | P0 | détection 483 s → ~300 s (à mesurer) | mémoire du cadre intermédiaire | à faire |
 | O2 | `subhour_withdrawal` vectorisé | P1 | prérequis avant activation | changement de sémantique des fenêtres | à faire |
-| O3 | Couples stables incrémentaux | P0 | supprime la relecture de 14 jours à chaque détection | fraîcheur / trous de collecte | à faire |
+| O3 | Couples stables incrémentaux | P0 | supprime la relecture de 14 jours à chaque détection | fraîcheur / trous de collecte | **fait (lot 21)** |
 | O4 | RIB parsé une seule fois en curation | P1 | ~2× sur la partie RIB | double écriture atomique | à faire |
-| O5 | Concurrence bornée entre collecteurs | P0 | temps ≈ max(coll) au lieu de somme | RAM/disque cumulés, publication HF | à faire |
+| O5 | Concurrence bornée entre collecteurs | P0 | tris/RIB recouvrés ; parsing mutualisé | RAM/disque cumulés, publication HF | **fait (lot 21), gain à mesurer en cloud** |
 | O6 | Cache des violations valley-free | P2 | moins d'appels répétés par chemin | mémoire | à faire |
 | O7 | Index par préfixe dans `correlate` | P2 | corrélation linéaire au lieu de O(E×B) | aucun | à faire |
 | O8 | Fusion de `compute_coverage` | P2 | évite un scan complet supplémentaire | cohérence avec les tables journalières | à faire |
@@ -87,22 +87,59 @@ viendra ensuite, comme prévu par la feuille de route du lot 16.
 conservés, plus un test d'équivalence entre la version boucle et la version
 fenêtrée sur une série synthétique.
 
-### O3 — Couples stables incrémentaux (P0)
+### O3 — Couples stables incrémentaux (P0) — **fait (lot 21)**
 
-**Constat.** `_compute_stable_pairs` relit jusqu'à
+**Constat.** `_compute_stable_pairs` relisait jusqu'à
 `stability_lookback_days` (14 par défaut) de `bgp_elements` à **chaque**
 détection, pour compter les jours de présence de chaque couple
-`(préfixe, origine)`. En régime permanent, c'est un coût caché qui croît avec
+`(préfixe, origine)`. En régime permanent, c'était un coût caché qui croît avec
 l'historique et double presque la lecture de la couche curée.
 
-**Proposition.** Persister une table `stable_pairs` par jour
-(`date=AAAA-MM-JJ`), calculée une fois par journée curée, puis agréger les
-14 dernières partitions. En cas de trou, reconstruire la fenêtre complète une
-seule fois. La sémantique — au moins `stability_min_days_seen` jours distincts —
-reste identique.
+**Mise en œuvre.** Chaque journée observée est mémoïsée dans
+`analytics/stable_pairs/date=AAAA-MM-JJ/` sous la forme minimale
+`(day, prefix, origin_asn, collector)`, dédoublonnée. La détection agrège les
+partitions de la fenêtre ; une journée absente du cache (premier déploiement,
+reprise après un trou, rétro-remplissage) est recalculée à la demande depuis
+`bgp_elements` puis persistée. Le cache est toujours calculé sur **tous** les
+collecteurs de la journée, et le filtre `--collectors` n'est appliqué qu'à la
+lecture : une partition partielle ne peut donc pas être réutilisée à tort.
+L'écriture atomique utilise un nom temporaire unique par processus, ce qui rend
+les jobs de la matrice journalière sûrs lorsqu'ils reconstruisent la même
+journée en parallèle ; le dernier écrivain gagne et les écritures sont
+identiques par construction. Enfin, re-curer une journée (rétro-remplissage,
+correction de données) supprime son cache de stabilité, qui serait sinon
+périmé jusqu'à quatorze jours.
 
-**Vérification.** Test d'équivalence entre le calcul complet et l'agrégation
-incrémentale sur une série de jours, y compris avec un jour manquant.
+**Cloud.** Les runners GitHub étant éphémères, le job de détection télécharge
+au démarrage `analytics/stable_pairs/**` seulement — de l'ordre de quelques
+dizaines de mégaoctets par jour, quelques centaines pour quatorze jours, sans
+commune mesure avec les plusieurs gigaoctets de `bgp_elements` : sans
+cela, la fenêtre de 14 jours serait vide et le filtre MOAS inactif. Après la
+détection, la journée qui vient d'être curée est elle aussi mémorisée
+(`--warm-stable-pairs`, réservé aux journées complètes) : le run suivant
+dispose ainsi de la veille, qu'il ne pourrait pas recalculer localement. Un
+échec réseau est journalisé sans bloquer la détection, et le dossier de
+métadonnées `.cache` n'est jamais publié.
+
+**Vérification.** `tests/test_moas_stability.py` (classe
+`TestCacheCouplesStables`) : équivalence avec un calcul direct de référence,
+jour manquant reconstruit, lecture depuis le cache sans la couche curée,
+préchauffage de la veille, date du `ts` face à la partition, et filtre de
+collecteurs respecté.
+`tests/test_deploiement_cloud.py` vérifie le téléchargement restreint au cache
+et sa tolérance aux pannes. Les tests historiques de stabilité MOAS restent
+inchangés et passent.
+
+**Mesure locale.** Sur quatorze jours synthétiques de 1 M de lignes chacun
+(200 000 couples, cinq doublons par couple, colonnes `as_path` et
+`communities` incluses), le calcul direct relit 14 M de lignes en 4,10 s ; le
+second appel incrémental agrège seulement le cache en 2,37 s, soit **1,7×**,
+sans rouvrir un seul `bgp_elements`. Le gain croît avec le taux de duplication
+réel (des dizaines à des centaines d'annonces par couple en production) et avec
+la largeur des colonnes évitées. Le cache pèse ici 0,96 Mo par jour pour
+200 000 couples, soit environ 5 Mo par jour et par million de couples ; son
+avantage sur la couche curée augmente avec la duplication réelle, chaque couple
+y apparaissant des dizaines de fois.
 
 ### O4 — RIB parsé une seule fois (P1)
 
@@ -118,23 +155,46 @@ sémantique le permet. Conserver l'écriture atomique et l'idempotence.
 **Vérification.** Comparer les deux sorties (lignes, contenu, horodatages) avant
 et après sur un RIB de test ; `tests/test_curate_rib.py` étendu.
 
-### O5 — Concurrence bornée entre collecteurs (P0)
+### O5 — Concurrence bornée entre collecteurs (P0) — **fait (lot 21)**
 
-**Constat.** Les collecteurs sont traités **séquentiellement** ; le parallélisme
-à quatre processus est interne à un collecteur. Le run multi-collecteurs
-`46302713299` a dépassé la limite de 6 h en curation, avec un collecteur
-`napafrica` à lui seul à 422 220 867 éléments en 1 h 44.
+**Constat.** Les collecteurs étaient traités **séquentiellement** ; le
+parallélisme à quatre processus était interne à un collecteur. Le run
+multi-collecteurs `46302713299` a dépassé la limite de 6 h en curation, avec un
+collecteur `napafrica` à lui seul à 422 220 867 éléments en 1 h 44.
 
-**Proposition.** Traiter un petit nombre de collecteurs en parallèle
-(configurable, par exemple 2 ou 3), avec un budget mémoire et disque agrégé.
-Le tri Polars OOC reste borné par `POLARS_OOC_MEMORY_BUDGET_MB` **par
-processus** : le budget doit être divisé ou le nombre de workers limité en
-conséquence. La publication HF doit rester sérialisée ou utiliser des chemins
-distincts.
+**Mise en œuvre.** Deux phases, pour éviter les pools imbriqués (fragiles avec
+`fork` et les threads Polars) :
 
-**Vérification.** Run cloud sur deux collecteurs, comparaison des durées et du
-pic RAM ; vérifier qu'aucune partition n'est écrasée et que le manifeste reste
-complet.
+1. **Parsing mutualisé.** Tous les fichiers de tous les collecteurs entrent dans
+   un pool unique de quatre processus (`_write_elements_parallele`). Le débit de
+   parsing reste celui du runner, sans qu'un collecteur attende les autres.
+2. **Tri et RIB bornés.** Chaque collecteur est ensuite trié et clos dans un
+   pool de `etl.collector_workers` processus (`_finalize_collectors`). Les tris
+   Polars OOC et les écritures RIB de plusieurs collecteurs se recouvrent.
+
+Le catalogue DuckDB n'accepte qu'un écrivain : les workers ne touchent jamais
+au catalogue, ils renvoient des `_PartitionWrite` que le processus père
+enregistre (`_register_outcome`). La valeur par défaut reste 1, donc les
+installations locales, la démo et les tests ne changent pas de comportement. Le
+workflow lit `vars.ABRIP_ETL__COLLECTOR_WORKERS` (défaut `1`) : la concurrence
+ne sera activée qu'après la mesure cloud, car deux tris OOC cumulent RAM et
+disque temporaire.
+
+**Limite honnête.** Sur un runner GitHub à 4 vCPU, la concurrence ne crée pas de
+CPU : elle recouvre les phases et réduit l'attente entre parsing, tri et RIB.
+Le gain réel doit être mesuré sur un run à deux collecteurs. Si la curation de
+cinq collecteurs reste au-delà de 6 h, le prochain levier n'est pas un réglage
+mais une **répartition sur plusieurs runners** (un job de curation par
+collecteur, avec passage de relais par le dataset HF), à condition de maîtriser
+le disque du job d'agrégation.
+
+**Vérification.** `tests/test_curate_parallele.py` :
+`test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel` compare
+partitions et volumes entre les deux modes ; un test vérifie qu'un collecteur
+unique ne déclenche pas le pool borné. Le chemin réel multi-processus a été
+exécuté hors tests (deux collecteurs, six fichiers) : 12 éléments, deux
+partitions enregistrées, fichiers présents. Reste à mesurer en cloud le pic RAM
+et le disque temporaire agrégés, deux tris Polars à 1 024 Mio de budget chacun.
 
 ### O6 — Cache des violations valley-free (P2)
 
@@ -210,10 +270,15 @@ détection) priment sur les micro-optimisations.
 
 ## 6. Ordre d'exécution recommandé
 
-1. **O5** — mesurer un run à deux collecteurs en parallèle borné ;
-2. **O3** — supprimer la relecture de 14 jours en détection ;
-3. **O1** — partager la base d'agrégation des détecteurs ;
-4. **O4** — parse unique du RIB ;
-5. **O2** — vectoriser `subhour` avant de l'activer ;
-6. **O6, O7, O8, O9** — gains de confort, à faire au fil des touches ;
-7. **O10** — surveillance continue, sans changement de réglage.
+1. **Mesurer O5 en cloud** — run à deux collecteurs (puis cinq) : durée, pic RAM
+   et disque temporaire ; si le plafond de 6 h tient toujours, passer à la
+   répartition multi-runners ;
+2. **O1** — partager la base d'agrégation des détecteurs ;
+3. **O4** — parse unique du RIB ;
+4. **O2** — vectoriser `subhour` avant de l'activer ;
+5. **O6, O7, O8, O9** — gains de confort, à faire au fil des touches ;
+6. **O10** — surveillance continue, sans changement de réglage.
+
+O3 et O5 sont livrés au lot 21. O3 est actif par défaut (lecture du cache) ;
+O5 est disponible mais laissé à `1` par défaut, son gain et son coût devant
+être mesurés avant activation par `vars.ABRIP_ETL__COLLECTOR_WORKERS`.

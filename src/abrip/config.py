@@ -112,6 +112,14 @@ class EtlSettings(BaseModel):
     # runner, les monter à 4 threads / 8 Go et borner le disque temporaire.
     sort_threads: int = 1
     sort_max_temp_size: str | None = None
+    # Curation de plusieurs collecteurs en parallèle. 1 = comportement historique
+    # (un collecteur à la fois). Au-delà, le parsing met tous les fichiers de tous
+    # les collecteurs dans un pool unique de ``_PARALLELE_MAX`` processus, puis le
+    # tri et le RIB de chaque collecteur s'exécutent dans un pool borné à cette
+    # valeur. Chaque worker de tri a son propre budget Polars
+    # (``POLARS_OOC_MEMORY_BUDGET_MB``) : la mémoire et le disque temporaire
+    # s'additionnent, d'où la borne basse par défaut.
+    collector_workers: int = Field(default=1, ge=1, le=8)
     # Rétention des couches curées et analytiques. Doit rester supérieure à
     # ingestion.raw_retention_days : les MRT disparaissent avant les Parquet
     # qu'ils ont produits. La purge n'est jamais automatique (voir `etl purge`).

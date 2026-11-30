@@ -134,10 +134,48 @@ def etape_analytics(data_dir: Path, jour: str, collecteurs: list[str], **_contex
     run("analytics", "compute", "--from", jour, "--to", jour)
 
 
+def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> None:
+    """Récupère les petits caches journaliers avant la détection.
+
+    Les runners GitHub sont éphémères : sans ce téléchargement, la fenêtre
+    d'historique de 14 jours serait vide et le filtre de stabilité MOAS serait
+    inactif. Le cache ``analytics/stable_pairs`` ne contient qu'une ligne par
+    (jour, préfixe, origine, collecteur), soit quelques dizaines de mégaoctets
+    par jour — sans commune mesure avec les ``bgp_elements`` qu'il remplace. Un
+    échec réseau ne doit jamais bloquer la détection.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(data_dir),
+            allow_patterns=["analytics/stable_pairs/**"],
+            token=token,
+        )
+    except Exception as exc:  # réseau, jeton, dépôt vide : la détection continue
+        print(f"cache stable_pairs indisponible: {exc}", flush=True)
+    finally:
+        # Métadonnées de téléchargement : ne pas les publier dans le dataset.
+        shutil.rmtree(data_dir / ".cache", ignore_errors=True)
+
+
 def etape_detect(
-    data_dir: Path, jour: str, collecteurs: list[str], notifier: list[str], **_contexte: object
+    data_dir: Path,
+    jour: str,
+    collecteurs: list[str],
+    notifier: list[str],
+    repo_id: str,
+    token: str,
+    **_contexte: object,
 ) -> None:
-    run("detect", "run", "--from", jour, "--to", jour, *notifier)
+    telecharger_cache_stable_pairs(data_dir, repo_id, token)
+    # La fenêtre de 14 jours du run suivant doit contenir la veille : on
+    # mémorise la journée qui vient d'être curée. Réservé aux journées complètes,
+    # sinon le cache partiel serait réutilisé à tort par un run sans filtre.
+    chauffer = [] if collecteurs else ["--warm-stable-pairs"]
+    run("detect", "run", "--from", jour, "--to", jour, *notifier, *chauffer)
 
 
 def etape_precompute(

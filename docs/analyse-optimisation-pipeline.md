@@ -389,17 +389,70 @@ multi-collecteurs [`46302713299`](https://github.com/OrientAbbey/abrip/actions/r
 a ingéré cinq collecteurs en 5 min 02, puis la curation a été **annulée à la
 limite de 6 h** (19:51 → 01:46) sans atteindre les indicateurs. Un seul
 collecteur, `route-views.napafrica`, représente 422 220 867 éléments traités en
-1 h 44. La curation traite les collecteurs séquentiellement ; c'est ce
-séquencement, et non le tri Polars, qui empêche un run complet de tenir.
-
-Deux chantiers sont donc prioritaires, détaillés dans
-`docs/plan-optimisations.md` :
-
-1. **concurrence bornée entre collecteurs** (O5), avec un budget mémoire et
-   disque agrégé — le budget `POLARS_OOC_MEMORY_BUDGET_MB` est par processus ;
-2. **couples stables incrémentaux** (O3), car `_compute_stable_pairs` relit
-   jusqu'à 14 jours de `bgp_elements` à chaque détection en régime permanent.
+1 h 44. La curation traitait les collecteurs séquentiellement ; c'est ce
+séquencement qui empêchait un run complet de tenir.
 
 Les micro-optimisations restantes (cache valley-free, index `correlate`, fusion
-de la couverture, projection explicite) sont consignées dans le même plan avec
-leur priorité et leur risque.
+de la couverture, projection explicite) sont consignées dans
+`docs/plan-optimisations.md` avec leur priorité et leur risque.
+
+## 14. Lot 21 — curation à deux phases et cache des couples stables
+
+Deux chantiers du plan ont été livrés.
+
+**Curation bornée par collecteur (O5).** Le parcours séquentiel est remplacé,
+quand `etl.collector_workers > 1`, par deux phases :
+
+1. un pool unique de quatre processus parse les fichiers de **tous** les
+   collecteurs (`_write_elements_parallele`) ; le débit de parsing reste celui
+   du runner, sans attente entre collecteurs ;
+2. un pool borné trie et écrit les RIB de chaque collecteur
+   (`_finalize_collectors`) ; les tris Polars out-of-core se recouvrent.
+
+Les pools ne sont jamais imbriqués : le parsing est terminé avant le tri, ce
+qui évite les blocages `fork` + threads Polars. Les workers ne touchent pas au
+catalogue DuckDB, qui n'accepte qu'un écrivain ; ils renvoient des
+`_PartitionWrite` enregistrés par le processus père. Le workflow lit
+`vars.ABRIP_ETL__COLLECTOR_WORKERS` (défaut `1`) : l'activation attend la mesure
+cloud, car deux tris OOC cumulent RAM et disque temporaire.
+
+**Limite honnête.** Sur un runner GitHub à 4 vCPU, deux collecteurs triés en
+parallèle ne créent pas de CPU : ils recouvrent le tri et le RIB, et réduisent
+l'attente entre phases. Le gain doit être mesuré sur un run à deux puis cinq
+collecteurs (durée, pic RAM, disque temporaire). Si le plafond de 6 h tient
+toujours, la solution suivante est une répartition sur plusieurs runners — un
+job de curation par collecteur — avec passage de relais par le dataset HF, sous
+contrainte du disque de 14 Go du job d'agrégation.
+
+**Couples stables incrémentaux (O3).** `_compute_stable_pairs` ne relit plus
+quatorze jours de `bgp_elements` à chaque détection : chaque journée observée
+est mémoïsée dans `analytics/stable_pairs/date=AAAA-MM-JJ/` sous la forme
+minimale `(day, prefix, origin_asn, collector)`. La détection agrège les
+partitions de la fenêtre ; une journée absente est recalculée à la demande puis
+persistée. Le cache est toujours calculé sur tous les collecteurs, le filtre
+`--collectors` restant appliqué à la lecture. L'écriture atomique utilise un nom
+temporaire unique par processus, ce qui rend sûre la reconstruction concurrente
+d'une même journée par les jobs de la matrice. Re-curer une journée supprime son
+cache de stabilité, qui serait sinon périmé.
+
+**Cloud.** Les runners sont éphémères : sans précaution, la fenêtre de 14 jours
+serait vide et le filtre MOAS inactif. Le job de détection télécharge donc
+seulement `analytics/stable_pairs/**` — quelques dizaines de mégaoctets par
+jour, quelques centaines pour quatorze jours, contre plusieurs gigaoctets de
+`bgp_elements` —, jamais les `bgp_elements` historiques. Après la détection, il
+mémorise aussi la journée qui vient d'être curée (`--warm-stable-pairs`) afin
+que le run suivant dispose de la veille. Un échec réseau est journalisé sans
+bloquer la détection ; le dossier `.cache` de Hugging Face est supprimé avant
+publication.
+
+**Validation.** `tests/test_moas_stability.py` couvre l'équivalence avec un
+calcul direct, le jour manquant, la lecture sans couche curée, le préchauffage
+de la veille, la date du `ts` face au partitionnement et le filtre de
+collecteurs. Un jeu synthétique de
+quatorze jours × 1 M de lignes montre un second appel à 2,37 s contre 4,10 s
+pour la relecture directe (1,7×, sans rouvrir `bgp_elements`). `tests/test_curate_parallele.py`
+compare les sorties séquentielles et parallèles et vérifie que chaque pool reste
+dans son budget. `tests/test_deploiement_cloud.py` vérifie le téléchargement
+restreint au cache, le préchauffage limité aux journées complètes et la
+tolérance aux pannes. Le chemin réel multi-processus a
+été exécuté sur deux collecteurs. La démonstration conserve un rappel de 1,0.

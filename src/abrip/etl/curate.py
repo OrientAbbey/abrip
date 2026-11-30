@@ -12,6 +12,7 @@ import shutil
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -152,6 +153,136 @@ def _parallele(taches: list) -> list[int]:
         return list(pool.map(_worker_elements, taches))
 
 
+@dataclass(frozen=True)
+class _PartitionWrite:
+    """Partition écrite, à enregistrer dans le catalogue par le processus père."""
+
+    table: str
+    path: Path
+    rows: int
+    size_bytes: int
+
+
+@dataclass
+class _CollectorOutcome:
+    """Résultat d'un collecteur curé, transportable entre processus."""
+
+    collector: str
+    elements: int
+    rib_rows: int
+    writes: list[_PartitionWrite]
+
+
+def _register_outcome(catalog: Catalog, outcome: _CollectorOutcome, run_id: str) -> None:
+    """Enregistre les partitions d'un collecteur dans le catalogue.
+
+    Réservé au processus père : le catalogue DuckDB n'accepte qu'un écrivain à la
+    fois, les workers ne font que produire des fichiers.
+    """
+    for write in outcome.writes:
+        catalog.register_partition(
+            write.table, str(write.path), write.rows, write.size_bytes, run_id
+        )
+
+
+def _write_elements_parallele(
+    settings: Settings, day: date, grouped: dict[str, list[tuple[Path, str]]]
+) -> dict[str, int]:
+    """Parse tous les fichiers de tous les collecteurs dans un pool unique.
+
+    Un seul pool de ``_PARALLELE_MAX`` processus traite les fichiers de tous les
+    collecteurs : le débit de parsing reste celui du runner, mais les collecteurs
+    ne s'attendent plus les uns les autres. Le tri et le RIB, eux, sont lancés
+    ensuite par collecteur (voir ``_finalize_collectors``).
+    """
+    counts = {collector: 0 for collector in grouped}
+    taches: list[tuple] = []
+    for collector, entries in grouped.items():
+        target = partition_path(
+            settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
+        )
+        for stale in target.glob("*.parquet"):  # idempotence
+            stale.unlink()
+        parser = _parser_for(settings, collector)
+        for index, (path, _file_type) in enumerate(entries):
+            taches.append(
+                (
+                    path,
+                    collector,
+                    parser,
+                    target,
+                    index,
+                    settings.etl.drop_ipv6,
+                    settings.etl.keep_communities,
+                    min(settings.etl.batch_rows, _BATCH_WORKER),
+                    settings.etl.compression,
+                )
+            )
+    if not taches:
+        return counts
+    with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
+        for tache, rows in zip(taches, pool.map(_worker_elements, taches), strict=True):
+            counts[tache[1]] += rows
+    return counts
+
+
+def _worker_collector_finalize(
+    tache: tuple[Settings, date, str, int, bool],
+) -> _CollectorOutcome:
+    """Trie les éléments d'un collecteur et écrit ses instantanés RIB.
+
+    Worker de processus : aucun accès au catalogue, seulement au disque.
+    """
+    settings, day, collector, elements, synthetic = tache
+    writes: list[_PartitionWrite] = []
+    if elements:
+        target = partition_path(
+            settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
+        )
+        if settings.etl.sort_partitions:
+            sort_partition(
+                target,
+                row_group_size=settings.etl.row_group_size,
+                memory_limit=settings.etl.sort_memory_limit,
+                compression=settings.etl.compression,
+                threads=settings.etl.sort_threads,
+                max_temp_size=settings.etl.sort_max_temp_size,
+                engine=settings.etl.sort_engine,
+            )
+        writes.append(
+            _PartitionWrite(
+                "bgp_elements",
+                target,
+                elements,
+                sum(f.stat().st_size for f in target.glob("*.parquet")),
+            )
+        )
+    rib = _write_rib(settings, day, collector, synthetic)
+    if rib is not None:
+        writes.append(rib)
+    return _CollectorOutcome(
+        collector=collector,
+        elements=elements,
+        rib_rows=rib.rows if rib is not None else 0,
+        writes=writes,
+    )
+
+
+def _finalize_collectors(
+    settings: Settings,
+    day: date,
+    grouped: dict[str, list[tuple[Path, str]]],
+    counts: dict[str, int],
+    workers: int,
+) -> list[_CollectorOutcome]:
+    """Trie et clôt chaque collecteur, en parallèle borné si demandé."""
+    taches = [(settings, day, collector, counts.get(collector, 0), False) for collector in grouped]
+    if workers <= 1 or len(taches) <= 1:
+        return [_worker_collector_finalize(tache) for tache in taches]
+    with ProcessPoolExecutor(max_workers=min(workers, len(taches))) as pool:
+        return list(pool.map(_worker_collector_finalize, taches))
+
+
 def curate_day(
     settings: Settings,
     catalog: Catalog,
@@ -176,73 +307,111 @@ def curate_day(
         grouped[collector].append((path, file_type))
 
     totals = {"elements": 0, "rib_rows": 0}
-    for collector, entries in grouped.items():
-        parser = get_parser("synthetic") if synthetic else _parser_for(settings, collector)
-        target = partition_path(
-            settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
-        )
-        for stale in target.glob("*.parquet"):  # idempotence
-            stale.unlink()
+    workers = max(1, int(getattr(settings.etl, "collector_workers", 1) or 1))
 
-        if not synthetic and len(entries) > _SEUIL_PARALLELE:
-            taches = [
-                (
-                    path,
-                    collector,
-                    parser,
-                    target,
-                    index,
-                    settings.etl.drop_ipv6,
-                    settings.etl.keep_communities,
-                    min(settings.etl.batch_rows, _BATCH_WORKER),
-                    settings.etl.compression,
-                )
-                for index, (path, _file_type) in enumerate(entries)
-            ]
-            rows_written = sum(_parallele(taches))
+    if not synthetic and workers > 1 and len(grouped) > 1:
+        # Parsing de tous les collecteurs dans un pool unique, puis tri et RIB
+        # de chaque collecteur dans un pool borné : les collecteurs ne
+        # s'attendent plus et les tris se recouvrent. Le catalogue reste écrit
+        # par le processus père, seul écrivain DuckDB.
+        counts = _write_elements_parallele(settings, day, grouped)
+        for outcome in _finalize_collectors(settings, day, grouped, counts, workers):
+            _register_outcome(catalog, outcome, run_id)
+            totals["elements"] += outcome.elements
+            totals["rib_rows"] += outcome.rib_rows
             log.info(
-                "curation parallèle: collecteur=%s fichiers=%d éléments=%d",
-                collector,
-                len(taches),
-                rows_written,
-                extra={"collecteur": collector, "fichiers": len(taches), "elements": rows_written},
+                "collecteur curé: collecteur=%s éléments=%d lignes_rib=%d",
+                outcome.collector,
+                outcome.elements,
+                outcome.rib_rows,
+                extra={
+                    "collecteur": outcome.collector,
+                    "elements": outcome.elements,
+                    "rib_rows": outcome.rib_rows,
+                },
             )
-        else:
-            with ParquetBatchWriter(
-                target,
-                BGP_ELEMENTS_SCHEMA,
-                batch_rows=settings.etl.batch_rows,
-                compression=settings.etl.compression,
-            ) as writer:
-                for path, _file_type in entries:
-                    if synthetic:
-                        from abrip.demo.generator import generate_day
+    else:
+        for collector, entries in grouped.items():
+            parser = get_parser("synthetic") if synthetic else _parser_for(settings, collector)
+            target = partition_path(
+                settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
+            )
+            for stale in target.glob("*.parquet"):  # idempotence
+                stale.unlink()
 
-                        writer.extend(
-                            generate_day(collector, datetime.combine(day, datetime.min.time()))
-                        )
-                    else:
-                        writer.extend(curate_file(path, collector, settings, parser))
-                    gc.collect()  # liberation explicite entre fichiers
-            rows_written = writer.rows_written
-        totals["elements"] += rows_written
-
-        if rows_written:
-            if settings.etl.sort_partitions:
-                sort_partition(
-                    target,
-                    row_group_size=settings.etl.row_group_size,
-                    memory_limit=settings.etl.sort_memory_limit,
-                    compression=settings.etl.compression,
-                    threads=settings.etl.sort_threads,
-                    max_temp_size=settings.etl.sort_max_temp_size,
-                    engine=settings.etl.sort_engine,
+            if not synthetic and len(entries) > _SEUIL_PARALLELE:
+                taches = [
+                    (
+                        path,
+                        collector,
+                        parser,
+                        target,
+                        index,
+                        settings.etl.drop_ipv6,
+                        settings.etl.keep_communities,
+                        min(settings.etl.batch_rows, _BATCH_WORKER),
+                        settings.etl.compression,
+                    )
+                    for index, (path, _file_type) in enumerate(entries)
+                ]
+                rows_written = sum(_parallele(taches))
+                log.info(
+                    "curation parallèle: collecteur=%s fichiers=%d éléments=%d",
+                    collector,
+                    len(taches),
+                    rows_written,
+                    extra={
+                        "collecteur": collector,
+                        "fichiers": len(taches),
+                        "elements": rows_written,
+                    },
                 )
-            size = sum(f.stat().st_size for f in target.glob("*.parquet"))
-            catalog.register_partition("bgp_elements", str(target), rows_written, size, run_id)
+            else:
+                with ParquetBatchWriter(
+                    target,
+                    BGP_ELEMENTS_SCHEMA,
+                    batch_rows=settings.etl.batch_rows,
+                    compression=settings.etl.compression,
+                ) as writer:
+                    for path, _file_type in entries:
+                        if synthetic:
+                            from abrip.demo.generator import generate_day
 
-        rib_rows = _curate_rib(settings, catalog, day, collector, run_id, synthetic)
-        totals["rib_rows"] += rib_rows
+                            writer.extend(
+                                generate_day(collector, datetime.combine(day, datetime.min.time()))
+                            )
+                        else:
+                            writer.extend(curate_file(path, collector, settings, parser))
+                        gc.collect()  # liberation explicite entre fichiers
+                rows_written = writer.rows_written
+            totals["elements"] += rows_written
+
+            if rows_written:
+                if settings.etl.sort_partitions:
+                    sort_partition(
+                        target,
+                        row_group_size=settings.etl.row_group_size,
+                        memory_limit=settings.etl.sort_memory_limit,
+                        compression=settings.etl.compression,
+                        threads=settings.etl.sort_threads,
+                        max_temp_size=settings.etl.sort_max_temp_size,
+                        engine=settings.etl.sort_engine,
+                    )
+                size = sum(f.stat().st_size for f in target.glob("*.parquet"))
+                catalog.register_partition("bgp_elements", str(target), rows_written, size, run_id)
+
+            rib_rows = _curate_rib(settings, catalog, day, collector, run_id, synthetic)
+            totals["rib_rows"] += rib_rows
+
+    # Le cache de stabilité MOAS est dérivé de ``bgp_elements`` : re-curer une
+    # journée (rétro-remplissage, correction de données) invalide sa mémoïsation,
+    # sinon la détection utiliserait jusqu'à 14 jours de couples stables calculés
+    # sur une version antérieure de la couche curée.
+    analytics_dir = getattr(settings, "analytics_dir", None)
+    if analytics_dir is not None:
+        shutil.rmtree(
+            analytics_dir / "stable_pairs" / f"date={day.isoformat()}", ignore_errors=True
+        )
 
     log.info(
         "journée curée: date=%s éléments=%d lignes_rib=%d",
@@ -254,23 +423,31 @@ def curate_day(
     return totals
 
 
-def _curate_rib(
-    settings: Settings, catalog: Catalog, day: date, collector: str, run_id: str, synthetic: bool
-) -> int:
-    """Construit ``rib_snapshots`` (photographies de table de routage) par lots."""
+def _write_rib(
+    settings: Settings, day: date, collector: str, synthetic: bool
+) -> _PartitionWrite | None:
+    """Construit ``rib_snapshots`` (photographies de table de routage) par lots.
+
+    Renvoie la partition écrite, sans toucher au catalogue : l'enregistrement est
+    fait par le processus père (voir ``_register_outcome``), pour que plusieurs
+    collecteurs puissent être curés en parallèle sans conflit DuckDB.
+    """
     target = partition_path(
         settings.curated_dir, "rib_snapshots", date=day.isoformat(), collector=collector
     )
-    # Écriture dans un dossier temporaire puis remplacement : un incident de
-    # parsing ne laisse pas une partition à moitié réécrite.
-    tmp = target.parent / f".{target.name}.tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
 
     rib_files = (
         []
         if synthetic
         else [(p, c) for p, c, t in _raw_files(settings, day, [collector]) if t in ("rib", "ribs")]
     )
+    if not rib_files and not synthetic:
+        return None
+
+    # Écriture dans un dossier temporaire puis remplacement : un incident de
+    # parsing ne laisse pas une partition à moitié réécrite.
+    tmp = target.parent / f".{target.name}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
 
     if not synthetic and len(rib_files) > 1:
         parser = _parser_for(settings, collector)
@@ -327,18 +504,27 @@ def _curate_rib(
 
     if not rows_written:
         shutil.rmtree(tmp, ignore_errors=True)
-        return 0
+        return None
 
     shutil.rmtree(target, ignore_errors=True)
     tmp.replace(target)
-    catalog.register_partition(
+    return _PartitionWrite(
         "rib_snapshots",
-        str(target),
+        target,
         rows_written,
         sum(f.stat().st_size for f in target.glob("*.parquet")),
-        run_id,
     )
-    return rows_written
+
+
+def _curate_rib(
+    settings: Settings, catalog: Catalog, day: date, collector: str, run_id: str, synthetic: bool
+) -> int:
+    """Écrit ``rib_snapshots`` puis l'enregistre (chemin séquentiel historique)."""
+    write = _write_rib(settings, day, collector, synthetic)
+    if write is None:
+        return 0
+    catalog.register_partition(write.table, str(write.path), write.rows, write.size_bytes, run_id)
+    return write.rows
 
 
 def curate_ris_live_window(

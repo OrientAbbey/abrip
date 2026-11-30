@@ -293,10 +293,15 @@ def detect_run(
     detectors: str | None = typer.Option(None, help="Sous-ensemble de détecteurs"),
     all_regions: bool = typer.Option(False, help="Ne pas restreindre aux AS africains"),
     notify: bool = typer.Option(False, help="Alerter les incidents critiques détectés"),
+    warm_stable_pairs: bool = typer.Option(
+        False,
+        "--warm-stable-pairs",
+        help="Mémoriser aussi la stabilité du dernier jour, pour la détection suivante",
+    ),
 ) -> None:
     """Exécute les détecteurs et produit la table des candidats d'anomalie."""
     settings, catalog = _bootstrap_runtime()
-    from abrip.anomaly.engine import run_detection
+    from abrip.anomaly.engine import run_detection, warm_stable_pairs_day
 
     result = run_detection(
         settings,
@@ -306,6 +311,8 @@ def detect_run(
         _split(detectors),
         african_only=not all_regions,
     )
+    if warm_stable_pairs:
+        warm_stable_pairs_day(settings, _parse_date(to))
     if notify:
         from abrip.alerting import load_recent_incidents, notify_incidents
 

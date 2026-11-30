@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 from datetime import date
 from pathlib import Path
 
@@ -101,6 +102,9 @@ def test_pipeline_par_jour_et_job_parseurs():
     assert 'ABRIP_ETL__SORT_PARTITIONS: "true"' in pipeline
     assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
     assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
+    assert (
+        "ABRIP_ETL__COLLECTOR_WORKERS: ${{ vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}" in pipeline
+    )
     assert "--all-extras" in parsers
     assert "ABRIP_TEST_MRT_PATH" in parsers
 
@@ -189,6 +193,80 @@ def test_publication_sans_manifeste(module, tmp_path, monkeypatch):
     )
     assert appels == [{"prive": True}]
     assert not (tmp_path / "manifest.json").exists()
+
+
+def test_detection_telecharge_seulement_le_cache_stable_pairs(module, tmp_path, monkeypatch):
+    appels: list[dict] = []
+    lances: list[tuple[str, ...]] = []
+
+    def faux_snapshot(**kwargs):
+        appels.append(kwargs)
+        cache = tmp_path / ".cache" / "huggingface"
+        cache.mkdir(parents=True)
+        (cache / "metadata").write_text("x", encoding="utf-8")
+
+    faux_module = types.ModuleType("huggingface_hub")
+    faux_module.snapshot_download = faux_snapshot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", faux_module)
+    monkeypatch.setattr(module, "run", lambda *args: lances.append(args))
+
+    module.etape_detect(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=[],
+        notifier=[],
+        repo_id="compte/abrip-data",
+        token="jeton",
+    )
+
+    assert len(appels) == 1
+    assert appels[0]["allow_patterns"] == ["analytics/stable_pairs/**"]
+    assert appels[0]["repo_id"] == "compte/abrip-data"
+    assert not (tmp_path / ".cache").exists()
+    # Journée complète : on préchauffe le cache pour la détection de demain.
+    assert lances == [
+        ("detect", "run", "--from", "2026-11-20", "--to", "2026-11-20", "--warm-stable-pairs")
+    ]
+
+
+def test_detection_ne_prechauffe_pas_un_cache_partiel(module, tmp_path, monkeypatch):
+    lances: list[tuple[str, ...]] = []
+    monkeypatch.setattr(module, "telecharger_cache_stable_pairs", lambda *a, **k: None)
+    monkeypatch.setattr(module, "run", lambda *args: lances.append(args))
+
+    module.etape_detect(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=["--collectors", "rrc19"],
+        notifier=[],
+        repo_id="compte/abrip-data",
+        token="jeton",
+    )
+
+    assert lances == [("detect", "run", "--from", "2026-11-20", "--to", "2026-11-20")]
+
+
+def test_detection_survit_a_un_cache_indisponible(module, tmp_path, monkeypatch):
+    appels: list[tuple[str, ...]] = []
+
+    def echec(**_kwargs):
+        raise RuntimeError("dépôt injoignable")
+
+    faux_module = types.ModuleType("huggingface_hub")
+    faux_module.snapshot_download = echec  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", faux_module)
+    monkeypatch.setattr(module, "run", lambda *args: appels.append(args))
+
+    module.etape_detect(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=[],
+        notifier=[],
+        repo_id="compte/abrip-data",
+        token="jeton",
+    )
+
+    assert appels  # la détection a bien été lancée malgré l'échec du cache
 
 
 def test_curation_passe_les_collecteurs_au_cli(module, tmp_path, monkeypatch):

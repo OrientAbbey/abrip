@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -155,6 +156,94 @@ def _load_coverage(settings: Settings) -> dict[str, float]:
     }
 
 
+def _stable_pairs_partition(settings: Settings, day: date) -> Path:
+    """Partition journalière du cache ``stable_pairs``."""
+    return settings.analytics_dir / "stable_pairs" / f"date={day.isoformat()}"
+
+
+def _cache_stable_pair_day(settings: Settings, day: date) -> pl.LazyFrame | None:
+    """Calcule et persiste les couples (préfixe, origine) d'une journée.
+
+    Le cache est toujours calculé sur **tous** les collecteurs de la journée :
+    le filtre de collecteurs reste appliqué à la lecture, sinon une partition
+    calculée pour un sous-ensemble serait réutilisée à tort par une autre
+    requête. Les colonnes stockées sont celles qui définissent la stabilité
+    (jour, préfixe, origine, collecteur) ; les doublons intra-journaliers sont
+    éliminés, ils ne changent pas le nombre de jours distincts.
+
+    La colonne ``day`` est la **date de l'enregistrement** (``ts``), pas celle
+    du partitionnement : un enregistrement daté de minuit peut être rangé dans
+    la partition de la veille par l'ingestion, et le calcul historique le
+    comptait déjà avec sa propre date. Utiliser le nom de la partition
+    déplacerait ce jour et pourrait rendre « stable » un couple qui ne l'est
+    pas.
+    """
+    try:
+        history = read_partitions(
+            settings.curated_dir,
+            "bgp_elements",
+            date_from=day.isoformat(),
+            date_to=day.isoformat(),
+        )
+    except FileNotFoundError:
+        return None
+
+    frame = (
+        history.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        .select(
+            pl.col("ts").dt.date().alias("day"),
+            pl.col("prefix"),
+            pl.col("origin_asn"),
+            pl.col("collector"),
+        )
+        .unique()
+        .collect(engine="streaming")
+    )
+    if frame.is_empty():
+        return None
+    try:
+        write_frame(frame, _stable_pairs_partition(settings, day))
+    except OSError as exc:
+        # Le cache est une optimisation : un conflit d'écriture entre deux jobs
+        # de la matrice ne doit pas faire échouer la détection, qui dispose
+        # déjà du cadre calculé en mémoire pour cette exécution.
+        log.warning(
+            "cache stable_pairs non écrit: date=%s erreur=%s",
+            day.isoformat(),
+            exc,
+            extra={"date": day.isoformat(), "error": str(exc)},
+        )
+    return frame.lazy()
+
+
+def warm_stable_pairs_day(settings: Settings, day: date) -> bool:
+    """Mémorise la stabilité d'une journée pour les détections suivantes.
+
+    Utile quand les runners sont éphémères : la détection du jour ``D`` mémorise
+    aussi ``D``, afin que la fenêtre de rétrospective du run ``D + 1`` soit
+    complète. Sans cela, la veille ne serait jamais disponible localement — le
+    run ``D + 1`` ne cure que ``D + 1`` — et la fenêtre perdrait un jour.
+    """
+    return _cache_stable_pair_day(settings, day) is not None
+
+
+def _cached_stable_pairs(
+    settings: Settings, days: list[date]
+) -> tuple[set[date], pl.LazyFrame | None]:
+    """Lit les partitions de cache présentes pour la fenêtre demandée."""
+    present: set[date] = set()
+    frames: list[pl.LazyFrame] = []
+    for day in days:
+        files = sorted(_stable_pairs_partition(settings, day).glob("*.parquet"))
+        if not files:
+            continue
+        present.add(day)
+        frames.append(pl.scan_parquet([str(f) for f in files]))
+    if not frames:
+        return present, None
+    return present, pl.concat(frames, how="vertical_relaxed")
+
+
 def _compute_stable_pairs(
     settings: Settings,
     start: date,
@@ -170,6 +259,14 @@ def _compute_stable_pairs(
     déploiement sans historique, cette fonction rend un ensemble vide et le
     filtre n'a alors aucun effet — ce qui est le comportement correct : on ne
     peut pas juger « stable » ce qu'on n'a jamais observé.
+
+    Le résultat est mémoïsé par journée dans ``analytics/stable_pairs``. En
+    régime permanent, la détection ne relit donc plus quatorze jours de
+    ``bgp_elements`` à chaque exécution : elle agrège de petites partitions
+    (une ligne par jour, préfixe, origine et collecteur). Une journée absente
+    du cache — premier déploiement, reprise après un trou — est recalculée à la
+    demande à partir de la couche curée, sans changer la sémantique : seuls les
+    jours effectivement observés comptent.
     """
     if not moas_config.get("ignore_stable_origins", True):
         return frozenset()
@@ -180,21 +277,26 @@ def _compute_stable_pairs(
     if lookback_end < lookback_start:
         return frozenset()
 
-    try:
-        history = read_partitions(
-            settings.curated_dir,
-            "bgp_elements",
-            date_from=lookback_start.isoformat(),
-            date_to=lookback_end.isoformat(),
-            collectors=collectors,
-        )
-    except FileNotFoundError:
+    days = [
+        lookback_start + timedelta(days=offset)
+        for offset in range((lookback_end - lookback_start).days + 1)
+    ]
+    present, cached = _cached_stable_pairs(settings, days)
+    frames: list[pl.LazyFrame] = [] if cached is None else [cached]
+    for day in days:
+        if day in present:
+            continue
+        computed = _cache_stable_pair_day(settings, day)
+        if computed is not None:
+            frames.append(computed)
+    if not frames:
         return frozenset()
 
+    combined = pl.concat(frames, how="vertical_relaxed")
+    if collectors:
+        combined = combined.filter(pl.col("collector").is_in(collectors))
     pairs = (
-        history.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
-        .with_columns(pl.col("ts").dt.date().alias("day"))
-        .group_by(["prefix", "origin_asn"])
+        combined.group_by(["prefix", "origin_asn"])
         .agg(days_seen=pl.col("day").n_unique())
         .filter(pl.col("days_seen") >= min_days)
         .select("prefix", "origin_asn")
