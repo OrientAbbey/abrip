@@ -336,6 +336,38 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - [x] `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py`, `scripts/bench/preparer_partition_bench.py` et `.github/workflows/benchmark-sort.yml` : workflow manuel réservé à `main`, qui valide date/collecteur et borne toutes les ressources avant téléchargement, peut préparer un échantillon MRT réel borné (1 h de `updates`) quand la journée complète dépasse le timeout CI, télécharge une seule partition du dataset privé (chemins confinés, plafond 2 Gio), lance le benchmark en supprimant chaque sortie après mesure et ne conserve que le rapport JSON/Markdown en artefact.
 - [x] Vérification : 911 tests réussis et 2 ignorés sur la suite complète, dont 41 tests du benchmark et du workflow (validation des entrées, échantillonnage, lectures fiche préfixe, suppressions et garde-fous) ; ruff et mypy OK ; parsing réel de 8 160 éléments sur un MRT public.
 
+## Lot 20 — Optimisations mesurées du pipeline — **terminé**
+
+### 20.1 Fenêtrage des métriques — **fait**
+- [x] `compute_churn`, `compute_aspath` et `compute_upstream` (`analytics/metrics.py`) remplacent `sort("ts") + group_by_dynamic("ts", ...)` par `dt.truncate(every) + group_by`.
+- [x] Équivalence vérifiée : `dt.truncate` et `group_by_dynamic` ancrent tous deux les fenêtres sur l'époque (heure/minuit UTC), y compris aux frontières exactes, sur les trous et au passage de minuit ; test paramétré `15m`/`1h`/`1d`.
+- [x] Gain PoC : **14,8 s → 2,5 s (5,8×)** sur le group-by représentatif.
+- [x] Aucun tri préalable obligatoire : `group_by_dynamic` exigeait `sort("ts")`, ce que le `group_by` évite.
+
+### 20.2 Score z robuste fenêtré — **fait**
+- [x] `ChurnSpikeDetector` (`anomaly/detectors.py`) calcule médiane, MAD et écart-type par `over("prefix")` et ne boucle plus que sur les fenêtres franchissant le seuil.
+- [x] Sémantique de `robust_zscore` reproduite exactement : MAD non nul → `(x − médiane) / (1,4826 × MAD)` ; MAD nul → repli sur l'écart-type ; série constante ou vide → 0 ; moins de six fenêtres → préfixe ignoré.
+- [x] Gain PoC : **208 s → 10,7 s (19×)**.
+- [x] Piège évité : le calcul du MAD doit porter sur la série complète du préfixe, pic inclus, comme la version boucle.
+
+### 20.3 Index RPKI et IRR entiers — **fait**
+- [x] `RpkiValidator` et `IrrValidator` (`reference/rpki.py`, `reference/irr.py`) indexent par `(version, adresse réseau entière, longueur)` au lieu d'une chaîne de préfixe.
+- [x] Recherche par ancêtres successifs par décalage de bits, sans `supernet()` ni formatage de chaîne par niveau ; IPv4 (32 bits) et IPv6 (128 bits) traités par le même code.
+- [x] La version est dans la clé : `0.0.0.0/0` et `::/0` ne se confondent plus.
+- [x] Gain PoC : **12,4 s → 3,6 s (3,5×)**.
+- [x] `validate()` ne reparse plus le préfixe une seconde fois : longueur et réseau sont calculés une seule fois.
+
+### 20.4 Plan des pistes restantes — **fait**
+- [x] `docs/plan-optimisations.md` : registre priorisé des dix pistes restantes (base de détection partagée, `subhour` vectorisé, couples stables incrémentaux, RIB parsé une fois, concurrence entre collecteurs, cache valley-free, index `correlate`, fusion couverture, projection explicite, budget OOC).
+- [x] Le run multi-collecteurs `46302713299` y est consigné : ingestion 5 min 02, curation annulée après 5 h 55 à la limite de 6 h, `route-views.napafrica` à 422 220 867 éléments en 1 h 44.
+
+### 20.5 Validation — **fait**
+- [x] `tests/test_optimisations_equivalence.py` : 35 tests qui comparent chaque version optimisée à une implémentation de référence reproduisant l'ancien calcul (métriques, churn, RPKI IPv4/IPv6, IRR).
+- [x] Tests ciblés existants (référence, IRR, détection, métriques, subhoraire, stabilité MOAS) : 68 réussis.
+- [x] `abrip demo bootstrap --force` puis `abrip demo verify` : **rappel 1.0, 5/5** anomalies retrouvées, `churn_spike` inclus.
+- [x] `ruff check`, `ruff format --check` et `mypy src` OK.
+- [x] Suite complète : **970 réussis, 2 ignorés** (34 min 20 s), un avertissement de dépréciation Starlette sans rapport avec ces changements.
+
 ## Vérification finale du lot 1 + 2
 
 | Vérification | Résultat |
@@ -409,6 +441,7 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 | 2026-11-27 | Lot 17 — déploiement cloud | `storage/remote.py`, `api/deps.py`, `scripts/deploy/*`, `.github/workflows/*`, `render.yaml`, `Dockerfile` | Lecture HTTPS sans disque local, pipeline GitHub Actions et publication HF ; 12 tests dédiés |
 | 2026-11-28 | Lot 18 — optimisation pipeline | `analyse-optimisation-pipeline.md`, `storage/parquet.py`, `scripts/deploy/*`, `.github/workflows/{pipeline,parsers}.yml` | Tri désactivé dans le cloud, matrix 1 jour/job, job parseurs --all-extras ; 19 tests dédiés |
 | 2026-11-28 | Lot 19 — visibilité et vitesse | `etl/{mrt_parser,normalize}.py`, `enrichment/dataplane.py`, `config.py`, `analytics/precompute.py`, `api/{deps.py,routers/explore.py}`, `cli.py`, `storage/catalog.py`, `ingestion/*`, `scripts/deploy/run_pipeline.py`, `pipeline.yml`, `scripts/bench/benchmark_sort.py`, `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py`, `.github/workflows/benchmark-sort.yml` | Étapes visibles + durées, parsing par lots, enrichissement parallèle borné, précalcul partitionné par jour, logs explicites, benchmark Polars/DuckDB avec mesure des fiches préfixe et workflow manuel sur partition privée ; 911 tests réussis (dont 41 benchmark/workflow), 2 ignorés |
+| 2026-11-30 | Lot 20 — optimisations mesurées | `analytics/metrics.py`, `anomaly/detectors.py`, `reference/{rpki,irr}.py`, `tests/test_optimisations_equivalence.py`, `docs/plan-optimisations.md`, `docs/suivi-modifications.md` | `dt.truncate`+`group_by` (5,8×), z-score churn fenêtré (19×), index RPKI/IRR entier IPv4/IPv6 (3,5×) ; 35 tests d'équivalence, 68 tests ciblés, **970 réussis et 2 ignorés** sur la suite complète, démo rappel 1.0, ruff/mypy OK ; run multi-collecteurs `46302713299` consigné (curation annulée à 6 h) |
 
 ## Bilan
 
@@ -431,4 +464,5 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - **Lot 17 :** terminé : déploiement intégralement dans le cloud, sans carte ni machine locale, avec lecture distante des Parquet via DuckDB `httpfs`.
 - **Lot 18 :** terminé : pipeline parallélisé par jour, tri cloud désactivé, test CI des parseurs sur un vrai MRT ; BGPStream écarté.
 - **Lot 19 :** terminé : six étapes visibles avec durées, parsing par lots (`iter_tuple_batches`), mémoïsation des préfixes, enrichissement parallèle plafonné, précalcul journalier partitionné et logs auto-suffisants, curation parallélisée sur quatre fichiers, workflow ciblable par collecteur et benchmark Polars/DuckDB exécuté sur un échantillon réel.
-- **Réserves restantes :** surveiller le spill Polars si une journée est plus grosse, calibrer `subhour_withdrawal` sur de vraies données, poursuivre la qualification humaine (tâche organisationnelle). Le run étagé complet a été mesuré (31 min 23 sur 58 M éléments) et le précalcul re-mesuré (16 s) ; plus aucun goulot bloquant côté pipeline d'un collecteur.
+- **Lot 20 :** terminé : fenêtrage par `dt.truncate` (5,8×), score z robuste fenêtré (19×) et index RPKI/IRR entier IPv4/IPv6 (3,5×), avec 35 tests d'équivalence et rappel de démonstration inchangé à 1.0 ; les autres pistes sont priorisées dans `docs/plan-optimisations.md`.
+- **Réserves restantes :** la curation de cinq collecteurs ne tient pas dans la limite de 6 h (run `46302713299`, `napafrica` seul à 422 220 867 éléments en 1 h 44) ; la concurrence entre collecteurs et les couples stables incrémentaux sont les deux prochains chantiers (O5 et O3 du plan). Surveiller le spill Polars si une journée grossit, vectoriser `subhour_withdrawal` avant de l'activer, calibrer ce détecteur sur de vraies données et poursuivre la qualification humaine (tâche organisationnelle). Le pipeline d'un collecteur reste soutenable (31 min 23 sur 58 M éléments) et le précalcul est re-mesuré (16 s).
