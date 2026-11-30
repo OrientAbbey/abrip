@@ -6,13 +6,14 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69), ouverte vers `main` ; ajouter toutes les tranches retenues à cette PR, sans en créer d'autre.
 - **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
 - **Run initial échoué :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20` ; curation réussie, analytics tuée code 137, `finalize` ignoré.
-- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), lancé le 2026-12-01 avec le patch OOM ; téléchargement des données réussi, indicateurs en cours au dernier contrôle.
+- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), téléchargement HF réussi (4 234 fichiers, 7 min 52 s), puis l'étape analytics s'est arrêtée après 16 min 02 s avec le code 143. Aucun motif explicite de timeout, annulation manuelle ou OOM n'est disponible dans les logs ; ce run ne confirme pas le correctif.
+- **CI PR #69 après `b2857d0` :** Python a échoué sur un test fragile du benchmark O5, qui exigeait une durée arrondie supérieure à zéro pour un tri synthétique de 4 lignes ; les autres contrôles visibles ont réussi ou ont été ignorés.
 
 ## État d'ensemble
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | En cours : correctif et CI validés ; run cloud analytics en cours, mesures et run complet restant à faire |
+| 0 | OOM, instrumentation et run de référence | Bloquée : run cloud arrêté en code 143 sans cause identifiée ; correction du test CI en cours ; run de référence à refaire |
 | 1 | Téléchargement HF | À faire après confirmation du correctif OOM |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
@@ -31,9 +32,9 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
 - [x] Pousser la branche et créer la PR unique du lot #69.
 - [x] Faire passer la CI de la PR (Python, frontend, parcours navigateur, image et parseurs : succès).
-- [ ] Confirmer sur le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) que l'étape analytics n'est plus tuée avec le code 137 et que le budget OOC est effectivement appliqué.
+- [ ] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Ce code seul ne permet pas d'attribuer la cause ; budget non confirmé.
 
-**Note :** le patch est dans le commit local `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
+**Note :** le patch est dans le commit `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
 
 ### 0.2 Audit de faisabilité (sans changement de code)
 

@@ -544,7 +544,14 @@ téléchargement du curé complet est désormais le chemin critique ; les pistes
 d'accélération (`hf_transfer`, plus de workers HF, cache des références) sont
 à mesurer après ce correctif.
 
-**Vérification.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
+**Vérification et second essai.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
 l'enchaînement des jobs, le téléchargement d'agrégation et la tolérance RIB ;
 `tests/test_telecharger_agregation.py` vérifie les motifs et le nettoyage de
-`.cache`. Reste à valider le premier run complet avec ce découpage.
+`.cache`. Le run de confirmation
+[`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888)
+a bien téléchargé 4 234 fichiers en 7 min 52 s. Analytics a ensuite tourné 16 min 02 s,
+puis le runner a terminé la commande avec le code 143 (SIGTERM). Les logs ne donnent
+ni motif d'annulation ni diagnostic OOM ; contrairement au code 137 du run précédent,
+143 seul ne prouve donc pas une pression mémoire. Le correctif OOC et le run de
+référence restent non confirmés ; examiner les limites ou événements runner et
+instrumenter mémoire/durée avant un nouvel essai complet.

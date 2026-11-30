@@ -64,7 +64,8 @@ def test_benchmark_o5_mesure_deux_tris_sans_modifier_l_entree(tmp_path):
     mesures = json.loads(rapport.read_text(encoding="utf-8"))["mesures"]
     assert mesures["lignes_par_worker"] == 4
     assert len(mesures["par_worker"]) == 2
-    assert mesures["par_worker"][0]["duree_s"] > 0
+    # La durée est arrondie à 0,01 s : un petit tri peut légitimement afficher 0.0.
+    assert mesures["par_worker"][0]["duree_s"] >= 0
     assert mesures["acceleration"] is not None
     assert sorted(f.name for f in entree.glob("*.parquet")) == avant  # liens physiques préservés
 
