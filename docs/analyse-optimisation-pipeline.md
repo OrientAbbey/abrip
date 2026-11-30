@@ -363,3 +363,43 @@ soutenables sur une journée réelle d'un collecteur.
 - BGPStream (§ 5).
 - Réactiver le tri avant d'avoir exécuté et analysé le benchmark Polars/DuckDB sur des données réelles.
 - Réactiver le tri sans réglage : cause directe de l'OOM.
+
+## 13. Lot 20 — gains mesurés et plafond multi-collecteurs
+
+L'analyse du code de la couche analytique et de la détection a isolé trois
+calculs remplaçables sans changer les valeurs produites. Chacun a été mesuré
+sur un jeu représentatif, puis couvert par un test d'équivalence
+(`tests/test_optimisations_equivalence.py`) :
+
+| Calcul | Avant | Après | Gain | Remplacement |
+|---|---:|---:|---:|---|
+| Group-by temporel des métriques | 14,8 s | 2,5 s | **5,8×** | `dt.truncate(every) + group_by` au lieu de `sort + group_by_dynamic` |
+| Score z robuste de `churn_spike` | 208 s | 10,7 s | **19×** | médiane/MAD par `over("prefix")`, boucle limitée aux candidats |
+| Validation RPKI/IRR | 12,4 s | 3,6 s | **3,5×** | index entier `(version, adresse, longueur)`, IPv4 et IPv6 |
+
+Le point commun de ces trois gains est qu'ils suppriment un travail
+algorithmique inutile (tri préalable, boucle Python par préfixe, reconstruction
+de chaînes par ancêtre), et non qu'ils réduisent la qualité de l'analyse. Les
+tests comparent chaque version à une implémentation de référence qui reproduit
+l'ancien calcul, y compris les cas limites : MAD nul, série constante, moins de
+six fenêtres, `0.0.0.0/0` face à `::/0`, préfixe invalide.
+
+**Le plafond restant n'est plus analytique mais structurel.** Le run
+multi-collecteurs [`46302713299`](https://github.com/OrientAbbey/abrip/actions/runs/46302713299)
+a ingéré cinq collecteurs en 5 min 02, puis la curation a été **annulée à la
+limite de 6 h** (19:51 → 01:46) sans atteindre les indicateurs. Un seul
+collecteur, `route-views.napafrica`, représente 422 220 867 éléments traités en
+1 h 44. La curation traite les collecteurs séquentiellement ; c'est ce
+séquencement, et non le tri Polars, qui empêche un run complet de tenir.
+
+Deux chantiers sont donc prioritaires, détaillés dans
+`docs/plan-optimisations.md` :
+
+1. **concurrence bornée entre collecteurs** (O5), avec un budget mémoire et
+   disque agrégé — le budget `POLARS_OOC_MEMORY_BUDGET_MB` est par processus ;
+2. **couples stables incrémentaux** (O3), car `_compute_stable_pairs` relit
+   jusqu'à 14 jours de `bgp_elements` à chaque détection en régime permanent.
+
+Les micro-optimisations restantes (cache valley-free, index `correlate`, fusion
+de la couverture, projection explicite) sont consignées dans le même plan avec
+leur priorité et leur risque.

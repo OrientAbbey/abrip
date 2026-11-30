@@ -169,20 +169,25 @@ def _attribute_all(obj: dict[str, Any]) -> dict[str, list[str]]:
 class IrrValidator:
     """Index d'objets route IRR, interrogeable comme ``RpkiValidator``.
 
-    Même structure (index par supernet, recherche par ancêtres successifs) que
-    le validateur RPKI : un lecteur qui connaît déjà l'un reconnaît l'autre
-    immédiatement, et les deux peuvent être maintenus en parallèle sans
-    dupliquer la logique de recherche par préfixe.
+    Même structure que le validateur RPKI : un index **entier**
+    ``(version, adresse réseau, longueur)`` interrogé par ancêtres successifs.
+    Un lecteur qui connaît déjà l'un reconnaît l'autre immédiatement, et les
+    deux peuvent être maintenus en parallèle sans dupliquer la logique de
+    recherche par préfixe. La version est dans la clé pour distinguer
+    ``0.0.0.0/0`` de ``::/0``, et IPv6 utilise des masques 128 bits.
     """
 
     def __init__(self, entries: list[tuple[str, int, str]]) -> None:
-        self._index: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        self._index: dict[tuple[int, int, int], list[tuple[int, str]]] = defaultdict(list)
+        self._labels: dict[tuple[int, int, int], str] = {}
         for prefix, asn, source in entries:
             try:
                 network = ipaddress.ip_network(prefix, strict=False)
             except ValueError:
                 continue
-            self._index[str(network)].append((asn, source))
+            key = (network.version, int(network.network_address), network.prefixlen)
+            self._index[key].append((asn, source))
+            self._labels.setdefault(key, str(network))
         log.info(
             "index IRR construit", extra={"objets": len(entries), "prefixes": len(self._index)}
         )
@@ -193,20 +198,35 @@ class IrrValidator:
             return cls([])
         return cls([(r["prefix"], int(r["asn"]), r["source"]) for r in frame.iter_rows(named=True)])
 
+    def _covering_for(
+        self, network: ipaddress.IPv4Network | ipaddress.IPv6Network
+    ) -> list[tuple[str, int, str]]:
+        found: list[tuple[str, int, str]] = []
+        bits = network.max_prefixlen
+        address = int(network.network_address)
+        for length in range(network.prefixlen + 1):
+            shift = bits - length
+            key = (network.version, (address >> shift) << shift, length)
+            entries = self._index.get(key)
+            if not entries:
+                continue
+            label = self._labels[key]
+            found.extend((label, asn, source) for asn, source in entries)
+        return found
+
     def covering_routes(self, prefix: str) -> list[tuple[str, int, str]]:
         try:
             network = ipaddress.ip_network(prefix, strict=False)
         except ValueError:
             return []
-        found: list[tuple[str, int, str]] = []
-        for length in range(network.prefixlen + 1):
-            candidate = str(network.supernet(new_prefix=length))
-            for asn, source in self._index.get(candidate, ()):
-                found.append((candidate, asn, source))
-        return found
+        return self._covering_for(network)
 
     def validate(self, prefix: str, origin_asn: int | None) -> IrrStatus:
-        covering = self.covering_routes(prefix)
+        try:
+            network = ipaddress.ip_network(prefix, strict=False)
+        except ValueError:
+            return IrrStatus.ABSENT
+        covering = self._covering_for(network)
         if not covering:
             return IrrStatus.ABSENT
         if origin_asn is None:
