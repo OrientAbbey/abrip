@@ -6,13 +6,13 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69), ouverte vers `main` ; ajouter toutes les tranches retenues à cette PR, sans en créer d'autre.
 - **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
 - **Run initial échoué :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20` ; curation réussie, analytics tuée code 137, `finalize` ignoré.
-- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), lancé le 2026-12-01 avec le patch OOM ; résultat à consigner après achèvement.
+- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), lancé le 2026-12-01 avec le patch OOM ; téléchargement des données réussi, indicateurs en cours au dernier contrôle.
 
 ## État d'ensemble
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | En cours : correctif OOM codé et tests ciblés passés ; CI et run cloud de confirmation à faire |
+| 0 | OOM, instrumentation et run de référence | En cours : correctif et CI validés ; run cloud analytics en cours, mesures et run complet restant à faire |
 | 1 | Téléchargement HF | À faire après confirmation du correctif OOM |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
@@ -30,12 +30,25 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [x] Documenter le code 137 observé au run `46499240220` et le pic antérieur de 12,5 Go sans budget OOC.
 - [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
 - [x] Pousser la branche et créer la PR unique du lot #69.
-- [ ] Faire passer la CI de la PR.
+- [x] Faire passer la CI de la PR (Python, frontend, parcours navigateur, image et parseurs : succès).
 - [ ] Confirmer sur le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) que l'étape analytics n'est plus tuée avec le code 137 et que le budget OOC est effectivement appliqué.
 
 **Note :** le patch est dans le commit local `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
 
-### 0.2 Ajouter des mesures lisibles au workflow
+### 0.2 Audit de faisabilité (sans changement de code)
+
+Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune optimisation ci-dessous n'est encore acceptée ni mesurée en production.
+
+- [x] **HF :** `huggingface_hub` n'est ni épinglé dans `pyproject.toml`/`uv.lock`, ni invoqué avec une version fixe dans les workflows. Épingler et tester une version avant de dépendre de son transport ou de `max_workers`. Ne pas activer `hf_transfer` sur la base d'anciennes recommandations ; mesurer le transport pris en charge par la version retenue. Commencer les workers par benchmark, sans supposer que 16 améliore le débit. Ne pas modifier le petit téléchargement `stable_pairs` sans mesure.
+- [x] **O1 :** les filtres/champs ne sont pas identiques : `BogonDetector` doit conserver les annonces à origine nulle ; MOAS a besoin des chemins et de son échantillon borné ; churn reste agrégé par préfixe et heure. Visibilité/RIB et valley-free restent hors base commune. Mesurer le pic mémoire avant de matérialiser une base partagée.
+- [x] **O2 :** la référence compare les buckets de retrait observés précédents/suivants, pas nécessairement des fenêtres horaires consécutives. La vectorisation devra préserver seuils, récupération, durée et détails d'événement ; détecteur maintenu désactivé.
+- [x] **O4 :** un flux MRT normalisé peut alimenter deux writers, mais `bgp_elements` et `rib_snapshots` ont filtres, schémas et règles d'horodatage distincts. Définir staging, rollback et enregistrement catalogue avant de remplacer le double parcours.
+- [x] **O7 :** `correlate` place dans le premier bucket compatible selon l'ordre d'insertion, avec comparaison inclusive à l'heure du premier événement du bucket. Un index par préfixe doit préserver cette règle ; mesurer aussi le cas concentré sur un seul préfixe.
+- [x] **O6 :** le résultat à mémoriser est la position de violation (ou `None`), pas un booléen. Utiliser une clé de chemin non ambiguë et un cache borné par run ; démontrer d'abord la réutilisation réelle.
+- [x] **O8 :** `daily_prefix_origin` n'a pas de dimension collecteur et `metric_churn_asn` omet les lignes RIB comptées actuellement par la couverture. Garder le scan direct pour les filtres collecteur et les résumés absents, incomplets ou périmés.
+- [x] **O9 :** les plans lazy Polars poussent déjà les projections ; le gain d'un `select` explicite est incertain. Vérifier plans/colonnes lues et mélanges de schémas historiques avant de retenir ces projections.
+
+### 0.3 Ajouter des mesures lisibles au workflow
 
 - [ ] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation.
 - [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes.
@@ -43,7 +56,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [ ] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF.
 - [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions.
 
-### 0.3 Run de référence après correctif
+### 0.4 Run de référence après correctif
 
 - [ ] Relancer un run complet contrôlé pour `2026-11-20`, cinq collecteurs, toutes les phases.
 - [ ] Vérifier la réussite des cinq jobs de curation et de l'agrégation, sans code 137.
