@@ -41,7 +41,7 @@ permanent ; **P1** = gros gain mesurable ; **P2** = gain moyen, risque faible ;
 | O2 | `subhour_withdrawal` vectorisé | P1 | prérequis avant activation | changement de sémantique des fenêtres | à faire |
 | O3 | Couples stables incrémentaux | P0 | supprime la relecture de 14 jours à chaque détection | fraîcheur / trous de collecte | **fait (lot 21)** |
 | O4 | RIB parsé une seule fois en curation | P1 | ~2× sur la partie RIB | double écriture atomique | à faire |
-| O5 | Concurrence bornée entre collecteurs | P0 | tris/RIB recouvrés ; parsing mutualisé | RAM/disque cumulés, publication HF | **fait (lot 21), gain à mesurer en cloud** |
+| O5 | Concurrence bornée entre collecteurs | P0 | tris/RIB recouvrés ; parsing mutualisé | RAM/disque cumulés, publication HF | **fait (lot 21), mesuré et activé (lot 23)** |
 | O6 | Cache des violations valley-free | P2 | moins d'appels répétés par chemin | mémoire | à faire |
 | O7 | Index par préfixe dans `correlate` | P2 | corrélation linéaire au lieu de O(E×B) | aucun | à faire |
 | O8 | Fusion de `compute_coverage` | P2 | évite un scan complet supplémentaire | cohérence avec les tables journalières | à faire |
@@ -176,25 +176,38 @@ Le catalogue DuckDB n'accepte qu'un écrivain : les workers ne touchent jamais
 au catalogue, ils renvoient des `_PartitionWrite` que le processus père
 enregistre (`_register_outcome`). La valeur par défaut reste 1, donc les
 installations locales, la démo et les tests ne changent pas de comportement. Le
-workflow lit `vars.ABRIP_ETL__COLLECTOR_WORKERS` (défaut `1`) : la concurrence
-ne sera activée qu'après la mesure cloud, car deux tris OOC cumulent RAM et
-disque temporaire.
+workflow lit `vars.ABRIP_ETL__COLLECTOR_WORKERS`, désormais positionnée à `2` :
+la concurrence est active en production. Le réglage reste surchargeable par
+`workflow_dispatch` pour un run de mesure.
 
 **Limite honnête.** Sur un runner GitHub à 4 vCPU, la concurrence ne crée pas de
-CPU : elle recouvre les phases et réduit l'attente entre parsing, tri et RIB.
-Le gain réel doit être mesuré sur un run à deux collecteurs. Si la curation de
-cinq collecteurs reste au-delà de 6 h, le prochain levier n'est pas un réglage
-mais une **répartition sur plusieurs runners** (un job de curation par
-collecteur, avec passage de relais par le dataset HF), à condition de maîtriser
-le disque du job d'agrégation.
+CPU : elle recouvre les phases et réduit l'attente entre parsing, tri et RIB. Le
+gain a été mesuré (voir ci-dessous). Si la curation de cinq collecteurs reste
+au-delà de 6 h malgré l'activation, le prochain levier n'est pas un réglage mais
+une **répartition sur plusieurs runners** (un job de curation par collecteur,
+avec passage de relais par le dataset HF), à condition de maîtriser le disque du
+job d'agrégation.
+
+**Mesure cloud (2026-11-30).**
+
+| Étape | Run | Résultat |
+|---|---|---|
+| Deux tris Polars concurrents sur la partition rrc19 du 2026-11-20 | [`46404380608`](https://github.com/OrientAbbey/abrip/actions/runs/46404380608) | 124,8 s pour 2 workers, contre 2 × 96,3 s mesurées en tri unique : **1,54×** ; pic RAM cumulé 2 822 Mio, pic disque temporaire 954 Mio ; borne 20 min non atteinte |
+| Curation réelle de deux collecteurs (`route-views2`, `rrc19`) | [`46405808284`](https://github.com/OrientAbbey/abrip/actions/runs/46405808284) | 307 761 211 éléments et 258 423 694 lignes RIB en **5 245 s (1 h 27)**, ingestion incluse 1 h 29 ; 82 Gio libres après curation ; contrôles disque et limite de 2 h respectés |
+
+Le run précédent à cinq collecteurs
+([`46302713299`](https://github.com/OrientAbbey/abrip/actions/runs/46302713299))
+avait été annulé après 5 h 55 sans atteindre les indicateurs. Deux collecteurs
+complets sont maintenant curés en 1 h 27 ; la mesure ne prouve pas que cinq
+collecteurs tiennent sous 6 h, mais elle écarte le blocage et l'épuisement des
+ressources. La variable du dépôt `ABRIP_ETL__COLLECTOR_WORKERS` est passée à `2`.
 
 **Vérification.** `tests/test_curate_parallele.py` :
 `test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel` compare
 partitions et volumes entre les deux modes ; un test vérifie qu'un collecteur
 unique ne déclenche pas le pool borné. Le chemin réel multi-processus a été
 exécuté hors tests (deux collecteurs, six fichiers) : 12 éléments, deux
-partitions enregistrées, fichiers présents. Reste à mesurer en cloud le pic RAM
-et le disque temporaire agrégés, deux tris Polars à 1 024 Mio de budget chacun.
+partitions enregistrées, fichiers présents.
 
 **Garde-fous avant le run long.** Le workflow manuel
 `benchmark-curation-o5.yml` télécharge une vraie partition, la partage entre
@@ -280,16 +293,15 @@ détection) priment sur les micro-optimisations.
 
 ## 6. Ordre d'exécution recommandé
 
-1. **Mesurer O5 en cloud** — d'abord `benchmark-curation-o5.yml` (deux tris
-   concurrents, garde-fous RAM/disque), puis un run à deux collecteurs borné par
-   `timeout_minutes` ; comparer durée, pic RAM et disque temporaire. Si le
-   plafond de 6 h tient toujours, passer à la répartition multi-runners ;
+1. **Surveiller O5 activé** — vérifier sur le prochain run à cinq collecteurs
+   que la curation tient sous 6 h ; si ce n'est pas le cas, passer à la
+   répartition multi-runners ;
 2. **O1** — partager la base d'agrégation des détecteurs ;
 3. **O4** — parse unique du RIB ;
 4. **O2** — vectoriser `subhour` avant de l'activer ;
 5. **O6, O7, O8, O9** — gains de confort, à faire au fil des touches ;
 6. **O10** — surveillance continue, sans changement de réglage.
 
-O3 et O5 sont livrés au lot 21. O3 est actif par défaut (lecture du cache) ;
-O5 est disponible mais laissé à `1` par défaut, son gain et son coût devant
-être mesurés avant activation par `vars.ABRIP_ETL__COLLECTOR_WORKERS`.
+O3 et O5 sont livrés au lot 21 et mesurés au lot 23. O3 est actif par défaut
+(lecture du cache) ; O5 est activé en cloud par
+`ABRIP_ETL__COLLECTOR_WORKERS=2`, la valeur de base restant `1`.
