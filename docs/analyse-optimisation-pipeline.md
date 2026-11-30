@@ -413,8 +413,8 @@ Les pools ne sont jamais imbriqués : le parsing est terminé avant le tri, ce
 qui évite les blocages `fork` + threads Polars. Les workers ne touchent pas au
 catalogue DuckDB, qui n'accepte qu'un écrivain ; ils renvoient des
 `_PartitionWrite` enregistrés par le processus père. Le workflow lit
-`vars.ABRIP_ETL__COLLECTOR_WORKERS` (défaut `1`) : l'activation attend la mesure
-cloud, car deux tris OOC cumulent RAM et disque temporaire.
+`vars.ABRIP_ETL__COLLECTOR_WORKERS`, positionnée à `2` après les mesures du
+lot 23 (voir section 15).
 
 **Limite honnête.** Sur un runner GitHub à 4 vCPU, deux collecteurs triés en
 parallèle ne créent pas de CPU : ils recouvrent le tri et le RIB, et réduisent
@@ -472,11 +472,25 @@ un thread et 1 024 Mio de budget par worker). Le script
 `/proc/<pid>/statm` et le disque temporaire pendant l'exécution ; il échoue
 explicitement si un worker échoue, si la durée dépasse 900 s, si la RAM dépasse
 12 Gio ou le disque temporaire 8 Gio. Seuls `o5.json` et `o5.md` sont publiés
-comme artefacts : la partition privée n'est jamais réexposée. Une durée témoin est fournie par `--reference-s` (96,3 s mesurées sur la même partition),
-ce qui donne une accélération sans tri séquentiel supplémentaire.
+comme artefacts : la partition privée n'est jamais réexposée. Une durée témoin
+est fournie par `--reference-s` (96,3 s mesurées sur la même partition), ce qui
+donne une accélération sans tri séquentiel supplémentaire.
 
 **Ensuite seulement le run réel.** Le `workflow_dispatch` de `pipeline.yml`
 expose `collector_workers` (surcharge locale de la variable du dépôt) et
-`timeout_minutes` : le run de mesure est borné à 60–90 min, avec contrôle du
-disque avant ingestion et après curation. Aucune valeur n'est activée en
-production tant que ces deux étapes ne sont pas passées.
+`timeout_minutes` : le run de mesure est borné à 60–120 min, avec contrôle du
+disque avant ingestion et après curation.
+
+**Résultats (2026-11-30).** Le benchmark
+[`46404380608`](https://github.com/OrientAbbey/abrip/actions/runs/46404380608)
+a terminé en 7 min 17 : deux tris de la partition rrc19 du 2026-11-20 (557 Mio,
+59,65 M lignes) en 124,8 s, soit **1,54×** par rapport au tri unique de
+96,3 s ; pic RAM cumulé 2 822 Mio, pic disque temporaire 954 Mio. Le run réel
+[`46405808284`](https://github.com/OrientAbbey/abrip/actions/runs/46405808284)
+a ensuite curé `route-views2` et `rrc19` : **307 761 211 éléments** et
+**258 423 694 lignes RIB** en 5 245 s (1 h 27), pour 1 h 29 avec l'ingestion.
+L'espace libre est passé de 86 à 82 Gio : ni le budget disque ni la limite de
+2 h n'ont été approchés. Ces mesures ont conduit à activer
+`ABRIP_ETL__COLLECTOR_WORKERS=2` dans le dépôt. Le gain sur cinq collecteurs
+reste à confirmer lors du prochain run complet ; s'il dépasse 6 h, la
+répartition sur plusieurs runners deviendra le levier suivant.
