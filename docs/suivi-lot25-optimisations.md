@@ -3,9 +3,10 @@
 Ce document est la **check-list opérationnelle** du lot unique couvrant le correctif OOM, le téléchargement d'agrégation et les optimisations de détection/curation. Cocher une case signifie que le point a été fait et vérifié selon son critère ; une modification simplement codée mais non validée ne suffit pas.
 
 - **Branche de travail actuelle :** `fix/aggregation-ooc-budget`
-- **PR :** pas encore créée ; tous les points du lot doivent rester dans **une seule PR** vers `main`.
+- **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69), ouverte vers `main` ; ajouter toutes les tranches retenues à cette PR, sans en créer d'autre.
 - **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
-- **Référence du premier run multi-runners :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20`.
+- **Run initial échoué :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20` ; curation réussie, analytics tuée code 137, `finalize` ignoré.
+- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), lancé le 2026-12-01 avec le patch OOM ; résultat à consigner après achèvement.
 
 ## État d'ensemble
 
@@ -28,8 +29,9 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [x] Ajouter une assertion de test qui vérifie ces valeurs dans `jobs.aggreger.env`.
 - [x] Documenter le code 137 observé au run `46499240220` et le pic antérieur de 12,5 Go sans budget OOC.
 - [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
-- [ ] Pousser la branche et créer la PR unique du lot ; faire passer la CI.
-- [ ] Confirmer sur un run cloud que l'étape analytics n'est plus tuée avec le code 137 et que le budget OOC est effectivement appliqué.
+- [x] Pousser la branche et créer la PR unique du lot #69.
+- [ ] Faire passer la CI de la PR.
+- [ ] Confirmer sur le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) que l'étape analytics n'est plus tuée avec le code 137 et que le budget OOC est effectivement appliqué.
 
 **Note :** le patch est dans le commit local `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
 
