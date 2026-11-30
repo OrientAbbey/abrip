@@ -530,6 +530,20 @@ existe toujours et régénère le manifeste depuis la liste distante. Le cron
 récupère désormais une valeur de phases par défaut (auparavant
 `inputs.stages` vide aurait tout désactivé).
 
+**Premier retour d'exécution.** Les cinq jobs de curation du run
+[`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220)
+ont réussi en 2 h 03 de temps écoulé (jinx 11 s, rrc19 18 min 33, route-views2
+1 h 23, rrc00 1 h 25, napafrica 2 h 04) : la limite de 6 h n'est plus un
+problème pour la curation. L'étape analytics de l'agrégation a en revanche été
+tuée avec le code 137 (OOM) : le job d'agrégation n'héritait pas de
+`POLARS_OOC_MEMORY_BUDGET_MB`, alors que le moteur streaming de Polars avait déjà
+montré un pic de 12,5 Go sur une seule journée sans budget. Le correctif ajoute
+`POLARS_OOC_MEMORY_BUDGET_MB=1024` et `POLARS_MAX_THREADS=4` à l'environnement du
+job d'agrégation (variables lues au moment de l'import de Polars). Le
+téléchargement du curé complet est désormais le chemin critique ; les pistes
+d'accélération (`hf_transfer`, plus de workers HF, cache des références) sont
+à mesurer après ce correctif.
+
 **Vérification.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
 l'enchaînement des jobs, le téléchargement d'agrégation et la tolérance RIB ;
 `tests/test_telecharger_agregation.py` vérifie les motifs et le nettoyage de

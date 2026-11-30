@@ -186,6 +186,12 @@ jobs:
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
+      # Sans budget, le moteur streaming de Polars a déjà montré un pic de
+      # 12,5 Go sur une seule journée : avec cinq collecteurs, l'OOM killer
+      # termine l'étape avec le code 137. Le budget est lu à l'import Polars,
+      # donc positionné au niveau du job, avant toute commande Python.
+      POLARS_OOC_MEMORY_BUDGET_MB: "1024"
+      POLARS_MAX_THREADS: "4"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}

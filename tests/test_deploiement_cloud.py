@@ -112,6 +112,10 @@ def test_pipeline_par_jour_et_collecteur():
     assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
     assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
     assert 'ABRIP_ETL__COLLECTOR_WORKERS: "1"' in pipeline
+    # L'agrégation doit elle aussi borner Polars : sans budget, 12,5 Go de pic
+    # RAM mesurés sur une journée suffisent à l'OOM killer avec 5 collecteurs.
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOC_MEMORY_BUDGET_MB"] == "1024"
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_MAX_THREADS"] == "4"
     assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}" in pipeline
     assert "0/3 Vérifier la place disque" in pipeline
     assert "2,5/3 Vérifier la place disque après curation" in pipeline

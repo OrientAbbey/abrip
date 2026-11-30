@@ -420,6 +420,7 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - [x] `scripts/deploy/telecharger_agregation.py` : télécharge le jour courant, `reference/**` et l'historique `events`/`incidents` (sinon la détection écraserait l'historique distant), puis supprime `.cache`.
 - [x] `scripts/deploy/run_pipeline.py` : la garde RIB devient tolérante quand un seul collecteur est ciblé.
 - [x] Tests : `tests/test_deploiement_cloud.py` (matrice, dépendances, tolérance RIB), `tests/test_telecharger_agregation.py` (motifs, nettoyage HF) ; ruff, mypy et suite complète vérifiés.
+- [x] Correctif OOM : le job `aggreger` reçoit désormais `POLARS_OOC_MEMORY_BUDGET_MB=1024` et `POLARS_MAX_THREADS=4`. Sans budget, l'étape analytics du run `46499240220` a été tuée (code 137) avec cinq collecteurs, alors que le pic RAM sans budget avait déjà été mesuré à 12,5 Go sur un seul.
 
 ## Vérification finale du lot 1 + 2
 
