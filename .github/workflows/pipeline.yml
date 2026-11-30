@@ -80,6 +80,12 @@ jobs:
       ABRIP_ETL__SORT_PARTITIONS: "true"
       ABRIP_ETL__SORT_ENGINE: polars
       POLARS_OOC_MEMORY_BUDGET_MB: "1024"
+      # La concurrence entre collecteurs est disponible mais désactivée par
+      # défaut (1 = comportement historique) tant que le gain et le coût agrégé
+      # (RAM, disque temporaire de deux tris OOC) n'ont pas été mesurés en cloud.
+      # Mesurer : gh variable set ABRIP_ETL__COLLECTOR_WORKERS --body 2, puis
+      # déclencher un run à deux collecteurs et comparer durée / pic disque.
+      ABRIP_ETL__COLLECTOR_WORKERS: ${{ vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}

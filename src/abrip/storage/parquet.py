@@ -8,6 +8,7 @@ le seuil de lignes est atteint, puis libère le tampon.
 from __future__ import annotations
 
 import shutil
+import uuid
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -89,12 +90,18 @@ def write_frame(
 
     Garantit l'idempotence : une partition retraitée remplace l'ancienne plutôt
     que de s'y ajouter.
+
+    Le nom du fichier temporaire est unique par processus : deux jobs qui
+    écrivent la même partition en parallèle (par exemple les caches journaliers
+    de la matrice de détection) ne se corrompent pas mutuellement ; le dernier
+    ``replace`` gagne, et les écritures concurrentes sont de toute façon
+    identiques par construction.
     """
     directory.mkdir(parents=True, exist_ok=True)
     if replace:
         for stale in directory.glob("*.parquet"):
             stale.unlink()
-    tmp = directory / f".{filename}.tmp"
+    tmp = directory / f".{filename}.{uuid.uuid4().hex}.tmp"
     frame.write_parquet(
         tmp, compression=cast(Any, compression), statistics=True, row_group_size=row_group_size
     )
