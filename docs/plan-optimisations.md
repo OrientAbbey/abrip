@@ -3,7 +3,9 @@
 État au **30/11/2026**, après le lot 20 (trois gains mesurés) et le run
 multi-collecteurs [`46302713299`](https://github.com/OrientAbbey/abrip/actions/runs/46302713299).
 Ce document est le registre des pistes restantes : une ligne n'est cochée
-qu'après mesure et équivalence vérifiée.
+qu'après mesure et équivalence vérifiée. Le suivi opérationnel détaillé du lot
+unique en cours (cases à cocher, critères de sortie, résultats et PR) est dans
+[`docs/suivi-lot25-optimisations.md`](suivi-lot25-optimisations.md).
 
 ## 1. Règle de conduite
 

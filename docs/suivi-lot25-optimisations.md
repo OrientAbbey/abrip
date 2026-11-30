@@ -1,0 +1,220 @@
+# Suivi d'implémentation — lot 25
+
+Ce document est la **check-list opérationnelle** du lot unique couvrant le correctif OOM, le téléchargement d'agrégation et les optimisations de détection/curation. Cocher une case signifie que le point a été fait et vérifié selon son critère ; une modification simplement codée mais non validée ne suffit pas.
+
+- **Branche de travail actuelle :** `fix/aggregation-ooc-budget`
+- **PR :** pas encore créée ; tous les points du lot doivent rester dans **une seule PR** vers `main`.
+- **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
+- **Référence du premier run multi-runners :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20`.
+
+## État d'ensemble
+
+| Phase | Sujet | État |
+|---|---|---|
+| 0 | OOM, instrumentation et run de référence | En cours : correctif OOM codé et tests ciblés passés ; CI et run cloud de confirmation à faire |
+| 1 | Téléchargement HF | À faire après confirmation du correctif OOM |
+| 2 | O1 — base de détection partagée | À faire |
+| 3 | O4 — parsing RIB en un seul parcours | À faire |
+| 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
+| 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
+| 6 | O10, validation finale et livraison | À faire |
+
+## Phase 0 — OOM, mesures et référence
+
+### 0.1 Correctif OOM dans l'agrégation
+
+- [x] Ajouter `POLARS_OOC_MEMORY_BUDGET_MB=1024` à l'environnement du job `aggreger`.
+- [x] Ajouter `POLARS_MAX_THREADS=4` à l'environnement du job `aggreger` ; ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`.
+- [x] Ajouter une assertion de test qui vérifie ces valeurs dans `jobs.aggreger.env`.
+- [x] Documenter le code 137 observé au run `46499240220` et le pic antérieur de 12,5 Go sans budget OOC.
+- [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
+- [ ] Pousser la branche et créer la PR unique du lot ; faire passer la CI.
+- [ ] Confirmer sur un run cloud que l'étape analytics n'est plus tuée avec le code 137 et que le budget OOC est effectivement appliqué.
+
+**Note :** le patch est dans le commit local `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
+
+### 0.2 Ajouter des mesures lisibles au workflow
+
+- [ ] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation.
+- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes.
+- [ ] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run.
+- [ ] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF.
+- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions.
+
+### 0.3 Run de référence après correctif
+
+- [ ] Relancer un run complet contrôlé pour `2026-11-20`, cinq collecteurs, toutes les phases.
+- [ ] Vérifier la réussite des cinq jobs de curation et de l'agrégation, sans code 137.
+- [ ] Vérifier la génération du manifeste et la présence des partitions de référence attendues.
+- [ ] Vérifier que `analytics/events` et `analytics/incidents` conservent l'historique et ne sont pas écrasés par le traitement journalier.
+- [ ] Enregistrer les durées, octets téléchargés, pic/disponibilité disque et résultat dans ce document et dans `docs/analyse-optimisation-pipeline.md`.
+
+**Critère de sortie :** run complet vert, sans OOM, sous la limite de six heures, sorties et historique vérifiés. Ne pas tirer de conclusion de performance à partir d'un run qui a échoué ou d'un téléchargement non mesuré.
+
+## Phase 1 — Accélérer le téléchargement d'agrégation
+
+Dépend de la phase 0.3. Comparer au run de référence, sur la même journée et le même périmètre.
+
+### 1.1 Vérifier puis activer le transport HF accéléré
+
+- [ ] Vérifier la compatibilité avec les versions épinglées de `huggingface_hub`, le mécanisme de transfert actuellement supporté et le runner CI ; ne pas supposer qu'une ancienne extension native est encore recommandée.
+- [ ] Si compatible, activer le transport accéléré de façon limitée au job `aggreger` et aux commandes de téléchargement nécessaires.
+- [ ] Prévoir un repli vers le client HF standard si l'extension n'est pas disponible ou échoue.
+- [ ] Ajouter un test/configuration vérifiant que l'option est limitée au bon job et ne modifie pas l'ingestion/curation.
+- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat.
+
+### 1.2 Augmenter le parallélisme de téléchargement
+
+- [ ] Ajouter un paramètre `--max-workers` à `scripts/deploy/telecharger_agregation.py`, valeur initiale proposée : `16`.
+- [ ] Transmettre explicitement la valeur à `snapshot_download`.
+- [ ] Appliquer le même contrôle de concurrence au téléchargement distant de `stable_pairs` dans `scripts/deploy/run_pipeline.py`, si ce chemin utilise le même client et si la mesure le justifie.
+- [ ] Tester que le nombre de workers et les motifs HF demandés sont transmis correctement.
+- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît.
+
+### 1.3 Comparaison avant/après
+
+- [ ] Rejouer uniquement les phases nécessaires sur le même jour, sans recurer les collecteurs.
+- [ ] Comparer téléchargement seul puis temps total de l'agrégation, pour distinguer le gain réseau du coût analytique.
+- [ ] Reporter les chiffres avant/après, le ratio et les erreurs réseau éventuelles dans `docs/analyse-optimisation-pipeline.md`.
+- [ ] Retenir les changements seulement s'ils sont reproductibles et n'altèrent pas l'intégrité des données.
+
+### 1.4 Nettoyage de configuration devenue inutile
+
+- [ ] Vérifier que le workflow n'utilise plus `ABRIP_ETL__COLLECTOR_WORKERS` ni l'entrée `workflow_dispatch.collector_workers`.
+- [ ] Supprimer la variable de dépôt et l'entrée manuelle si elles sont bien sans effet sur le pipeline cloud.
+- [ ] Garder `collector_workers` dans la configuration applicative pour la curation locale multi-collecteurs, si ce mode reste supporté.
+- [ ] Mettre à jour tests et documentation pour éviter toute ambiguïté entre curation cloud (un collecteur par runner) et locale.
+
+## Phase 2 — O1 : base de détection partagée (P0)
+
+### 2.1 Audit des détecteurs et contrat de données
+
+- [ ] Cartographier les agrégations, filtres, champs, tris et preuves utilisés par `MoasDetector`, `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et `ChurnSpikeDetector`.
+- [ ] Confirmer les détecteurs hors périmètre de la base commune : visibilité/RIB, valley-free/chemins et toute logique nécessitant une granularité différente.
+- [ ] Définir le schéma minimal partagé à partir des usages réels ; ne pas figer la proposition `(prefix, origin_asn, peers, collectors, first_seen, last_seen, announcements, paths)` avant cet audit.
+- [ ] Établir une référence événement-par-événement avec la version actuelle avant de modifier le chemin de production.
+
+### 2.2 Implémentation
+
+- [ ] Construire la base partagée une seule fois dans le contexte de détection, en conservant le pushdown lazy aussi longtemps que possible.
+- [ ] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes.
+- [ ] Garder séparées les agrégations spécialisées, notamment le churn horaire.
+- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif de cinq collecteurs.
+- [ ] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir.
+
+### 2.3 Équivalence et performance
+
+- [ ] Ajouter `tests/test_detection_base_partagee.py` avec MOAS, sous-préfixe, RPKI invalide, bogon et churn.
+- [ ] Comparer anciens/nouveaux événements : ensemble, `event_id`, score, preuves, ordre de persistance et cas limites.
+- [ ] Ajouter un benchmark synthétique reproductible et mesurer la détection réelle dans le run cloud.
+- [ ] Cible indicative : au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de plus de 20 %.
+- [ ] Si l'équivalence exacte ou le budget mémoire ne tient pas, ne pas cocher O1 et conserver le chemin de référence.
+
+## Phase 3 — O4 : parser le RIB une seule fois (P1)
+
+### 3.1 Conception et écriture sûre
+
+- [ ] Confirmer que les deux sorties actuelles (`bgp_elements` et `rib_snapshots`) peuvent être dérivées du même flux normalisé sans perte sémantique.
+- [ ] Faire un seul parcours du MRT RIB et alimenter deux writers distincts en streaming, sans construire de DataFrame global en mémoire.
+- [ ] Écrire les deux sorties dans des emplacements temporaires distincts ; ne publier les partitions qu'après réussite des deux écritures.
+- [ ] Définir le comportement de rollback/nettoyage si une écriture ou le renommage d'une des sorties échoue.
+- [ ] Maintenir l'idempotence d'un rejeu et l'enregistrement du catalogue par le processus parent uniquement.
+
+### 3.2 Équivalence, panne et mesure
+
+- [ ] Étendre `tests/test_curate_rib.py` avec un MRT réel de test : colonnes, lignes, contenu et `snapshot_ts` identiques.
+- [ ] Ajouter un test d'échec simulé du second writer : aucune sortie partielle ne doit être considérée comme publiée.
+- [ ] Comparer des empreintes indépendantes de l'ordre et les nombres de lignes sur un RIB représentatif.
+- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 %.
+- [ ] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu.
+
+## Phase 4 — O2 : vectoriser `subhour_withdrawal` (P1)
+
+### 4.1 Implémentation sans activation
+
+- [ ] Garder `subhour_withdrawal` désactivé dans `configs/detection.yaml` pendant tout le lot.
+- [ ] Remplacer la boucle Python sur les buckets par des expressions Polars, par exemple `shift().over(...)`, uniquement après avoir formalisé la règle exacte des fenêtres.
+- [ ] Conserver une implémentation de référence dans les tests, pas dans le chemin de production.
+
+### 4.2 Équivalence et mesure
+
+- [ ] Étendre `tests/test_detection_subhoraire.py` : retrait simple/multiple, retour dans la fenêtre, frontière de fenêtre, préfixe jamais vu, données vides et égalités temporelles.
+- [ ] Comparer événements, identifiants, scores et preuves avec la boucle de référence.
+- [ ] Benchmarker au moins 10 000 buckets et viser un gain indicatif d'au moins 5×.
+- [ ] Confirmer par revue que le détecteur reste désactivé ; sa calibration et son activation sont hors de ce lot.
+
+## Phase 5 — Optimisations secondaires, dans l'ordre
+
+### 5.1 O7 — index par préfixe dans `correlate`
+
+- [ ] Construire une fois un index `prefix -> buckets` au lieu de filtrer tous les buckets pour chaque événement.
+- [ ] Préserver strictement l'ordre de parcours, les règles de chevauchement/égalité et les identifiants d'incident.
+- [ ] Ajouter des tests d'équivalence couvrant plusieurs préfixes, fenêtres qui se chevauchent, collisions et égalités.
+- [ ] Mesurer sur 10 000 événements ou un volume représentatif ; ne retenir que si le gain est réel.
+
+### 5.2 O6 — cache borné des violations valley-free
+
+- [ ] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel.
+- [ ] Mettre en place un cache borné par taille ou LRU, indexé par séquence normalisée de chemin (ou empreinte non ambiguë).
+- [ ] Définir la durée de vie et l'invalidation du cache ; éviter de conserver des chemins entre runs sans versionnement des règles.
+- [ ] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction.
+- [ ] Mesurer le taux de réutilisation et le pic mémoire ; abandonner si la mémoire coûte plus que le calcul économisé.
+
+### 5.3 O8 — fusion de `compute_coverage`
+
+- [ ] Auditer les tables journalières et `metric_churn_asn` utilisées comme source potentielle.
+- [ ] Garantir la définition actuelle : la couverture compte les AS observés, pas le volume d'annonces.
+- [ ] Garder un repli sur le scan direct si la table source est absente ou incomplète.
+- [ ] Tester l'équivalence des tables `metric_*` et `daily_*`, des journées vides et des données historiques incomplètes.
+- [ ] Vérifier que la partition recalculée et les valeurs publiées sont identiques avant/après.
+
+### 5.4 O9 — projections explicites de colonnes
+
+- [ ] Pour chaque métrique, détecteur et précalcul, lister les colonnes réellement lues en aval.
+- [ ] Ajouter les projections au début des scans sans retirer de colonne encore utilisée (`as_path`, `as_path_dedup`, `communities`, `med`, `local_pref`, `next_hop`, `has_as_set`, etc.).
+- [ ] Couvrir le mélange de partitions anciennes/nouvelles et les schémas incomplets par des tests.
+- [ ] Vérifier les plans Polars et mesurer les colonnes/octet réellement lus ou le temps d'exécution.
+- [ ] Tester chaque consommateur concerné et comparer les sorties au chemin de référence.
+
+## Phase 6 — O10 et acceptation finale
+
+### 6.1 Garde-fous mémoire et ressources
+
+- [ ] Documenter le budget OOC de 1 024 Mio et la limite de threads définie par le workflow.
+- [ ] Ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`, `POLARS_MAX_THREADS` ni le budget OOC sans nouvelle analyse et mesure explicite.
+- [ ] Traiter le warning `POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` comme un signal à surveiller, pas comme une raison d'augmenter les threads.
+- [ ] Conserver les contrôles d'espace disque autour de l'ingestion/curation et ajouter ceux nécessaires à l'agrégation.
+- [ ] Vérifier que les journaux exposent assez d'information pour distinguer lenteur réseau, spill disque, OOM et erreur fonctionnelle.
+
+### 6.2 Validation locale complète
+
+- [ ] `uv run --locked ruff format --check src tests`.
+- [ ] `uv run --locked ruff check src tests`.
+- [ ] `uv run --locked mypy src`.
+- [ ] Suite complète `uv run --locked pytest -q` (référence actuelle : **989 passés, 2 ignorés** ; analyser toute variation).
+- [ ] `abrip demo bootstrap --force` puis `abrip demo verify` : rappel 1,0 et résultat de référence 5/5.
+
+### 6.3 Validation CI et cloud
+
+- [ ] CI verte pour l'unique PR, y compris Python, frontend, parcours navigateur et image.
+- [ ] Run cloud complet contrôlé : 1 jour × 5 collecteurs, toutes les phases.
+- [ ] Aucun code 137 ; agrégation sous le timeout ; mesurer durée/volume de téléchargement et durée de chaque étape.
+- [ ] Confirmer le manifeste complet et les références attendues.
+- [ ] Confirmer que `events`/`incidents` sont cumulés et non écrasés, et que les résultats/partitions restent équivalents.
+- [ ] Consigner les mesures finales et écarts par rapport au run de référence dans `docs/analyse-optimisation-pipeline.md`.
+
+### 6.4 Une seule PR
+
+- [ ] Garder le correctif OOM et toutes les optimisations retenues sur la même branche de travail.
+- [ ] Organiser des commits cohérents et ordonnés dans cette branche ; ne pas ouvrir une PR par phase.
+- [ ] Mettre à jour `docs/plan-optimisations.md`, ce fichier de suivi et `docs/suivi-modifications.md`.
+- [ ] Créer une seule PR vers `main` avec synthèse des mesures, tests, risques et changements explicitement écartés.
+- [ ] Fusion squash uniquement après CI verte, tests locaux complets et run cloud accepté.
+
+## Décisions à consigner si une optimisation n'est pas retenue
+
+Pour chaque piste abandonnée ou reportée, noter ici la date, les mesures, le risque observé et la raison. Ne pas cocher comme « fait » une optimisation retirée faute d'équivalence ou faute de gain.
+
+| Date | Piste | Résultat mesuré / échec | Décision et justification |
+|---|---|---|---|
+| — | — | — | — |
