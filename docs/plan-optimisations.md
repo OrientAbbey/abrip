@@ -41,7 +41,7 @@ permanent ; **P1** = gros gain mesurable ; **P2** = gain moyen, risque faible ;
 | O2 | `subhour_withdrawal` vectorisé | P1 | prérequis avant activation | changement de sémantique des fenêtres | à faire |
 | O3 | Couples stables incrémentaux | P0 | supprime la relecture de 14 jours à chaque détection | fraîcheur / trous de collecte | **fait (lot 21)** |
 | O4 | RIB parsé une seule fois en curation | P1 | ~2× sur la partie RIB | double écriture atomique | à faire |
-| O5 | Concurrence bornée entre collecteurs | P0 | tris/RIB recouvrés ; parsing mutualisé | RAM/disque cumulés, publication HF | **fait (lot 21), mesuré et activé (lot 23)** |
+| O5 | Concurrence bornée entre collecteurs | P0 | tris/RIB recouvrés ; parsing mutualisé | RAM/disque cumulés, publication HF | **fait (lot 21), mesuré (lot 23), répartition multi-runners (lot 24)** |
 | O6 | Cache des violations valley-free | P2 | moins d'appels répétés par chemin | mémoire | à faire |
 | O7 | Index par préfixe dans `correlate` | P2 | corrélation linéaire au lieu de O(E×B) | aucun | à faire |
 | O8 | Fusion de `compute_coverage` | P2 | évite un scan complet supplémentaire | cohérence avec les tables journalières | à faire |
@@ -176,9 +176,10 @@ Le catalogue DuckDB n'accepte qu'un écrivain : les workers ne touchent jamais
 au catalogue, ils renvoient des `_PartitionWrite` que le processus père
 enregistre (`_register_outcome`). La valeur par défaut reste 1, donc les
 installations locales, la démo et les tests ne changent pas de comportement. Le
-workflow lit `vars.ABRIP_ETL__COLLECTOR_WORKERS`, désormais positionnée à `2` :
-la concurrence est active en production. Le réglage reste surchargeable par
-`workflow_dispatch` pour un run de mesure.
+workflow n'utilise plus `collector_workers` : un seul collecteur est curé par
+runner, donc la concurrence intra-job est inutile (et le budget OOC reste d'un
+seul processus). Le réglage reste disponible pour une curation locale de
+plusieurs collecteurs ; la variable du dépôt est conservée à `2` pour cet usage.
 
 **Limite honnête.** Sur un runner GitHub à 4 vCPU, la concurrence ne crée pas de
 CPU : elle recouvre les phases et réduit l'attente entre parsing, tri et RIB. Le
@@ -218,6 +219,16 @@ limites ; il ne téléverse que des mesures. Le `workflow_dispatch` de
 `pipeline.yml` accepte désormais `collector_workers` et `timeout_minutes` : une
 mesure peut donc être bornée à une heure sans toucher à la configuration
 globale, et deux contrôles disque encadrent l'ingestion et la curation.
+
+**Limite structurelle atteinte.** Le run à cinq collecteurs
+[`46425935173`](https://github.com/OrientAbbey/abrip/actions/runs/46425935173)
+a été annulé à 5 h 55 **sans qu'aucun collecteur soit finalisé** : le parsing de
+tous les fichiers est une barrière dans O5, et la somme du travail CPU
+(napafrica 1 h 44 + route-views2 2 h 09 + rrc00 1 h 50 sur quatre cœurs) laisse
+moins d'une heure pour les tris. Aucun réglage ne crée de CPU sur un runner de
+4 vCPU : le lot 24 répartit donc la curation sur un runner par collecteur, avec
+publication HF intermédiaire et un job d'agrégation par jour (voir section 16 de
+`docs/analyse-optimisation-pipeline.md`).
 
 ### O6 — Cache des violations valley-free (P2)
 
@@ -293,15 +304,16 @@ détection) priment sur les micro-optimisations.
 
 ## 6. Ordre d'exécution recommandé
 
-1. **Surveiller O5 activé** — vérifier sur le prochain run à cinq collecteurs
-   que la curation tient sous 6 h ; si ce n'est pas le cas, passer à la
-   répartition multi-runners ;
+1. **Vérifier la répartition multi-runners** sur un run complet : un job par
+   (jour, collecteur), puis l'agrégation journalière ; confirmer le manifeste
+   et l'historique des événements après passage de relais par HF ;
 2. **O1** — partager la base d'agrégation des détecteurs ;
 3. **O4** — parse unique du RIB ;
 4. **O2** — vectoriser `subhour` avant de l'activer ;
 5. **O6, O7, O8, O9** — gains de confort, à faire au fil des touches ;
 6. **O10** — surveillance continue, sans changement de réglage.
 
-O3 et O5 sont livrés au lot 21 et mesurés au lot 23. O3 est actif par défaut
-(lecture du cache) ; O5 est activé en cloud par
-`ABRIP_ETL__COLLECTOR_WORKERS=2`, la valeur de base restant `1`.
+O3 est livré au lot 21 et actif par défaut (lecture du cache). O5 est livré au
+lot 21, mesuré au lot 23 puis remplacé en cloud par la répartition multi-runners
+du lot 24 : la concurrence intra-job reste disponible pour une curation locale
+de plusieurs collecteurs.

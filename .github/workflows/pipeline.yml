@@ -1,5 +1,11 @@
 name: Pipeline données
 
+# Curation répartie sur un runner par collecteur : le parsing de cinq
+# collecteurs consomme à lui seul ~5 h 43 sur quatre cœurs, ce qui ne tient pas
+# dans la limite de 6 h d'un job unique (run 46425935173). Chaque job de
+# curation publie ses partitions dans le dataset HF ; un job d'agrégation par
+# jour télécharge le curé complet puis enchaîne analytics, détection, précalcul
+# et publication. Le job finalize régénère le manifeste global.
 on:
   schedule:
     - cron: "0 3 * * *" # chaque jour à 03:00 UTC
@@ -20,11 +26,11 @@ on:
         required: false
         default: "ingest,curate,analytics,detect,precompute,publish"
       collector_workers:
-        description: "Mesure O5 : nombre de collecteurs curés en parallèle (vide = variable du dépôt)"
+        description: "Concurrence intra-job (sans effet : un collecteur par job)"
         required: false
         default: ""
       timeout_minutes:
-        description: "Durée maximale du job (borne courte pour une mesure, 360 en production)"
+        description: "Durée maximale par job (borne courte pour une mesure, 360 en production)"
         required: false
         default: "360"
 
@@ -34,18 +40,24 @@ concurrency:
   group: pipeline-donnees
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   dates:
     runs-on: ubuntu-latest
     outputs:
       days: ${{ steps.compute.outputs.days }}
+      collectors: ${{ steps.compute.outputs.collectors }}
     steps:
-      - name: Calculer les jours
+      - name: Calculer les jours et les collecteurs
         id: compute
         env:
           INPUT_FROM: ${{ github.event.inputs.from }}
           INPUT_TO: ${{ github.event.inputs.to }}
+          INPUT_COLLECTORS: ${{ inputs.collectors }}
           PIPELINE_DAYS: ${{ vars.PIPELINE_DAYS }}
+          PIPELINE_COLLECTORS: ${{ vars.PIPELINE_COLLECTORS }}
         run: |
           # Jours complets uniquement : le jour courant est exclu car les
           # archives MRT ont 5 à 15 minutes de retard.
@@ -60,6 +72,14 @@ jobs:
                             for i in range((end - start).days + 1)]))
           ')
           echo "days=$DAYS" >> "$GITHUB_OUTPUT"
+
+          CIBLE="${INPUT_COLLECTORS:-${PIPELINE_COLLECTORS:-route-views.napafrica,route-views.jinx,rrc19,route-views2,rrc00}}"
+          COLLECTORS=$(CIBLE="$CIBLE" python3 -c '
+          import json, os
+          noms = [n.strip() for n in os.environ["CIBLE"].split(",") if n.strip()]
+          print(json.dumps(noms))
+          ')
+          echo "collectors=$COLLECTORS" >> "$GITHUB_OUTPUT"
           NB_JOURS=$(DEBUT="$DEBUT" FIN="$FIN" python3 -c '
           import datetime as dt, os
           debut = dt.date.fromisoformat(os.environ["DEBUT"])
@@ -67,39 +87,35 @@ jobs:
           print(max(0, (fin - debut).days + 1))
           ')
           echo "Fenêtre : $DEBUT → $FIN ($NB_JOURS jours)"
+          echo "Collecteurs : $CIBLE"
 
-  pipeline:
+  curer_collecteur:
     needs: dates
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}
     strategy:
-      # Un job par jour : chaque journée tient largement sous la limite de 6 h.
-      # Le quota gratuit autorise 20 jobs concurrents, 7 jours partent donc
-      # ensemble ; au-delà, GitHub met simplement les suivants en file.
-      max-parallel: 7
+      # Un runner par (jour, collecteur) : la somme des durations de parsing
+      # ne s'accumule plus sur un seul runner.
+      max-parallel: 5
       fail-fast: false
       matrix:
         day: ${{ fromJson(needs.dates.outputs.days) }}
+        collector: ${{ fromJson(needs.dates.outputs.collectors) }}
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
-      # Tri cloud désormais activé : le moteur Polars 2.x est streaming/out-of-core
-      # avec un budget mémoire de 1 Gio (pic RAM mesuré à 1,8 Go sur 60 M lignes).
+      # Tri Polars activé : pic RAM mesuré à 1,8 Go sur 60 M lignes avec 1 Gio.
       ABRIP_ETL__SORT_PARTITIONS: "true"
       ABRIP_ETL__SORT_ENGINE: polars
       POLARS_OOC_MEMORY_BUDGET_MB: "1024"
-      # La concurrence entre collecteurs est disponible mais désactivée par
-      # défaut (1 = comportement historique) tant que le gain et le coût agrégé
-      # (RAM, disque temporaire de deux tris OOC) n'ont pas été mesurés en cloud.
-      # Mesurer : déclencher le workflow avec `collector_workers=2` et une borne
-      # de durée courte, après le benchmark `benchmark-curation-o5.yml`.
-      ABRIP_ETL__COLLECTOR_WORKERS: ${{ inputs.collector_workers || vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}
+      # Un seul collecteur par runner : la phase parallèle de O5 n'est pas
+      # utile ici (et le budget OOC reste d'un seul processus).
+      ABRIP_ETL__COLLECTOR_WORKERS: "1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
-      COLLECTEURS: ${{ inputs.collectors }}
-      STAGES: ${{ inputs.stages }}
       JOUR: ${{ matrix.day }}
+      COLLECTEUR: ${{ matrix.collector }}
+      STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -108,8 +124,6 @@ jobs:
       - name: Installer le projet et le parseur MRT rapide
         run: uv sync --locked --extra bgpkit
 
-      # Une étape par phase : la progression devient visible dans l'interface
-      # et chaque durée est affichée par le script.
       - name: Valider les phases demandées
         run: |
           IFS=',' read -ra PHASES <<< "$STAGES"
@@ -120,82 +134,107 @@ jobs:
             esac
           done
 
-      - name: Valider les collecteurs ciblés
-        run: |
-          if [ -n "$COLLECTEURS" ] && ! [[ "$COLLECTEURS" =~ ^[A-Za-z0-9._,-]+$ ]]; then
-            echo "Collecteurs invalides : $COLLECTEURS"
-            exit 1
-          fi
-          if [ -z "$COLLECTEURS" ]; then
-            echo "OPTIONS=" >> "$GITHUB_ENV"
-          else
-            echo "OPTIONS=--collectors $COLLECTEURS" >> "$GITHUB_ENV"
-          fi
-
-      - name: "0/6 Vérifier la place disque avant ingestion"
+      - name: "0/3 Vérifier la place disque"
         run: |
           DISPONIBLE=$(df -Pk / | awk 'NR==2 {print $4}')
           echo "Espace disponible : $((DISPONIBLE / 1024 / 1024)) Gio"
           if [ "$DISPONIBLE" -lt $((10 * 1024 * 1024)) ]; then
-            echo "Moins de 10 Gio libres : pipeline annulé avant d'ingérer des MRT."
+            echo "Moins de 10 Gio libres : job annulé avant ingestion."
             exit 1
           fi
 
-      - name: "1/6 Ingestion MRT (updates + RIB)"
-        if: ${{ contains(inputs.stages, 'ingest') }}
+      - name: "1/3 Ingestion MRT du collecteur"
+        if: ${{ contains(env.STAGES, 'ingest') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage ingest --no-manifest $OPTIONS
+            --stage ingest --collectors "$COLLECTEUR" --no-manifest
 
-      - name: "2/6 Curation"
-        if: ${{ contains(inputs.stages, 'curate') }}
+      - name: "2/3 Curation du collecteur"
+        if: ${{ contains(env.STAGES, 'curate') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage curate --no-manifest $OPTIONS
+            --stage curate --collectors "$COLLECTEUR" --no-manifest
 
-      - name: "2,5/6 Vérifier la place disque après curation"
-        if: ${{ contains(inputs.stages, 'curate') }}
+      - name: "2,5/3 Vérifier la place disque après curation"
+        if: ${{ contains(env.STAGES, 'curate') }}
         run: |
           DISPONIBLE=$(df -Pk / | awk 'NR==2 {print $4}')
           echo "Espace disponible après curation : $((DISPONIBLE / 1024 / 1024)) Gio"
           if [ "$DISPONIBLE" -lt $((2 * 1024 * 1024)) ]; then
-            echo "Moins de 2 Gio libres après curation : arrêt avant les étapes suivantes."
+            echo "Moins de 2 Gio libres après curation : arrêt avant publication."
             exit 1
           fi
 
-      - name: "3/6 Indicateurs"
-        if: ${{ contains(inputs.stages, 'analytics') }}
+      - name: "3/3 Publier les partitions du collecteur"
+        if: ${{ contains(env.STAGES, 'publish') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage analytics --no-manifest $OPTIONS
+            --stage publish --collectors "$COLLECTEUR" --no-manifest
 
-      - name: "4/6 Détection"
-        if: ${{ contains(inputs.stages, 'detect') }}
-        run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
-            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage detect --no-manifest $OPTIONS
+  aggreger:
+    needs: [dates, curer_collecteur]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}
+    strategy:
+      max-parallel: 7
+      fail-fast: false
+      matrix:
+        day: ${{ fromJson(needs.dates.outputs.days) }}
+    env:
+      ABRIP_DATA_DIR: ${{ github.workspace }}/.data
+      ABRIP_LOG_LEVEL: INFO
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
+      JOUR: ${{ matrix.day }}
+      STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
+    steps:
+      - uses: actions/checkout@v7
 
-      - name: "5/6 Précalcul"
-        if: ${{ contains(inputs.stages, 'precompute') }}
-        run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
-            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage precompute --no-manifest $OPTIONS
+      - uses: astral-sh/setup-uv@v7
 
-      - name: "6/6 Publication Hugging Face"
-        if: ${{ contains(inputs.stages, 'publish') }}
+      - name: Installer le projet
+        run: uv sync --locked
+
+      - name: "0/4 Télécharger les données curées du jour"
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/telecharger_agregation.py \
+            --repo "$HF_DATASET_REPO" --day "$JOUR" --destination "$ABRIP_DATA_DIR"
+
+      - name: "1/4 Indicateurs"
+        if: ${{ contains(env.STAGES, 'analytics') }}
         run: |
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage publish --no-manifest $OPTIONS
+            --stage analytics --no-manifest
+
+      - name: "2/4 Détection"
+        if: ${{ contains(env.STAGES, 'detect') }}
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage detect --no-manifest
+
+      - name: "3/4 Précalcul"
+        if: ${{ contains(env.STAGES, 'precompute') }}
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage precompute --no-manifest
+
+      - name: "4/4 Publication Hugging Face"
+        if: ${{ contains(env.STAGES, 'publish') }}
+        run: |
+          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+            --stage publish --no-manifest
 
   finalize:
-    needs: pipeline
-    if: ${{ contains(inputs.stages, 'publish') }}
+    needs: aggreger
+    if: ${{ contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'publish') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
