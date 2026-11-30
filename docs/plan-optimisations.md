@@ -196,6 +196,16 @@ exécuté hors tests (deux collecteurs, six fichiers) : 12 éléments, deux
 partitions enregistrées, fichiers présents. Reste à mesurer en cloud le pic RAM
 et le disque temporaire agrégés, deux tris Polars à 1 024 Mio de budget chacun.
 
+**Garde-fous avant le run long.** Le workflow manuel
+`benchmark-curation-o5.yml` télécharge une vraie partition, la partage entre
+deux répertoires par liens physiques, puis lance deux tris Polars concurrents
+avec les réglages de production. Il échoue en quelques minutes si un travailleur
+échoue, si la durée, la RAM cumulée ou le disque temporaire dépassent les
+limites ; il ne téléverse que des mesures. Le `workflow_dispatch` de
+`pipeline.yml` accepte désormais `collector_workers` et `timeout_minutes` : une
+mesure peut donc être bornée à une heure sans toucher à la configuration
+globale, et deux contrôles disque encadrent l'ingestion et la curation.
+
 ### O6 — Cache des violations valley-free (P2)
 
 **Constat.** `ValleyFreeDetector` appelle `valley_free_violation` pour chaque
@@ -270,9 +280,10 @@ détection) priment sur les micro-optimisations.
 
 ## 6. Ordre d'exécution recommandé
 
-1. **Mesurer O5 en cloud** — run à deux collecteurs (puis cinq) : durée, pic RAM
-   et disque temporaire ; si le plafond de 6 h tient toujours, passer à la
-   répartition multi-runners ;
+1. **Mesurer O5 en cloud** — d'abord `benchmark-curation-o5.yml` (deux tris
+   concurrents, garde-fous RAM/disque), puis un run à deux collecteurs borné par
+   `timeout_minutes` ; comparer durée, pic RAM et disque temporaire. Si le
+   plafond de 6 h tient toujours, passer à la répartition multi-runners ;
 2. **O1** — partager la base d'agrégation des détecteurs ;
 3. **O4** — parse unique du RIB ;
 4. **O2** — vectoriser `subhour` avant de l'activer ;

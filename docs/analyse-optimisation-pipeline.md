@@ -456,3 +456,27 @@ dans son budget. `tests/test_deploiement_cloud.py` vérifie le téléchargement
 restreint au cache, le préchauffage limité aux journées complètes et la
 tolérance aux pannes. Le chemin réel multi-processus a
 été exécuté sur deux collecteurs. La démonstration conserve un rappel de 1,0.
+
+## 15. Garde-fous de la mesure O5
+
+Un run de curation de cinq collecteurs peut consommer six heures avant de
+révéler un problème de mémoire ou de disque. La mesure est donc découpée en
+deux temps.
+
+**D'abord le risque, en quelques minutes.** `benchmark-curation-o5.yml`
+télécharge une vraie partition (rrc19, `2026-11-20`, ~584 Mo), la partage par
+liens physiques entre deux répertoires, puis lance deux tris Polars
+`out-of-core` concurrents avec les réglages de production (`sort_partition`,
+un thread et 1 024 Mio de budget par worker). Le script
+`scripts/bench/benchmark_curation_o5.py` échantillonne la RAM cumulée via
+`/proc/<pid>/statm` et le disque temporaire pendant l'exécution ; il échoue
+explicitement si un worker échoue, si la durée dépasse 900 s, si la RAM dépasse
+12 Gio ou le disque temporaire 8 Gio. Seuls `o5.json` et `o5.md` sont publiés
+comme artefacts : la partition privée n'est jamais réexposée. Une durée témoin est fournie par `--reference-s` (96,3 s mesurées sur la même partition),
+ce qui donne une accélération sans tri séquentiel supplémentaire.
+
+**Ensuite seulement le run réel.** Le `workflow_dispatch` de `pipeline.yml`
+expose `collector_workers` (surcharge locale de la variable du dépôt) et
+`timeout_minutes` : le run de mesure est borné à 60–90 min, avec contrôle du
+disque avant ingestion et après curation. Aucune valeur n'est activée en
+production tant que ces deux étapes ne sont pas passées.
