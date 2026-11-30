@@ -121,10 +121,20 @@ def etape_curate(data_dir: Path, jour: str, collecteurs: list[str], **_contexte:
     run("etl", "curate", "--from", jour, "--to", jour, *collecteurs)
     partition_rib = data_dir / "curated" / "rib_snapshots" / f"date={jour}"
     if not any(partition_rib.glob("collector=*/*.parquet")):
-        raise SystemExit(
-            f"Aucune partition rib_snapshots pour {jour} : vérifier l'ingestion RIB "
-            "et le parseur MRT (l'extra bgpkit doit être installé)."
+        # Un job de curation par collecteur peut cibler un collecteur qui n'a
+        # publishé aucune table de routage ce jour-là (ex. route-views.jinx).
+        # Ce n'est pas une erreur : la journée est tout de même curée pour ses
+        # mises à jour, et la garde garde tout son sens sur un run complet.
+        un_collecteur = (
+            len(collecteurs) == 2 and collecteurs[0] == "--collectors" and "," not in collecteurs[1]
         )
+        if un_collecteur:
+            print(f"[Aucune RIB pour {collecteurs[1]} : mises à jour seules]", flush=True)
+        else:
+            raise SystemExit(
+                f"Aucune partition rib_snapshots pour {jour} : vérifier l'ingestion RIB "
+                "et le parseur MRT (l'extra bgpkit doit être installé)."
+            )
     # Le runner n'a que 14 Go : on ne garde pas les MRT du jour curé.
     for brut in (data_dir / "raw").glob(f"*/date={jour}"):
         shutil.rmtree(brut, ignore_errors=True)

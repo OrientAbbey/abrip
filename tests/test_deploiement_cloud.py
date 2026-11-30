@@ -92,23 +92,29 @@ def test_workflow_installe_le_parseur_et_ingere_les_rib():
     assert "rib_snapshots" in script
 
 
-def test_pipeline_par_jour_et_job_parseurs():
+def test_pipeline_par_jour_et_collecteur():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     parsers = (RACINE / ".github" / "workflows" / "parsers.yml").read_text(encoding="utf-8")
-    assert "matrix:" in pipeline
+    valeur = yaml.safe_load(pipeline)
+
+    # Un runner par (jour, collecteur) pour la curation, un par jour pour l'agrégation.
+    assert "curer_collecteur:" in pipeline
+    assert "aggreger:" in pipeline
+    assert "collector: ${{ fromJson(needs.dates.outputs.collectors) }}" in pipeline
+    assert "day: ${{ fromJson(needs.dates.outputs.days) }}" in pipeline
+    assert "max-parallel: 5" in pipeline
     assert "max-parallel: 7" in pipeline
     assert "--no-manifest" in pipeline
     assert "finalize_dataset.py" in pipeline
+    assert valeur["jobs"]["finalize"]["needs"] == "aggreger"
+    assert valeur["jobs"]["aggreger"]["needs"] == ["dates", "curer_collecteur"]
     assert 'ABRIP_ETL__SORT_PARTITIONS: "true"' in pipeline
     assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
     assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
-    assert (
-        "ABRIP_ETL__COLLECTOR_WORKERS: ${{ inputs.collector_workers || "
-        "vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}" in pipeline
-    )
+    assert 'ABRIP_ETL__COLLECTOR_WORKERS: "1"' in pipeline
     assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}" in pipeline
-    assert "0/6 Vérifier la place disque avant ingestion" in pipeline
-    assert "2,5/6 Vérifier la place disque après curation" in pipeline
+    assert "0/3 Vérifier la place disque" in pipeline
+    assert "2,5/3 Vérifier la place disque après curation" in pipeline
     assert "--all-extras" in parsers
     assert "ABRIP_TEST_MRT_PATH" in parsers
 
@@ -179,14 +185,22 @@ def test_collecteurs_cibles_valides_avant_le_token(module, monkeypatch, capsys):
 
 def test_workflow_accepte_des_collecteurs_cibles():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(pipeline)
 
     assert "collectors:" in pipeline
     assert "stages:" in pipeline
-    assert "if: ${{ contains(inputs.stages, 'curate') }}" in pipeline
-    assert 'if [ -z "$COLLECTEURS" ]; then' in pipeline
-    assert "OPTIONS=--collectors $COLLECTEURS" in pipeline
-    assert "--stage curate --no-manifest $OPTIONS" in pipeline
-    assert "max-parallel: 7" in pipeline
+    assert "INPUT_COLLECTORS" in pipeline
+    assert "PIPELINE_COLLECTORS" in pipeline
+    assert 'echo "collectors=$COLLECTORS"' in pipeline
+    assert "if: ${{ contains(env.STAGES, 'curate') }}" in pipeline
+    assert '--stage curate --collectors "$COLLECTEUR" --no-manifest' in pipeline
+    assert "max-parallel: 5" in pipeline
+    # Le cron n'a pas d'inputs : les phases doivent avoir une valeur par défaut.
+    assert "ingest,curate,analytics,detect,precompute,publish" in pipeline
+    assert (
+        valeur["jobs"]["dates"]["outputs"]["collectors"]
+        == "${{ steps.compute.outputs.collectors }}"
+    )
 
 
 def test_phases_du_script(module):
@@ -198,6 +212,31 @@ def test_phases_du_script(module):
         "precompute",
         "publish",
     }
+
+
+def test_curation_sans_rib_tolere_un_seul_collecteur(module, tmp_path, monkeypatch):
+    appels: list[tuple[str, ...]] = []
+    monkeypatch.setattr(module, "run", lambda *args: appels.append(args))
+
+    module.etape_curate(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=["--collectors", "route-views.jinx"],
+    )
+
+    assert appels
+    assert not (tmp_path / "curated" / "rib_snapshots").exists()
+
+
+def test_curation_sans_rib_refuse_plusieurs_collecteurs(module, tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "run", lambda *args: None)
+
+    with pytest.raises(SystemExit, match="Aucune partition rib_snapshots"):
+        module.etape_curate(
+            data_dir=tmp_path,
+            jour="2026-11-20",
+            collecteurs=["--collectors", "rrc19,rrc00"],
+        )
 
 
 def test_publication_sans_manifeste(module, tmp_path, monkeypatch):

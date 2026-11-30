@@ -494,3 +494,43 @@ L'espace libre est passé de 86 à 82 Gio : ni le budget disque ni la limite de
 `ABRIP_ETL__COLLECTOR_WORKERS=2` dans le dépôt. Le gain sur cinq collecteurs
 reste à confirmer lors du prochain run complet ; s'il dépasse 6 h, la
 répartition sur plusieurs runners deviendra le levier suivant.
+
+## 16. Lot 24 — curation répartie sur plusieurs runners
+
+Le run à cinq collecteurs
+[`46425935173`](https://github.com/OrientAbbey/abrip/actions/runs/46425935173)
+a confirmé la limite : annulation à 5 h 55, aucun `collecteur curé` journalisé.
+La phase de parsing mutualisé de O5 est une barrière — aucun tri ne commence
+avant que tous les fichiers de tous les collecteurs soient parsés — et la somme
+du travail CPU sur quatre cœurs (≈ 5 h 43 pour les trois collecteurs les plus
+gros lors du run précédent) ne laisse pas de marge pour les tris et les RIB.
+
+**Découpage retenu.** Le workflow `pipeline.yml` a deux jobs de données :
+
+1. `curer_collecteur`, matrix `(jour, collecteur)` avec `max-parallel: 5`. Chaque
+   runner ingère son collecteur, le cure avec un seul worker de tri, puis
+   publie ses seules partitions `curated/**` dans le dataset HF (`--no-manifest`
+   pour ne pas écraser le manifeste global). Un collecteur sans table de
+   routage ce jour-là est toléré quand il est ciblé seul : ses mises à jour sont
+   tout de même curées, tandis que la garde stricte reste active sur un run
+   complet.
+2. `aggreger`, matrix par jour, `needs: [dates, curer_collecteur]`. Il
+   télécharge `curated/{bgp_elements,rib_snapshots}/date=J/collector=*/**`,
+   `reference/**` et l'historique `analytics/{events,incidents}/*.parquet`
+   (`scripts/deploy/telecharger_agregation.py`), puis enchaîne analytics,
+   détection, précalcul et publication. Le cache `stable_pairs` reste téléchargé
+   par `etape_detect`, qui préchauffe aussi la journée courante.
+
+Le téléchargement de `events`/`incidents` est indispensable : la détection
+fusionne avec ces fichiers **locaux** avant de les réécrire ; sans eux, un job
+journalier écraserait l'historique distant. Le catalogue DuckDB peut être vide
+dans le job d'agrégation : analytics, détection et précalcul lisent les Parquet
+depuis le système de fichiers, pas depuis le catalogue. Le job `finalize`
+existe toujours et régénère le manifeste depuis la liste distante. Le cron
+récupère désormais une valeur de phases par défaut (auparavant
+`inputs.stages` vide aurait tout désactivé).
+
+**Vérification.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
+l'enchaînement des jobs, le téléchargement d'agrégation et la tolérance RIB ;
+`tests/test_telecharger_agregation.py` vérifie les motifs et le nettoyage de
+`.cache`. Reste à valider le premier run complet avec ce découpage.
