@@ -398,6 +398,13 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 - [x] `ruff check`, `ruff format --check` et `mypy src` OK.
 - [x] Suite complète : **982 réussis, 2 ignorés**, 1 avertissement Polars connu.
 
+## Lot 22 — Mesure O5 sans run de six heures — **terminé**
+
+- [x] `scripts/bench/benchmark_curation_o5.py` : jusqu'à quatre tris Polars concurrents sur une vraie partition partagée par liens physiques ; relève durée, RAM cumulée et disque temporaire, et échoue dès qu'une limite est dépassée.
+- [x] `.github/workflows/benchmark-curation-o5.yml` : workflow manuel sur `main`, `timeout-minutes` configurable, téléchargement borné à 2 Gio, contrôle disque initial, artefacts limités à `o5.json` et `o5.md`.
+- [x] `pipeline.yml` : `workflow_dispatch` accepte `collector_workers` (surcharge sans modifier la variable du dépôt) et `timeout_minutes` ; contrôles disque avant ingestion et après curation.
+- [x] `tests/test_benchmark_o5.py` et `tests/test_deploiement_cloud.py` : deux tris concurrents sur une vraie petite partition, entrée non modifiée, limites de copies, garde-fous du workflow et du pipeline.
+
 ## Vérification finale du lot 1 + 2
 
 | Vérification | Résultat |
@@ -471,6 +478,7 @@ Objectif : clore la réserve du lot 1 sur les horodatages des endpoints qui renv
 | 2026-11-27 | Lot 17 — déploiement cloud | `storage/remote.py`, `api/deps.py`, `scripts/deploy/*`, `.github/workflows/*`, `render.yaml`, `Dockerfile` | Lecture HTTPS sans disque local, pipeline GitHub Actions et publication HF ; 12 tests dédiés |
 | 2026-11-28 | Lot 18 — optimisation pipeline | `analyse-optimisation-pipeline.md`, `storage/parquet.py`, `scripts/deploy/*`, `.github/workflows/{pipeline,parsers}.yml` | Tri désactivé dans le cloud, matrix 1 jour/job, job parseurs --all-extras ; 19 tests dédiés |
 | 2026-11-28 | Lot 19 — visibilité et vitesse | `etl/{mrt_parser,normalize}.py`, `enrichment/dataplane.py`, `config.py`, `analytics/precompute.py`, `api/{deps.py,routers/explore.py}`, `cli.py`, `storage/catalog.py`, `ingestion/*`, `scripts/deploy/run_pipeline.py`, `pipeline.yml`, `scripts/bench/benchmark_sort.py`, `scripts/bench/telecharger_partition_hf.py`, `scripts/bench/valider_benchmark.py`, `.github/workflows/benchmark-sort.yml` | Étapes visibles + durées, parsing par lots, enrichissement parallèle borné, précalcul partitionné par jour, logs explicites, benchmark Polars/DuckDB avec mesure des fiches préfixe et workflow manuel sur partition privée ; 911 tests réussis (dont 41 benchmark/workflow), 2 ignorés |
+| 2026-11-30 | Lot 22 — mesure O5 bornée | `scripts/bench/benchmark_curation_o5.py`, `.github/workflows/benchmark-curation-o5.yml`, `pipeline.yml`, `tests/test_benchmark_o5.py`, `tests/test_deploiement_cloud.py`, docs | Benchmark de tris concurrents avec garde-fous RAM/disque/durée, `workflow_dispatch` avec `collector_workers` et `timeout_minutes`, contrôles disque encadrant la curation |
 | 2026-11-30 | Lot 21 — curation bornée et couples stables | `etl/curate.py`, `anomaly/engine.py`, `storage/parquet.py`, `config.py`, `pipeline.yml`, `tests/test_curate_parallele.py`, `tests/test_moas_stability.py`, `docs/plan-optimisations.md`, `docs/suivi-modifications.md` | Parsing mutualisé sur tous les collecteurs puis tri/RIB borné (`collector_workers`, désactivé par défaut, activable par variable de dépôt après mesure), sans pool imbriqué et catalogue écrit par le père ; cache journalier `stable_pairs` qui supprime la relecture de 14 jours ; 145 tests ciblés, suite complète 982 réussis / 2 ignorés, chemin multi-processus réel validé, démo rappel 1.0 ; gain cloud à mesurer |
 | 2026-11-30 | Lot 20 — optimisations mesurées | `analytics/metrics.py`, `anomaly/detectors.py`, `reference/{rpki,irr}.py`, `tests/test_optimisations_equivalence.py`, `docs/plan-optimisations.md`, `docs/suivi-modifications.md` | `dt.truncate`+`group_by` (5,8×), z-score churn fenêtré (19×), index RPKI/IRR entier IPv4/IPv6 (3,5×) ; 35 tests d'équivalence, 68 tests ciblés, **970 réussis et 2 ignorés** sur la suite complète, démo rappel 1.0, ruff/mypy OK ; run multi-collecteurs `46302713299` consigné (curation annulée à 6 h) |
 

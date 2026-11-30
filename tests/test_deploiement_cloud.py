@@ -103,8 +103,12 @@ def test_pipeline_par_jour_et_job_parseurs():
     assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
     assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
     assert (
-        "ABRIP_ETL__COLLECTOR_WORKERS: ${{ vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}" in pipeline
+        "ABRIP_ETL__COLLECTOR_WORKERS: ${{ inputs.collector_workers || "
+        "vars.ABRIP_ETL__COLLECTOR_WORKERS || '1' }}" in pipeline
     )
+    assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}" in pipeline
+    assert "0/6 Vérifier la place disque avant ingestion" in pipeline
+    assert "2,5/6 Vérifier la place disque après curation" in pipeline
     assert "--all-extras" in parsers
     assert "ABRIP_TEST_MRT_PATH" in parsers
 
@@ -130,6 +134,23 @@ def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     # L'artefact ne doit contenir que les mesures, jamais la partition privée.
     assert "${{ runner.temp }}/benchmark.json" in workflow
     assert "${{ runner.temp }}/partition" not in workflow.split("Conserver les mesures")[1]
+
+
+def test_benchmark_o5_est_manuel_sur_main_avec_des_garde_fous():
+    chemin = RACINE / ".github" / "workflows" / "benchmark-curation-o5.yml"
+    contenu = chemin.read_text(encoding="utf-8")
+
+    assert isinstance(yaml.safe_load(contenu), dict)
+    assert "workflow_dispatch:" in contenu
+    assert "github.ref == 'refs/heads/main'" in contenu
+    assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}" in contenu
+    assert "telecharger_partition_hf.py" in contenu
+    assert "benchmark_curation_o5.py" in contenu
+    assert "--max-ram-gib 12" in contenu
+    assert "--max-temp-gib 8" in contenu
+    assert "--timeout-s 900" in contenu
+    # L'artefact ne contient que les mesures, jamais la partition privée.
+    assert "${{ runner.temp }}/partition" not in contenu.split("Conserver les mesures")[1]
 
 
 def test_collecteurs_cibles_valides_avant_le_token(module, monkeypatch, capsys):

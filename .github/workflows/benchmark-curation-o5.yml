@@ -1,0 +1,141 @@
+name: Benchmark concurrence O5 (manuel)
+
+# Valide en quelques minutes la seule partie risquée de la curation concurrente :
+# plusieurs tris Polars out-of-core sur LE MÊME runner, avec les réglages de
+# production. Échoue tôt si la RAM, le disque temporaire ou la durée dérivent,
+# avant de lancer un run de curation de plusieurs heures.
+#
+# Le workflow ne modifie ni le dataset ni la configuration : il ne produit que
+# des mesures (JSON + résumé), téléversées comme artefact.
+#
+# À déclencher depuis `main` : le jeton HF du dataset privé n'est exposé qu'aux
+# branches protégées. La référence « un seul tri » est celle mesurée sur la même
+# partition dans docs/analyse-optimisation-pipeline.md (96,3 s).
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Jour de la partition réelle (AAAA-MM-JJ)"
+        required: true
+        default: "2026-11-20"
+        type: string
+      collector:
+        description: "Collecteur de la partition réelle"
+        required: true
+        default: "rrc19"
+        type: string
+      copies:
+        description: "Nombre de tris concurrents (2 à 4)"
+        required: true
+        default: "2"
+        type: string
+      threads:
+        description: "Threads Polars par worker"
+        required: true
+        default: "1"
+        type: string
+      budget_mb:
+        description: "Budget Polars OOC par worker (Mio)"
+        required: true
+        default: "1024"
+        type: string
+      reference_s:
+        description: "Durée de référence d'un tri unique sur cette partition (s, 0 = non fournie)"
+        required: true
+        default: "96.3"
+        type: string
+      max_input_gib:
+        description: "Taille maximale de la partition téléchargée (2 Gio au plus)"
+        required: true
+        default: "2"
+        type: string
+      timeout_minutes:
+        description: "Durée maximale du job (garde-fou)"
+        required: true
+        default: "20"
+        type: string
+
+concurrency:
+  group: benchmark-o5
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    env:
+      JOUR: ${{ inputs.day }}
+      COLLECTEUR: ${{ inputs.collector }}
+      COPIES: ${{ inputs.copies }}
+      THREADS: ${{ inputs.threads }}
+      BUDGET_MB: ${{ inputs.budget_mb }}
+      REFERENCE_S: ${{ inputs.reference_s }}
+      MAX_INPUT_GIB: ${{ inputs.max_input_gib }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Installer le projet depuis le verrou
+        run: uv sync --locked
+
+      - name: Vérifier la place disque
+        run: |
+          DISPONIBLE=$(df -Pk / | awk 'NR==2 {print $4}')
+          echo "Espace disponible : $((DISPONIBLE / 1024 / 1024)) Gio"
+          if [ "$DISPONIBLE" -lt $((10 * 1024 * 1024)) ]; then
+            echo "Moins de 10 Gio libres : benchmark annulé."
+            exit 1
+          fi
+
+      - name: Télécharger une vraie partition
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --with huggingface_hub python scripts/bench/telecharger_partition_hf.py \
+            --repo "$HF_DATASET_REPO" --date "$JOUR" --collector "$COLLECTEUR" \
+            --destination "$RUNNER_TEMP/partition" --max-gib "$MAX_INPUT_GIB"
+
+      - name: Mesurer les tris concurrents
+        run: |
+          set -o pipefail
+          PARTITION="$RUNNER_TEMP/partition/curated/bgp_elements/date=$JOUR/collector=$COLLECTEUR"
+          uv run --locked python scripts/bench/benchmark_curation_o5.py \
+            --input "$PARTITION" --copies "$COPIES" --threads "$THREADS" \
+            --budget-mb "$BUDGET_MB" --reference-s "$REFERENCE_S" \
+            --timeout-s 900 --max-ram-gib 12 --max-temp-gib 8 \
+            --report-json "$RUNNER_TEMP/o5.json" | tee "$RUNNER_TEMP/o5.md"
+
+      - name: Publier le rapport dans le résumé du run
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/o5.md" ]; then
+            {
+              echo "## Benchmark concurrence O5 — $JOUR / $COLLECTEUR"
+              echo ""
+              echo "> Tris concurrents sur une vraie partition, sur le même runner."
+              echo "> Si ce benchmark passe, O5 peut être activé pour un run réel à deux collecteurs."
+              echo ""
+              cat "$RUNNER_TEMP/o5.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Conserver les mesures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-o5-${{ inputs.day }}-${{ inputs.collector }}
+          path: |
+            ${{ runner.temp }}/o5.json
+            ${{ runner.temp }}/o5.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Afficher l'espace restant
+        if: always()
+        run: df -h /
