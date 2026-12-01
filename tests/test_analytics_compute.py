@@ -123,6 +123,8 @@ def test_compute_all_journalise_les_sous_etapes_et_produit_les_metriques(tmp_pat
     assert written["metric_upstream"] == 1
     assert catalog.finished == ("run-test", "ok", sum(written.values()))
     assert "metric_churn_prefix" in catalog.partitions
-    assert (
-        settings.analytics_dir / "metric_churn_prefix" / "date=2026-08-24" / "part-00000.parquet"
-    ).exists()
+    fragments = list(
+        (settings.analytics_dir / "metric_churn_prefix" / "date=2026-08-24").glob("*.parquet")
+    )
+    assert len(fragments) == 1
+    assert pl.read_parquet(fragments).height == 1

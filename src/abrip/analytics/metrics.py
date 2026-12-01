@@ -7,13 +7,16 @@ millions de lignes pour produire quelques milliers d'agrégats.
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
+from uuid import uuid4
 
 import polars as pl
+from polars.io.partition import FileProviderArgs, SinkedPathsCallbackArgs
 
 from abrip.config import Settings
 from abrip.logging_conf import get_logger
@@ -130,7 +133,7 @@ def _churn_par_collecteur(
     end: date,
     window: str,
     collectors: list[str] | None,
-) -> Iterator[tuple[str, pl.DataFrame]]:
+) -> Iterator[tuple[str, str, pl.LazyFrame]]:
     """Produit les deux tables de churn collecteur par collecteur.
 
     Le découpage temporel se fait par ``dt.truncate`` puis ``group_by`` plutôt
@@ -146,10 +149,10 @@ def _churn_par_collecteur(
     Polars et le group-by passe son temps à spiller — 368 162 spills mesurés
     sur le run 46643837889 avant l'abandon.
 
-    Les tables sont livrées une par une pour que l'appelant puisse les écrire et
-    les libérer aussitôt : sur le run 46649665692, les accumuler jusqu'au
-    dernier collecteur suffisait à franchir le seuil mémoire, alors que chaque
-    agrégat pris isolément aboutissait.
+    Chaque agrégation reste lazy et est écrite directement en Parquet par
+    l'appelant : le run 46662468552 a encore franchi le seuil Polars pendant
+    qu'un collecteur était calculé, avant que le résultat ne soit livré en
+    DataFrame à l'écriture.
     """
     every = _window(window)
 
@@ -165,6 +168,7 @@ def _churn_par_collecteur(
             .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
         )
         yield (
+            collecteur,
             "metric_churn_prefix",
             lazy.group_by(["collector", "prefix", "window_start"])
             .agg(
@@ -174,10 +178,10 @@ def _churn_par_collecteur(
                 distinct_peers=pl.col("peer_asn").n_unique(),
                 distinct_origins=pl.col("origin_asn").n_unique(),
             )
-            .with_columns(pl.lit(window).alias("window"))
-            .collect(engine="streaming"),
+            .with_columns(pl.lit(window).alias("window")),
         )
         yield (
+            collecteur,
             "metric_churn_asn",
             lazy.filter(pl.col("origin_asn").is_not_null())
             .group_by(["collector", "origin_asn", "window_start"])
@@ -187,8 +191,7 @@ def _churn_par_collecteur(
                 updates_total=pl.len(),
                 distinct_prefixes=pl.col("prefix").n_unique(),
             )
-            .with_columns(pl.lit(window).alias("window"))
-            .collect(engine="streaming"),
+            .with_columns(pl.lit(window).alias("window")),
         )
 
 
@@ -209,8 +212,8 @@ def compute_churn(
         "metric_churn_prefix": [],
         "metric_churn_asn": [],
     }
-    for nom, frame in _churn_par_collecteur(settings, start, end, window, collectors):
-        lots[nom].append(frame)
+    for _, nom, lazy in _churn_par_collecteur(settings, start, end, window, collectors):
+        lots[nom].append(lazy.collect(engine="streaming"))
     return {nom: pl.concat(frames) if frames else pl.DataFrame() for nom, frames in lots.items()}
 
 
@@ -586,17 +589,44 @@ def compute_all(
         catalog, "analytics.compute", start=str(start), end=str(end), window=window
     ) as run:
         with _chronometrer_sous_etape("churn"):
-            # Écriture au fil de l'eau : concaténer les cinq collecteurs avant
-            # persistance dépassait le seuil mémoire de Polars.
+            # Garder le résultat lazy jusqu'au sink évite de matérialiser les
+            # agrégats churn en DataFrames avant persistance.
             ecritures = {
                 name: _EcritureParLots(settings, catalog, name, run.run_id)
                 for name in ("metric_churn_prefix", "metric_churn_asn")
             }
-            for name, frame in _churn_par_collecteur(settings, start, end, window, collectors):
-                ecritures[name].ajouter(frame)
-                del frame
-            for name, ecriture in ecritures.items():
-                written[name] = ecriture.fermer()
+            try:
+                for collecteur, name, lazy in _churn_par_collecteur(
+                    settings, start, end, window, collectors
+                ):
+                    log.info(
+                        "churn: métrique %s démarrée pour %s",
+                        name,
+                        collecteur,
+                        extra={
+                            "event": "analytics_churn_metric_started",
+                            "collector": collecteur,
+                            "metric": name,
+                        },
+                    )
+                    ecritures[name].ajouter_lazy(lazy)
+                    log.info(
+                        "churn: métrique %s terminée pour %s",
+                        name,
+                        collecteur,
+                        extra={
+                            "event": "analytics_churn_metric_finished",
+                            "collector": collecteur,
+                            "metric": name,
+                        },
+                    )
+                    del lazy
+                for name, ecriture in ecritures.items():
+                    written[name] = ecriture.fermer()
+            except BaseException:
+                for ecriture in ecritures.values():
+                    ecriture.annuler()
+                raise
             del ecritures
 
         with _chronometrer_sous_etape("aspath"):
@@ -695,13 +725,13 @@ def _migrer_partitions_plates(target: Path, name: str, catalog: Catalog, run_id:
 
 
 class _EcritureParLots:
-    """Écrit une métrique volume par volume, sans jamais concaténer les volumes.
+    """Écrit chaque agrégat churn en streaming vers des fragments Parquet.
 
     ``metric_churn_prefix`` pèse plusieurs gigaoctets sur une journée à cinq
-    collecteurs. Les accumuler puis les recopier dans ``_by_day`` faisait
-    franchir le seuil mémoire de Polars au quatrième collecteur (run
-    46649665692), alors que chaque agrégat pris isolément aboutissait. Chaque
-    lot est donc écrit dans son propre fragment dès qu'il est calculé.
+    collecteurs. Matérialiser puis accumuler les agrégats en DataFrames faisait
+    franchir le seuil mémoire de Polars pendant churn (run 46662468552). Le sink
+    écrit vers un répertoire de staging, puis les fragments sont publiés une
+    fois tous les agrégats calculés.
     """
 
     def __init__(self, settings: Settings, catalog: Catalog, name: str, run_id: str) -> None:
@@ -710,38 +740,140 @@ class _EcritureParLots:
         self._catalog = catalog
         self._run_id = run_id
         self._timestamp: str | None = None
-        self._fragment = 0
         self._rows: dict[str, int] = {}
+        self._staging = self._root.parent.parent / f".{name}-staging-{uuid4().hex}"
+        self._sink_index = 0
         _migrer_partitions_plates(self._root, name, catalog, run_id)
 
     def ajouter(self, frame: pl.DataFrame | None) -> None:
+        """Compatibilité pour les appels de test et les petits volumes."""
         if frame is None or frame.is_empty():
             return
         if self._timestamp is None:
             self._timestamp = _timestamp_column(self._name, frame)
-        for day, partition in _by_day(frame, self._timestamp):
-            target = self._root / f"date={day}"
-            if day not in self._rows:
-                # Même garantie d'idempotence que ``write_frame(replace=True)`` :
-                # les fragments d'un calcul précédent ne s'ajoutent pas aux nôtres.
-                for stale in target.glob("part-*.parquet"):
-                    stale.unlink()
-                self._rows[day] = 0
-            write_frame(
-                partition,
-                target,
-                filename=f"part-{self._fragment:05d}.parquet",
-                replace=False,
+        self.ajouter_lazy(frame.lazy())
+
+    def ajouter_lazy(self, lazy: pl.LazyFrame) -> None:
+        """Écrit l'agrégat streaming directement en fragments journaliers."""
+        if self._timestamp is None:
+            schema = lazy.collect_schema()
+            if "window_start" in schema:
+                self._timestamp = "window_start"
+            elif "snapshot_ts" in schema:
+                self._timestamp = "snapshot_ts"
+            else:
+                raise ValueError(
+                    f"Métrique {self._name} sans colonne temporelle : partitionnement impossible."
+                )
+
+        day_key = "_abrip_day"
+        partitioned = lazy.with_columns(
+            pl.col(self._timestamp).dt.date().cast(pl.String).alias(day_key)
+        )
+
+        sink_index = self._sink_index
+        self._sink_index += 1
+
+        def file_path(args: FileProviderArgs) -> Path:
+            day = str(args.partition_keys.item(0, 0))
+            self._rows.setdefault(day, 0)
+            return (
+                self._staging
+                / f"date={day}"
+                / f"part-{sink_index:05d}-{args.index_in_partition:05d}.parquet"
             )
-            self._fragment += 1
-            self._rows[day] += partition.height
+
+        def written(args: SinkedPathsCallbackArgs) -> None:
+            for item in args.paths:
+                if item.num_rows <= 0:
+                    continue
+                path = Path(item.path)
+                day = next(part for part in path.parts if part.startswith("date="))[5:]
+                self._rows[day] += item.num_rows
+                log.info(
+                    "churn: fragment Parquet écrit",
+                    extra={
+                        "event": "analytics_churn_fragment_written",
+                        "metric": self._name,
+                        "date": day,
+                        "rows": item.num_rows,
+                        "bytes": item.num_bytes,
+                    },
+                )
+
+        # Le fragment temporaire reste isolé : si le calcul échoue, les résultats
+        # incomplets ne remplacent pas la partition actuellement publiée.
+        log.info(
+            "churn: écriture streaming démarrée",
+            extra={
+                "event": "analytics_churn_sink_started",
+                "metric": self._name,
+                "sink_index": sink_index,
+            },
+        )
+        partitioned.sink_parquet(
+            pl.PartitionBy(
+                self._staging,
+                file_path_provider=file_path,
+                key=day_key,
+                include_key=False,
+                max_rows_per_file=1_000_000,
+                approximate_bytes_per_file=None,
+            ),
+            compression="zstd",
+            statistics=True,
+            mkdir=True,
+            sinked_paths_callback=written,
+            engine="streaming",
+        )
+        log.info(
+            "churn: écriture streaming terminée",
+            extra={
+                "event": "analytics_churn_sink_finished",
+                "metric": self._name,
+                "sink_index": sink_index,
+            },
+        )
+
+    def annuler(self) -> None:
+        """Supprime le staging sans modifier les partitions publiées."""
+        shutil.rmtree(self._staging, ignore_errors=True)
 
     def fermer(self) -> int:
-        for day, rows in self._rows.items():
-            _register_metric_partition(
-                self._root, self._name, day, rows, self._catalog, self._run_id
-            )
-        return sum(self._rows.values())
+        backups: list[tuple[Path, Path, list[Path], list[Path]]] = []
+        try:
+            for day, rows in sorted(self._rows.items()):
+                if rows <= 0:
+                    continue
+                target = self._root / f"date={day}"
+                staged_files = sorted((self._staging / f"date={day}").glob("*.parquet"))
+                target.mkdir(parents=True, exist_ok=True)
+                backup = self._staging / "backup" / f"date={day}"
+                backup.mkdir(parents=True, exist_ok=True)
+                stale_files = list(target.glob("part-*.parquet"))
+                backups.append((target, backup, stale_files, []))
+                for stale in stale_files:
+                    stale.replace(backup / stale.name)
+                for staged in staged_files:
+                    published = target / staged.name
+                    staged.replace(published)
+                    backups[-1][3].append(published)
+                _register_metric_partition(
+                    self._root, self._name, day, rows, self._catalog, self._run_id
+                )
+            return sum(self._rows.values())
+        except BaseException:
+            for _target, backup, stale_files, published_files in reversed(backups):
+                for published in published_files:
+                    if published.exists():
+                        published.unlink()
+                for previous in stale_files:
+                    saved = backup / previous.name
+                    if saved.exists():
+                        saved.replace(previous)
+            raise
+        finally:
+            shutil.rmtree(self._staging, ignore_errors=True)
 
 
 def _by_day(frame: pl.DataFrame, timestamp: str) -> list[tuple[str, pl.DataFrame]]:

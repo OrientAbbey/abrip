@@ -4,7 +4,9 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import polars as pl
+import pytest
 
+from abrip.analytics import metrics as metrics_module
 from abrip.analytics.metrics import _by_day, _EcritureParLots, _persist
 from abrip.api.deps import TABLES
 from abrip.storage.parquet import list_partition_collectors
@@ -103,11 +105,70 @@ def test_ecriture_par_lots_conserve_tous_les_fragments(tmp_path):
     assert ecriture.fermer() == 2
 
     fichiers = sorted(
-        (tmp_path / "analytics" / "metric_churn_prefix" / "date=2026-08-24").glob("*")
+        (tmp_path / "analytics" / "metric_churn_prefix" / "date=2026-08-24").glob("*.parquet")
     )
-    assert [fichier.name for fichier in fichiers] == ["part-00000.parquet", "part-00001.parquet"]
+    assert len(fichiers) == 2
     saved = pl.read_parquet(fichiers).sort("observations")
     assert saved.get_column("observations").to_list() == [4, 8]
+
+
+def test_ecriture_lazy_vide_ne_cree_pas_de_partition(tmp_path):
+    settings = _settings(tmp_path)
+    ecriture = _ecriture(tmp_path)
+
+    ecriture.ajouter_lazy(_metric(24, 4).filter(pl.lit(False)).lazy())
+
+    assert ecriture.fermer() == 0
+    assert not (settings.analytics_dir / "metric_churn_prefix").exists()
+
+
+def test_ecriture_lazy_partitionne_et_ecrit_sans_materialiser_le_resultat(tmp_path):
+    catalog = _Catalog()
+    ecriture = _EcritureParLots(_settings(tmp_path), catalog, "metric_churn_prefix", "run-lazy")
+    lazy = pl.concat([_metric(24, 4), _metric(25, 8)]).lazy()
+
+    ecriture.ajouter_lazy(lazy)
+
+    assert ecriture.fermer() == 2
+    racine = tmp_path / "analytics" / "metric_churn_prefix"
+    jours = sorted(path.name for path in racine.glob("date=*"))
+    assert jours == ["date=2026-08-24", "date=2026-08-25"]
+    assert pl.read_parquet(racine / "date=2026-08-24" / "*.parquet").get_column(
+        "observations"
+    ).to_list() == [4]
+    assert pl.read_parquet(racine / "date=2026-08-25" / "*.parquet").get_column(
+        "observations"
+    ).to_list() == [8]
+    assert sorted(
+        (partition[1].split("date=")[-1], partition[2]) for partition in catalog.partitions
+    ) == [
+        ("2026-08-24", 1),
+        ("2026-08-25", 1),
+    ]
+    assert not list(tmp_path.glob(".*-staging-*"))
+
+
+def test_ecriture_lazy_preserve_les_fragments_si_le_calcul_echoue(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    premier = _ecriture(tmp_path)
+    premier.ajouter(_metric(24, 4))
+    premier.fermer()
+    chemin = next(
+        (settings.analytics_dir / "metric_churn_prefix" / "date=2026-08-24").glob("*.parquet")
+    )
+    avant = pl.read_parquet(chemin)
+
+    def fail_sink(*args, **kwargs):
+        raise RuntimeError("sink failed")
+
+    monkeypatch.setattr(metrics_module.pl.LazyFrame, "sink_parquet", fail_sink)
+    ecriture = _ecriture(tmp_path)
+    with pytest.raises(RuntimeError, match="sink failed"):
+        ecriture.ajouter_lazy(pl.DataFrame(_metric(24, 9)).lazy())
+    ecriture.annuler()
+
+    assert pl.read_parquet(chemin).equals(avant)
+    assert not list(tmp_path.glob(".*-staging-*"))
 
 
 def test_ecriture_par_lots_remplace_les_fragments_d_un_run_precedent(tmp_path):
@@ -121,11 +182,46 @@ def test_ecriture_par_lots_remplace_les_fragments_d_un_run_precedent(tmp_path):
     assert seconde.fermer() == 1
 
     fichiers = sorted(
-        (tmp_path / "analytics" / "metric_churn_prefix" / "date=2026-08-24").glob("*")
+        (tmp_path / "analytics" / "metric_churn_prefix" / "date=2026-08-24").glob("*.parquet")
     )
-    assert [fichier.name for fichier in fichiers] == ["part-00000.parquet"]
+    assert len(fichiers) == 1
     saved = pl.read_parquet(fichiers)
     assert saved.get_column("observations").to_list() == [7]
+
+
+def test_ecriture_lazy_restaure_les_jours_deja_publies_si_catalogue_echoue(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    catalog = _Catalog()
+    premier = _EcritureParLots(settings, catalog, "metric_churn_prefix", "run-before")
+    premier.ajouter(_metric(24, 4))
+    premier.ajouter(_metric(25, 5))
+    premier.fermer()
+    racine = settings.analytics_dir / "metric_churn_prefix"
+    avant = {
+        path.relative_to(racine): pl.read_parquet(path) for path in racine.glob("date=*/*.parquet")
+    }
+
+    class FailingCatalog(_Catalog):
+        calls = 0
+
+        def register_partition(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("catalog failed")
+            super().register_partition(*args, **kwargs)
+
+    candidat = _EcritureParLots(settings, FailingCatalog(), "metric_churn_prefix", "run-after")
+    candidat.ajouter_lazy(pl.concat([_metric(24, 9), _metric(25, 10)]).lazy())
+    with pytest.raises(RuntimeError, match="catalog failed"):
+        candidat.fermer()
+
+    apres = {
+        path.relative_to(racine): pl.read_parquet(path) for path in racine.glob("date=*/*.parquet")
+    }
+    assert set(apres) == set(avant)
+    for path in avant:
+        assert apres[path].equals(avant[path])
+    assert not list(tmp_path.glob(".*-staging-*"))
 
 
 def test_ecriture_par_lots_enregistre_les_lignes_cumulees(tmp_path):

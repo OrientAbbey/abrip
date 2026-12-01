@@ -730,32 +730,31 @@ trames de résultat. `compute_churn` concaténait les cinq collecteurs, puis
 `_persist` recopiait la trame entière deux fois (`with_columns` puis
 `partition_by`) avant d'écrire.
 
-**Écriture au fil de l'eau.** `_churn_par_collecteur` livre désormais une table
-par collecteur, et `_EcritureParLots` l'écrit dans son propre fragment
-(`part-00000.parquet`, `part-00001.parquet`, …) puis la libère : le pic devient
-un agrégat plus son fragment, au lieu de cinq agrégats plus cinq trames. Le
-remplacement des fragments d'un calcul précédent est conservé (suppression au
-premier lot d'une journée), et le catalogue enregistre les lignes cumulées de
-la partition. `_by_day` rend la trame telle quelle quand elle ne couvre qu'une
-journée sans valeur nulle — c'est le cas de tous les calculs incrémentaux — au
-lieu de la recopier. `_collecteurs_avec_donnees` lit enfin les noms de
-répertoires `collector=` au lieu de décoder la colonne `collector` de 4 234
-fichiers, ce qui supprimait plusieurs minutes d'entrée en matière.
+**Run `46662468552` : persister DataFrames séparément ne suffit toujours pas.**
+Polars a atteint son garde-fou pendant le calcul du collecteur `rrc00`, avant
+qu'un DataFrame ne soit rendu à l'écriture. Les marqueurs existants ne
+permettaient pas d'identifier si le pic venait de l'agrégat préfixe ou ASN ; ils
+ne permettent pas non plus de conclure à un OOM-kill système (les compteurs OOM
+sont restés nuls).
 
-Tests ajoutés : `test_by_day_ne_recopie_pas_une_journee_unique`,
-`test_by_day_decoupe_toujours_plusieurs_journees`,
-`test_ecriture_par_lots_conserve_tous_les_fragments`,
-`test_ecriture_par_lots_remplace_les_fragments_d_un_run_precedent`,
-`test_ecriture_par_lots_enregistre_les_lignes_cumulees`,
-`test_collecteurs_lus_dans_les_repertoires_sans_decoder_les_fichiers`.
+**Prochaine expérimentation : sink lazy direct.** `_churn_par_collecteur` livre
+maintenant chaque agrégation sous forme de `LazyFrame`, avec marqueurs début/fin
+par métrique et collecteur. `_EcritureParLots.ajouter_lazy` enchaîne une
+partition par jour et appelle `sink_parquet(engine="streaming")` directement
+vers des fichiers de staging, sans matérialiser le résultat complet en mémoire.
+Les partitions existantes ne sont remplacées qu'après le calcul des métriques ;
+les fragments précédents sont sauvegardés temporairement pendant publication et
+restaurés en cas d'erreur. Les résultats vides ne créent pas de partition. Les lignes et tailles de fichiers restent
+répertoriées au catalogue. `compute_churn` garde son chemin DataFrame pour les
+tests et petits volumes. Ajout de tests sur le partitionnement lazy, le
+remplacement idempotent, les lignes cataloguées et la conservation des données
+publiées en cas d'échec du sink.
 
-**Suite et limites.** Rejouer analytics seule pour vérifier que `churn` achève
-les cinq collecteurs, puis que les sous-étapes suivantes s'enchaînent. Un
-marqueur `churn: collecteur <nom>` est maintenant écrit avant chaque agrégat :
-un nouvel abandon nommera le collecteur fautif. Ne pas modifier le budget OOC de
-1024 Mo ni augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
-`POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et
-`POLARS_MAX_BLOCKING_THREAD_COUNT` restent inchangés ; `subhour_withdrawal`
-reste désactivé. Conserver la mesure HF comme résultat provisoire, et comparer
-un second run avant de considérer Xet haute performance / 16 workers comme
-réglage définitivement validé.
+**Suite et limites.** Lancer d'abord les tests locaux et une validation analytics
+seule sur le workflow ; aucun run distant n'a encore validé ce changement.
+Si le garde-fou se déclenche encore, les marqueurs `analytics_churn_metric_started`
+/`finished` doivent identifier l'agrégat précis. Ne pas modifier le budget OOC
+de 1024 Mo ni augmenter les threads Polars ; `subhour_withdrawal` reste
+désactivé. Conserver la mesure HF comme résultat provisoire et comparer un
+second run avant de considérer Xet haute performance / 16 workers comme réglage
+définitivement validé.

@@ -86,7 +86,9 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Découper `compute_churn` par collecteur : la clé contient déjà `collector`, les lignes sont identiques et l'état du group-by est divisé par cinq. Tests : `test_churn_decoupe_par_collecteur_equivaut_au_passage_unique` et `test_churn_equivaut_group_by_dynamic`.
 - [x] Run [`46649665692`](https://github.com/OrientAbbey/abrip/actions/runs/46649665692) : 7 agrégats aboutissent, puis abandon à 480 s. Chaque agrégat tient seul (137 791 spills au lieu de 368 162) mais les trames s'accumulent jusqu'au seuil.
 - [x] Écrire `churn` au fil de l'eau (`_EcritureParLots`) : un fragment par collecteur, trame libérée aussitôt ; `_by_day` rend la trame sans copie quand elle ne couvre qu'une journée ; les collecteurs sont lus dans les répertoires `collector=`.
-- [ ] Rejouer analytics seule après écriture au fil de l'eau et vérifier que `churn` achève les cinq collecteurs.
+- [x] Run [`46662468552`](https://github.com/OrientAbbey/abrip/actions/runs/46662468552) : le garde-fou Polars se déclenche encore pendant churn, après les marqueurs collecteurs `route-views.napafrica`, `route-views2` et `rrc00`. RSS arbre ~10,35 Go et `memory.current` ~13,38 Go à 300 s ; compteurs OOM nuls. Les logs ne permettent pas de distinguer le group-by préfixe de celui ASN pour `rrc00`.
+- [x] Remplacer la matérialisation par `collect()` par un `sink_parquet(engine="streaming")` partitionné par jour, en staging, et ajouter des marqueurs par métrique/collecteur. Tests ciblés : persistance, équivalence churn et orchestration.
+- [ ] Lancer la suite complète locale, puis une validation analytics seule avec le sink lazy ; si le garde-fou persiste, utiliser les marqueurs métrique/collecteur pour isoler le calcul.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
