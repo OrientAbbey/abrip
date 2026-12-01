@@ -263,7 +263,10 @@ def main(argv: list[str] | None = None) -> int:
                             os.killpg(processus.pid, signal.SIGKILL)
                     else:
                         processus.kill()
-                    processus.wait()
+                    # Un enfant tué pendant une pression mémoire peut rester
+                    # non récupérable : ne jamais bloquer le job indéfiniment.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        processus.wait(timeout=10)
                 return 128 + signal_recu
 
             try:
