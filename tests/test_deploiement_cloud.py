@@ -148,6 +148,28 @@ def test_xet_et_mesures_sont_limites_au_job_d_agregation():
     assert contenu.count("hf-xet==1.8.0") >= 5
 
 
+def test_logs_analytics_sont_conserves_meme_en_cas_d_annulation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    aggreger = yaml.safe_load(contenu)["jobs"]["aggreger"]
+    indicateurs = next(
+        etape for etape in aggreger["steps"] if etape.get("name") == "1/4 Indicateurs"
+    )
+    sauvegarde = next(
+        etape
+        for etape in aggreger["steps"]
+        if etape.get("name") == "1/4b Conserver les logs d'analytics"
+    )
+
+    # L'archive du job a déjà été perdue après annulation : la sortie console
+    # doit être capturée sur disque puis publiée en artefact inconditionnel.
+    assert indicateurs["timeout-minutes"] == 45
+    assert 'tee "$RUNNER_TEMP/analytics-logs/analytics-console.log"' in contenu
+    assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'analytics') }}"
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert "analytics-console.log" in sauvegarde["with"]["path"]
+    assert "logs/abrip.log" in sauvegarde["with"]["path"]
+
+
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     workflow = (RACINE / ".github" / "workflows" / "benchmark-sort.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in workflow

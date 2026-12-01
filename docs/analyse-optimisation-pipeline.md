@@ -652,6 +652,22 @@ références RPKI dès leur dernier usage. Les calculs et les sorties ne changen
 pas ; ce changement doit être validé par un run instrumenté et
 `tests/test_analytics_compute.py`.
 
+**Run instrumenté `46616894543` et perte des logs.** Sur la branche
+`fix/aggregation-ooc-budget`, analytics seule pour `2026-11-20` a de nouveau
+échoué : à 630 s le RSS de l'arbre valait 9,97 Go, puis à 660 s `oom_kill`
+passait à 1, le RSS tombait à 0 et `memory.peak` atteignait 15,87 Go avant un
+SIGTERM. Le processus analytics disparaît donc au moment du compteur OOM, mais
+la sous-étape active reste inconnue : après annulation manuelle du job bloqué,
+GitHub a perdu l'archive de ses logs (`log not found`, absent du zip du run).
+`logs/abrip.log`, écrit par la CLI, n'était pas non plus exporté.
+
+**Logs durables.** La sortie console d'analytics est désormais capturée par
+`tee` dans `$RUNNER_TEMP/analytics-logs/analytics-console.log`, et un artefact
+`analytics-logs-<jour>` publie ce fichier avec `logs/abrip.log` sous
+`if: always()`. L'étape analytics est bornée à 45 minutes pour qu'un moniteur
+bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Le prochain run
+devra être jugé sur l'artefact, pas sur l'archive du job.
+
 **Suite et limites.** Rejouer analytics seule sous monitoring corrigé pour
 attribuer le pic à une sous-étape et vérifier que les trames libérées font
 baisser le RSS de fond. Ne pas modifier le budget OOC de 1024 Mo ni augmenter

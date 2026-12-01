@@ -76,7 +76,11 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Ajouter des marqueurs `analytics_step_started` / `analytics_step_finished` dans `compute_all`, avec durée et statut, pour les huit sous-étapes d'analytics.
 - [x] Libérer `churn` et `aspath` après écriture ; calculer `visibility` après `coverage` ; libérer `upstream`, `visibility`, `coverage`, `country` et les références RPKI à leur dernier usage.
 - [x] Ajouter `tests/test_analytics_compute.py` : ordre des sous-étapes, métriques produites, partition écrite et clôture du run. Validation ciblée : `357 passed` ; suite complète : `1 000 passed, 3 skipped`.
-- [ ] Rejouer analytics seule et vérifier que les nouveaux marqueurs attribuent le pic à une sous-étape et que la mémoire de fond baisse.
+- [x] Rejouer analytics seule avec les marqueurs : run [`46616894543`](https://github.com/OrientAbbey/abrip/actions/runs/46616894543). À 630 s, RSS d'arbre 9,97 Go ; à 660 s, `oom_kill=1`, RSS 0 et `memory.peak` 15,87 Go, puis SIGTERM. Le processus analytics disparaît au moment du compteur OOM, mais la sous-étape active reste inconnue.
+- [x] Constater la perte des logs du job d'agrégation après annulation : `gh` renvoie `log not found` et le zip du run ne contient que les jobs de curation. Ne pas dépendre de l'archive GitHub pour un job interrompu.
+- [x] Capturer la sortie console d'analytics dans `$RUNNER_TEMP/analytics-logs/analytics-console.log` et publier `analytics-console.log` + `logs/abrip.log` via `actions/upload-artifact@v4` avec `if: always()`.
+- [x] Borner l'étape analytics à 45 minutes pour qu'un moniteur bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Test : `tests/test_deploiement_cloud.py` (`30 passed`).
+- [ ] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
