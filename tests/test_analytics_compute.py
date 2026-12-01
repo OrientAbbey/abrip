@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import polars as pl
 
-from abrip.analytics.metrics import compute_all
+from abrip.analytics.metrics import compute_all, compute_visibility
 from abrip.models import BGP_ELEMENTS_SCHEMA, RIB_SNAPSHOT_SCHEMA
 
 DAY = date(2026, 8, 24)
@@ -128,3 +128,24 @@ def test_compute_all_journalise_les_sous_etapes_et_produit_les_metriques(tmp_pat
     )
     assert len(fragments) == 1
     assert pl.read_parquet(fragments).height == 1
+
+
+def test_visibility_decoupee_par_heure_reste_equivalente(tmp_path):
+    settings = _settings(tmp_path)
+    full = compute_visibility(settings, DAY, DAY)
+
+    chunks = [
+        compute_visibility(
+            settings,
+            DAY,
+            DAY,
+            ts_from=datetime(2026, 8, 24) + timedelta(hours=hour),
+            ts_to=datetime(2026, 8, 24) + timedelta(hours=hour + 1),
+        )
+        for hour in range(24)
+    ]
+    sliced = pl.concat([chunk for chunk in chunks if not chunk.is_empty()])
+
+    assert sliced.sort(["snapshot_ts", "prefix"]).equals(
+        full.sort(["snapshot_ts", "prefix"])
+    )

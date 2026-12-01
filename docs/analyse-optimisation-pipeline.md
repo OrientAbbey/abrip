@@ -786,6 +786,15 @@ restent inchangés ; `subhour_withdrawal` reste désactivé. `aspath` termine en
 Polars (pic cgroup 15,71 Gio, compteurs OOM nuls) alors que le DataFrame
 `upstream` est encore vivant.
 
-**Correction suivante : calculer `visibility` avant `upstream`.** Ce calcul ne
-dépend pas d'`upstream`; le réordonner réduit le pic simultané sans modifier les
-résultats ni le budget.
+**Run `46764481326` : le réordonnancement ne suffit pas.** `churn` et `aspath`
+terminent, puis `visibility` atteint le seuil Polars pendant son
+`group-by-partition` (pic cgroup 15,69 Gio, compteurs OOM nuls). Le déplacement
+de `visibility` avant `upstream` a bien supprimé leur coexistence, mais le
+group-by de visibilité est encore trop volumineux seul.
+
+**Correction suivante : découper `visibility` par lots horaires.** Chaque lot
+est borné sur `snapshot_ts`, puis écrit dans le même staging rollback-safe. Les
+résultats ne sont pas dupliqués car toutes les agrégations de visibilité sont
+clés par `snapshot_ts`. Pour `country`, le résumé par pays est relu depuis les
+fragments publiés avec une agrégation streaming; le DataFrame détaillé de
+visibilité n'est donc plus conservé en mémoire.

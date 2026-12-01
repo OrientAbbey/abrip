@@ -229,7 +229,13 @@ def compute_churn(
 # F4.2 — visibilité
 # ---------------------------------------------------------------------------
 def compute_visibility(
-    settings: Settings, start: date, end: date, collectors: list[str] | None = None
+    settings: Settings,
+    start: date,
+    end: date,
+    collectors: list[str] | None = None,
+    *,
+    ts_from: datetime | None = None,
+    ts_to: datetime | None = None,
 ) -> pl.DataFrame:
     """Proportion de peers voyant chaque préfixe, ventilée local / extérieur.
 
@@ -244,6 +250,10 @@ def compute_visibility(
         date_to=end.isoformat(),
         collectors=collectors,
     )
+    if ts_from is not None:
+        lazy = lazy.filter(pl.col("snapshot_ts") >= ts_from)
+    if ts_to is not None:
+        lazy = lazy.filter(pl.col("snapshot_ts") < ts_to)
     roles = {c.name: c.role for c in settings.collectors}
 
     peers_per_snapshot = lazy.group_by(["snapshot_ts", "collector"]).agg(
@@ -420,6 +430,8 @@ def compute_country(
     visibility: pl.DataFrame,
     ref_asn: pl.DataFrame,
     coverage: pl.DataFrame | None = None,
+    *,
+    visibility_by_country: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Agrège par pays : dépendance au transit et concentration.
 
@@ -457,7 +469,9 @@ def compute_country(
             transit_dependency_ratio=1 - pl.col("upstream_is_african").mean(),
         )
         .join(
-            _visibility_by_country(visibility, african),
+            visibility_by_country
+            if visibility_by_country is not None
+            else _visibility_by_country(visibility, african),
             on=["country_iso2"],
             how="left",
         )
@@ -480,9 +494,15 @@ def compute_country(
 def _visibility_by_country(visibility: pl.DataFrame, african: pl.DataFrame) -> pl.DataFrame:
     if visibility.is_empty():
         return pl.DataFrame({"country_iso2": [], "avg_visibility": []})
+    return _visibility_by_country_lazy(visibility.lazy(), african).collect(engine="streaming")
+
+
+def _visibility_by_country_lazy(
+    visibility: pl.LazyFrame, african: pl.DataFrame
+) -> pl.LazyFrame:
     return (
         visibility.with_columns(pl.col("origin_asn").cast(pl.UInt32))
-        .join(african, left_on="origin_asn", right_on="asn", how="inner")
+        .join(african.lazy(), left_on="origin_asn", right_on="asn", how="inner")
         .group_by("country_iso2")
         .agg(
             avg_visibility=pl.col("visibility_ratio").mean(),
@@ -697,10 +717,42 @@ def compute_all(
             )
 
         with _chronometrer_sous_etape("visibility"):
-            visibility = compute_visibility(settings, start, end, collectors)
-            written["metric_visibility"] = _persist(
-                settings, catalog, "metric_visibility", visibility, run.run_id
+            ecriture = _EcritureParLots(settings, catalog, "metric_visibility", run.run_id)
+            try:
+                for ts_from, ts_to in _aspath_slices(start, end, "1h"):
+                    ecriture.ajouter(
+                        compute_visibility(
+                            settings,
+                            start,
+                            end,
+                            collectors,
+                            ts_from=ts_from,
+                            ts_to=ts_to,
+                        )
+                    )
+                written["metric_visibility"] = ecriture.fermer()
+            except BaseException:
+                ecriture.annuler()
+                raise
+
+        if ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country(pl.DataFrame(), ref_asn)
+        else:
+            african = ref_asn.filter(pl.col("is_african")).select(
+                pl.col("asn").cast(pl.UInt32), pl.col("country_iso2")
             )
+        if written["metric_visibility"] and not ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country_lazy(
+                read_partitions(
+                    settings.analytics_dir,
+                    "metric_visibility",
+                    date_from=start.isoformat(),
+                    date_to=end.isoformat(),
+                ),
+                african,
+            ).collect(engine="streaming")
+        elif not ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country(pl.DataFrame(), african)
 
         with _chronometrer_sous_etape("upstream"):
             upstream = compute_upstream(settings, start, end, window, collectors)
@@ -709,8 +761,15 @@ def compute_all(
             )
 
         with _chronometrer_sous_etape("country"):
-            country = compute_country(settings, upstream, visibility, ref_asn, coverage)
-            del upstream, visibility, coverage
+            country = compute_country(
+                settings,
+                upstream,
+                pl.DataFrame(),
+                ref_asn,
+                coverage,
+                visibility_by_country=visibility_by_country,
+            )
+            del upstream, visibility_by_country, coverage
             written["metric_country"] = _persist(
                 settings, catalog, "metric_country", country, run.run_id
             )

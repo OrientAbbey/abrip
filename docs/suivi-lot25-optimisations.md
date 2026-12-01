@@ -94,7 +94,8 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Tester le découpage d'état `aspath` par collecteur : run [`46700081866`](https://github.com/OrientAbbey/abrip/actions/runs/46700081866), mais le premier collecteur dépasse encore le seuil.
 - [x] Compter directement les `List[UInt32]` `as_path_dedup` au lieu de construire `path_str` ; le run [`46709554974`](https://github.com/OrientAbbey/abrip/actions/runs/46709554974) montre que cette réduction ne suffit pas : `aspath` atteint encore la garde Polars (pic cgroup 15,72 Gio, compteurs OOM nuls).
 - [x] Découper le group-by `aspath` par lots temporels alignés sur les fenêtres : le run [`46715654330`](https://github.com/OrientAbbey/abrip/actions/runs/46715654330) termine `aspath` en 356,16 s et `upstream` en 111,87 s ; l'échec est ensuite attribué à `visibility` pendant que `upstream` était conservé en mémoire.
-- [ ] Calculer `coverage` et `visibility` avant `upstream`, puis rejouer analytics seule.
+- [x] Calculer `coverage` et `visibility` avant `upstream` : le run [`46764481326`](https://github.com/OrientAbbey/abrip/actions/runs/46764481326) confirme que `visibility` reste trop volumineuse seule (pic cgroup 15,69 Gio, garde-fou Polars, compteurs OOM nuls).
+- [ ] Découper `visibility` par lots horaires et relire uniquement son résumé compact pour `country`, puis rejouer analytics seule.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
