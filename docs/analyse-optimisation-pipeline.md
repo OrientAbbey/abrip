@@ -623,15 +623,39 @@ canceled ». Les ressources aux relevés précédant l'arrêt montrent un pic RS
 d'arbre de 8,71 Go, puis 6,8–7,4 Go ; la mémoire disponible hôte est tombée de
 14,5 Go à 3,75 Go au dernier relevé. Le cgroup était jusque-là mal lu à la
 racine, ce qui explique les compteurs `null` : le correctif lit maintenant le
-chemin courant de `/proc/self/cgroup` et les compteurs de son sous-groupe. Il
-reste à vérifier ces compteurs dans un nouveau run. On ne peut pas conclure à
-un OOM : l'événement observé est une annulation d'Actions, sans diagnostic OOM,
-et la mémoire disponible hôte n'est pas une limite cgroup.
+chemin courant de `/proc/self/cgroup` et les compteurs de son sous-groupe.
 
-**Suite et limites.** Avant d'attribuer la cause du SIGTERM, inspecter les
-événements du runner/Actions et les prochains compteurs cgroup. Rejouer d'abord
-analytics seule sous monitoring corrigé, sans modifier le budget OOC de 1024 Mo
-ni augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
+**Compteurs cgroup corrigés (`46550425508`, commit `4735793`).** Le run du
+2026-12-01 a fourni pour la première fois des compteurs cgroup lisibles. Avant
+analytics, `oom_kill` valait 0. À 01:44:45, après environ 1 021 s, le RSS de
+l'arbre atteignait 15,38 Go, `memory.current` 15,76 Go et
+`memory.peak` 15,88 Go, tandis que la mémoire disponible de l'hôte tombait à
+369 Mo. Au relevé de fin, à 01:44:51, `oom_kill` valait **1** avec un
+`memory.peak` de 16,22 Go ; le moniteur a vu l'enfant sortir avec `-15`.
+Actions a ensuite annoté l'étape « The operation was canceled ».
+
+Cela établit qu'**un processus du cgroup a été tué par l'OOM killer pendant
+analytics**, dans un contexte de pression mémoire extrême. Le compteur ne dit
+pas quel processus a été tué et `-15` est un SIGTERM, pas la preuve que
+l'OOM killer a directement terminé le processus Python. La chaîne exacte qui a
+produit l'annulation reste donc inconnue.
+
+**Attribution du pic.** Les logs précédents ne distinguaient pas les
+sous-étapes : le pic survenait après 990 s, sans savoir quel calcul était en
+cours. `compute_all` émet désormais un événement `analytics_step_started` puis
+`analytics_step_finished` avec `analytics_step`, `analytics_step_status` et
+`duration_s` pour `churn`, `aspath`, `upstream`, `coverage`, `visibility`,
+`country`, `rpki_coverage` et `daily_summaries`. Le même changement libère
+`churn` et `aspath` après leur écriture, calcule `visibility` seulement après
+`coverage`, et libère `upstream`, `visibility`, `coverage`, `country`, puis les
+références RPKI dès leur dernier usage. Les calculs et les sorties ne changent
+pas ; ce changement doit être validé par un run instrumenté et
+`tests/test_analytics_compute.py`.
+
+**Suite et limites.** Rejouer analytics seule sous monitoring corrigé pour
+attribuer le pic à une sous-étape et vérifier que les trames libérées font
+baisser le RSS de fond. Ne pas modifier le budget OOC de 1024 Mo ni augmenter
+`POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
 `POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et
 `POLARS_MAX_BLOCKING_THREAD_COUNT` restent inchangés ; `subhour_withdrawal`
 reste désactivé. Conserver la mesure HF comme résultat provisoire, et comparer

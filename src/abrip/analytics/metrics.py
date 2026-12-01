@@ -7,8 +7,11 @@ millions de lignes pour produire quelques milliers d'agrégats.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+from time import perf_counter
 
 import polars as pl
 
@@ -28,6 +31,42 @@ def _window(value: str) -> str:
     if value not in WINDOW_ALIASES:
         raise ValueError(f"Fenêtre inconnue : {value}. Valeurs acceptées : {list(WINDOW_ALIASES)}")
     return WINDOW_ALIASES[value]
+
+
+@contextmanager
+def _chronometrer_sous_etape(nom: str) -> Iterator[None]:
+    """Encadre un calcul pour attribuer les relevés mémoire du runner.
+
+    Le moniteur externe échantillonne la commande entière toutes les 30 s. Sans
+    bornes explicites, un pic ne peut pas être rattaché à une métrique précise.
+    """
+    debut = perf_counter()
+    log.info(
+        "sous-étape analytics démarrée: %s",
+        nom,
+        extra={"event": "analytics_step_started", "analytics_step": nom},
+    )
+    statut = "ok"
+    try:
+        yield
+    except Exception:
+        statut = "failed"
+        raise
+    finally:
+        duree = perf_counter() - debut
+        journal = log.warning if statut == "failed" else log.info
+        journal(
+            "sous-étape analytics %s: %s (durée=%.2fs)",
+            nom,
+            statut,
+            duree,
+            extra={
+                "event": "analytics_step_finished",
+                "analytics_step": nom,
+                "analytics_step_status": statut,
+                "duration_s": round(duree, 3),
+            },
+        )
 
 
 def _elements(
@@ -466,45 +505,66 @@ def compute_all(
     with RunContext(
         catalog, "analytics.compute", start=str(start), end=str(end), window=window
     ) as run:
-        churn = compute_churn(settings, start, end, window, collectors)
-        for name, frame in churn.items():
-            written[name] = _persist(settings, catalog, name, frame, run.run_id)
+        with _chronometrer_sous_etape("churn"):
+            churn = compute_churn(settings, start, end, window, collectors)
+            written.update(
+                {
+                    name: _persist(settings, catalog, name, frame, run.run_id)
+                    for name, frame in churn.items()
+                }
+            )
+            del churn
 
-        visibility = compute_visibility(settings, start, end, collectors)
-        written["metric_visibility"] = _persist(
-            settings, catalog, "metric_visibility", visibility, run.run_id
-        )
+        with _chronometrer_sous_etape("aspath"):
+            aspath = compute_aspath(settings, start, end, window, collectors)
+            written["metric_aspath"] = _persist(
+                settings, catalog, "metric_aspath", aspath, run.run_id
+            )
+            del aspath
 
-        aspath = compute_aspath(settings, start, end, window, collectors)
-        written["metric_aspath"] = _persist(settings, catalog, "metric_aspath", aspath, run.run_id)
-
-        upstream = compute_upstream(settings, start, end, window, collectors)
-        written["metric_upstream"] = _persist(
-            settings, catalog, "metric_upstream", upstream, run.run_id
-        )
+        with _chronometrer_sous_etape("upstream"):
+            upstream = compute_upstream(settings, start, end, window, collectors)
+            written["metric_upstream"] = _persist(
+                settings, catalog, "metric_upstream", upstream, run.run_id
+            )
 
         ref_asn = _load_reference(settings, "ref_asn")
-        ref_roa = _load_reference(settings, "ref_roa")
 
-        coverage = compute_coverage(settings, start, end, ref_asn, collectors)
-        written["metric_coverage"] = _persist(
-            settings, catalog, "metric_coverage", coverage, run.run_id
-        )
+        with _chronometrer_sous_etape("coverage"):
+            coverage = compute_coverage(settings, start, end, ref_asn, collectors)
+            written["metric_coverage"] = _persist(
+                settings, catalog, "metric_coverage", coverage, run.run_id
+            )
 
-        country = compute_country(settings, upstream, visibility, ref_asn, coverage)
-        written["metric_country"] = _persist(
-            settings, catalog, "metric_country", country, run.run_id
-        )
+        with _chronometrer_sous_etape("visibility"):
+            visibility = compute_visibility(settings, start, end, collectors)
+            written["metric_visibility"] = _persist(
+                settings, catalog, "metric_visibility", visibility, run.run_id
+            )
 
-        rpki_coverage = compute_rpki_coverage(settings, start, end, ref_roa, ref_asn, collectors)
-        written["metric_rpki_coverage"] = _persist(
-            settings, catalog, "metric_rpki_coverage", rpki_coverage, run.run_id
-        )
+        with _chronometrer_sous_etape("country"):
+            country = compute_country(settings, upstream, visibility, ref_asn, coverage)
+            del upstream, visibility, coverage
+            written["metric_country"] = _persist(
+                settings, catalog, "metric_country", country, run.run_id
+            )
+            del country
+
+        with _chronometrer_sous_etape("rpki_coverage"):
+            ref_roa = _load_reference(settings, "ref_roa")
+            rpki_coverage = compute_rpki_coverage(
+                settings, start, end, ref_roa, ref_asn, collectors
+            )
+            written["metric_rpki_coverage"] = _persist(
+                settings, catalog, "metric_rpki_coverage", rpki_coverage, run.run_id
+            )
+            del rpki_coverage, ref_roa, ref_asn
 
         # Tables journalières qui évitent de relire bgp_elements (docs/performances.md).
         from abrip.analytics.daily import compute_daily_summaries
 
-        written.update(compute_daily_summaries(settings, catalog, start, end, run.run_id))
+        with _chronometrer_sous_etape("daily_summaries"):
+            written.update(compute_daily_summaries(settings, catalog, start, end, run.run_id))
 
         run.rows_out = sum(written.values())
 

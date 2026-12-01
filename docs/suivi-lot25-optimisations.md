@@ -13,7 +13,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | Bloquée : run cloud arrêté en code 143 sans cause identifiée ; correction du test CI en cours ; run de référence à refaire |
+| 0 | OOM, instrumentation et run de référence | En cours : `oom_kill=1` observé pendant analytics au run `46550425508` ; sous-étapes instrumentées, correction et run de référence à valider |
 | 1 | Téléchargement HF | En cours : Xet, workers et mesures implémentés et testés localement ; débit et ressources à relever au prochain run |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
@@ -32,9 +32,9 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
 - [x] Pousser la branche et créer la PR unique du lot #69.
 - [x] Faire passer la CI de la PR (Python, frontend, parcours navigateur, image et parseurs : succès).
-- [ ] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Ce code seul ne permet pas d'attribuer la cause ; budget non confirmé.
+- [ ] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Le run [`46550425508`](https://github.com/OrientAbbey/abrip/actions/runs/46550425508), avec le correctif cgroup, a ensuite établi un `oom_kill=1` pendant analytics : le RSS a atteint 15,38 Go et `memory.peak` 16,22 Go, avant une sortie `-15` et l'annulation Actions. La pression mémoire est donc prouvée ; le processus exact et la chaîne d'annulation restent inconnus, et le correctif n'est pas validé.
 
-**Note :** le patch est dans le commit `e8f43c5` sur la branche indiquée ci-dessus. La validation locale ne remplace pas la confirmation cloud.
+**Note :** le patch est dans le commit `e8f43c5` sur la branche indiquée ci-dessus, puis complété par l'instrumentation des sous-étapes. La validation locale ne remplace pas la confirmation cloud.
 
 ### 0.2 Audit de faisabilité (sans changement de code)
 
@@ -52,12 +52,12 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 ### 0.3 Ajouter des mesures lisibles au workflow
 
 - [x] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation. `telecharger_agregation.py` émet `hf_download_finished` avec durée et octets ; run `46543581481` : 133,851 s, 10 181 447 455 octets au total, 10 180 173 774 sous `curated/**`.
-- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. Les compteurs sont journalisés, mais l'instrumentation cgroup était incomplète : l'accès à la racine ne lisait pas le sous-groupe du job ; correctif ajouté, en attente de validation cloud.
+- [x] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. Les compteurs cgroup sont désormais lus dans le sous-groupe réel du job : le run `46550425508` fournit `memory.current`, `memory.peak` et `memory.events`, avec `oom_kill` passant de 0 à 1 pendant analytics.
 - [x] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run. Chaque étape est encadrée par `command_started` / `command_finished` ; analytics a été annulée à 924,9 s par Actions.
 - [x] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF. Aucun fichier n'est écrit dans `ABRIP_DATA_DIR` par le moniteur ; les sorties sont des lignes JSON sur la sortie standard.
-- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux : `40 passed, 1 skipped` ; CI PR verte. Correctif cgroup du sous-groupe ajouté après run, validation Linux attendue.
+- [x] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux : `40 passed, 1 skipped` ; CI PR verte. Le run Linux `46550425508` valide la lecture des compteurs cgroup du sous-groupe.
 
-**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans motif d'arrêt explicite. Le run instrumenté `46543581481` a ensuite réussi le téléchargement en 133,9 s (4 234 fichiers, 10,18 Go curated, `max_workers=16`), mais Actions a annulé analytics au bout de 15 min 24 s. Le RSS de l'arbre a atteint 8,71 Go et la mémoire disponible hôte est descendue à 3,75 Go ; ce n'est pas une preuve d'OOM. Le premier relevé cgroup était invalide car il lisait la racine plutôt que le sous-groupe du job ; correctif apporté pour le prochain essai. Ne pas augmenter le budget OOC ni `POLARS_MAX_BLOCKING_THREAD_COUNT` sans nouveau diagnostic.
+**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans motif d'arrêt explicite. Le run instrumenté `46543581481` a ensuite réussi le téléchargement en 133,9 s (4 234 fichiers, 10,18 Go curated, `max_workers=16`), mais Actions a annulé analytics au bout de 15 min 24 s. Le premier relevé cgroup était invalide car il lisait la racine plutôt que le sous-groupe du job. Le run `46550425508`, avec ce correctif, a fourni des compteurs valides et montré `oom_kill=1` pendant analytics, avec un `memory.peak` de 16,22 Go. Le processus tué n'est pas identifié et `-15` n'est pas la preuve d'un OOM direct du processus Python. Ne pas augmenter le budget OOC ni `POLARS_MAX_BLOCKING_THREAD_COUNT` sans nouveau diagnostic.
 
 ### 0.4 Run de référence après correctif
 
@@ -68,6 +68,16 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [ ] Enregistrer les durées, octets téléchargés, pic/disponibilité disque et résultat dans ce document et dans `docs/analyse-optimisation-pipeline.md`.
 
 **Critère de sortie :** run complet vert, sans OOM, sous la limite de six heures, sorties et historique vérifiés. Ne pas tirer de conclusion de performance à partir d'un run qui a échoué ou d'un téléchargement non mesuré.
+
+### 0.5 Attribuer et réduire le pic mémoire d'analytics
+
+- [x] Établir la pression mémoire avec des compteurs cgroup corrigés : run `46550425508`, `oom_kill` de 0 à 1, `memory.peak` 16,22 Go, RSS d'arbre 15,38 Go, mémoire hôte disponible 369 Mo au relevé précédent.
+- [x] Ne pas conclure que le processus Python a été directement tué par l'OOM killer : le compteur ne nomme pas le processus, et la sortie observée est `-15` (SIGTERM).
+- [x] Ajouter des marqueurs `analytics_step_started` / `analytics_step_finished` dans `compute_all`, avec durée et statut, pour les huit sous-étapes d'analytics.
+- [x] Libérer `churn` et `aspath` après écriture ; calculer `visibility` après `coverage` ; libérer `upstream`, `visibility`, `coverage`, `country` et les références RPKI à leur dernier usage.
+- [x] Ajouter `tests/test_analytics_compute.py` : ordre des sous-étapes, métriques produites, partition écrite et clôture du run. Validation ciblée : `357 passed` ; suite complète : `1 000 passed, 3 skipped`.
+- [ ] Rejouer analytics seule et vérifier que les nouveaux marqueurs attribuent le pic à une sous-étape et que la mémoire de fond baisse.
+- [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
 
