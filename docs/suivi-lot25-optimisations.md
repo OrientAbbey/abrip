@@ -84,7 +84,9 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Faire arrêter Polars avant le noyau : `POLARS_OOMKILL_THRESHOLD_FRACTION=0.6` et `POLARS_OOC_LOG_METRICS=1` sur le job `aggreger`. Mécanisme 2.1+ vérifié localement sur Polars 2.2.0 (message `polars: memory usage exceeded ... aborting`). Tests : `tests/test_deploiement_cloud.py` (`30 passed`).
 - [x] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape. Run [`46643837889`](https://github.com/OrientAbbey/abrip/actions/runs/46643837889) : le runner survit, l'artefact est publié, et le seul marqueur est `sous-étape analytics démarrée: churn` sans `finished`. `metric_churn_prefix` n'a jamais terminé (640 s, 368 162 spills, SIGABRT sur le seuil Polars).
 - [x] Découper `compute_churn` par collecteur : la clé contient déjà `collector`, les lignes sont identiques et l'état du group-by est divisé par cinq. Tests : `test_churn_decoupe_par_collecteur_equivaut_au_passage_unique` et `test_churn_equivaut_group_by_dynamic`.
-- [ ] Rejouer analytics seule après ce découpage et vérifier `churn` termine sans atteindre le seuil.
+- [x] Run [`46649665692`](https://github.com/OrientAbbey/abrip/actions/runs/46649665692) : 7 agrégats aboutissent, puis abandon à 480 s. Chaque agrégat tient seul (137 791 spills au lieu de 368 162) mais les trames s'accumulent jusqu'au seuil.
+- [x] Écrire `churn` au fil de l'eau (`_EcritureParLots`) : un fragment par collecteur, trame libérée aussitôt ; `_by_day` rend la trame sans copie quand elle ne couvre qu'une journée ; les collecteurs sont lus dans les répertoires `collector=`.
+- [ ] Rejouer analytics seule après écriture au fil de l'eau et vérifier que `churn` achève les cinq collecteurs.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation

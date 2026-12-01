@@ -179,6 +179,38 @@ def iter_partition_dates(root: Path, table: str) -> Iterator[str]:
         yield date_dir.name.split("=", 1)[1]
 
 
+def list_partition_collectors(
+    root: Path, table: str, *, date_from: str | None = None, date_to: str | None = None
+) -> list[str] | None:
+    """Collecteurs déduits des répertoires ``collector=``, sans lire les fichiers.
+
+    Une journée d'``bgp_elements`` compte plusieurs milliers de fichiers : lire la
+    colonne ``collector`` de chacun pour n'en extraire qu'une poignée de noms
+    coûte plusieurs minutes et plusieurs gigaoctets de décodage. Les noms de
+    répertoires donnent la même information.
+
+    Retourne ``None`` quand le partitionnement par collecteur n'existe pas : il
+    faut alors retomber sur la lecture de la colonne, comme avant.
+    """
+    base = root / table
+    if not base.exists():
+        return None
+    noms: set[str] = set()
+    for date_dir in sorted(base.glob("date=*")):
+        day = date_dir.name.split("=", 1)[1]
+        if date_from and day < date_from:
+            continue
+        if date_to and day > date_to:
+            continue
+        sous_dossiers = list(date_dir.glob("collector=*"))
+        if not sous_dossiers:
+            return None
+        noms.update(dossier.name.split("=", 1)[1] for dossier in sous_dossiers)
+    # Aucun collecteur retenu : laisser l'appelant produire l'erreur explicite
+    # « aucune partition pour le filtre demandé » plutôt qu'une métrique vide.
+    return sorted(noms) if noms else None
+
+
 def drop_partition(root: Path, table: str, date: str, collector: str | None = None) -> None:
     path = partition_path(root, table, date=date, collector=collector)
     if path.exists():

@@ -20,7 +20,11 @@ from abrip.logging_conf import get_logger
 from abrip.models import METRIC_COVERAGE_SCHEMA, METRIC_RPKI_COVERAGE_SCHEMA
 from abrip.reference.rpki import RpkiValidator
 from abrip.storage.catalog import Catalog, RunContext
-from abrip.storage.parquet import read_partitions, write_frame
+from abrip.storage.parquet import (
+    list_partition_collectors,
+    read_partitions,
+    write_frame,
+)
 
 log = get_logger(__name__)
 
@@ -91,24 +95,101 @@ def _collecteurs_avec_donnees(
 
     Sert à découper les agrégats dont la clé contient déjà ``collector`` : le
     résultat est identique, mais l'état du moteur est borné à un collecteur.
-    Les noms sont lus dans les partitions plutôt que dans la configuration pour
-    ne jamais inventer un collecteur absent ni en oublier un présent.
+    Les noms viennent des répertoires de partition, ce qui évite de décoder la
+    colonne ``collector`` de plusieurs milliers de fichiers. Si le
+    partitionnement par collecteur n'existe pas, on retombe sur la lecture de
+    la colonne pour ne jamais inventer ni oublier un collecteur.
     """
-    presents = (
-        read_partitions(
-            settings.curated_dir,
-            "bgp_elements",
-            date_from=start.isoformat(),
-            date_to=end.isoformat(),
-        )
-        .select("collector")
-        .unique()
-        .collect(engine="streaming")
-        .get_column("collector")
-        .to_list()
+    presents = list_partition_collectors(
+        settings.curated_dir,
+        "bgp_elements",
+        date_from=start.isoformat(),
+        date_to=end.isoformat(),
     )
+    if presents is None:
+        presents = (
+            read_partitions(
+                settings.curated_dir,
+                "bgp_elements",
+                date_from=start.isoformat(),
+                date_to=end.isoformat(),
+            )
+            .select("collector")
+            .unique()
+            .collect(engine="streaming")
+            .get_column("collector")
+            .to_list()
+        )
     wanted = set(collectors) if collectors else None
     return sorted(name for name in presents if wanted is None or name in wanted)
+
+
+def _churn_par_collecteur(
+    settings: Settings,
+    start: date,
+    end: date,
+    window: str,
+    collectors: list[str] | None,
+) -> Iterator[tuple[str, pl.DataFrame]]:
+    """Produit les deux tables de churn collecteur par collecteur.
+
+    Le découpage temporel se fait par ``dt.truncate`` puis ``group_by`` plutôt
+    que par ``sort`` puis ``group_by_dynamic`` : l'ancrage est le même (fenêtres
+    alignées sur l'époque, donc sur l'heure/minuit UTC), mais on évite le tri
+    préalable obligatoire de ``group_by_dynamic`` et son moteur de fenêtres.
+    Sur une journée de 60 M de lignes, c'est un facteur mesuré d'environ 6x.
+
+    La clé de regroupement contient déjà ``collector`` : chaque collecteur est
+    agrégé séparément. Les lignes sont identiques, mais l'état du group-by
+    (deux ``n_unique`` par groupe) reste borné à un collecteur. Sans ce
+    découpage, une journée à cinq collecteurs dépasse le seuil mémoire de
+    Polars et le group-by passe son temps à spiller — 368 162 spills mesurés
+    sur le run 46643837889 avant l'abandon.
+
+    Les tables sont livrées une par une pour que l'appelant puisse les écrire et
+    les libérer aussitôt : sur le run 46649665692, les accumuler jusqu'au
+    dernier collecteur suffisait à franchir le seuil mémoire, alors que chaque
+    agrégat pris isolément aboutissait.
+    """
+    every = _window(window)
+
+    for collecteur in _collecteurs_avec_donnees(settings, start, end, collectors):
+        log.info(
+            "churn: collecteur %s",
+            collecteur,
+            extra={"event": "analytics_churn_collector", "collector": collecteur},
+        )
+        lazy = (
+            _elements(settings, start, end, [collecteur])
+            .filter(pl.col("elem_type") != "R")
+            .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
+        )
+        yield (
+            "metric_churn_prefix",
+            lazy.group_by(["collector", "prefix", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_peers=pl.col("peer_asn").n_unique(),
+                distinct_origins=pl.col("origin_asn").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window"))
+            .collect(engine="streaming"),
+        )
+        yield (
+            "metric_churn_asn",
+            lazy.filter(pl.col("origin_asn").is_not_null())
+            .group_by(["collector", "origin_asn", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_prefixes=pl.col("prefix").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window"))
+            .collect(engine="streaming"),
+        )
 
 
 def compute_churn(
@@ -120,58 +201,17 @@ def compute_churn(
 ) -> dict[str, pl.DataFrame]:
     """Annonces, retraits et total par fenêtre, déclinés par préfixe et par AS d'origine.
 
-    Le découpage temporel se fait par ``dt.truncate`` puis ``group_by`` plutôt
-    que par ``sort`` puis ``group_by_dynamic`` : l'ancrage est le même (fenêtres
-    alignées sur l'époque, donc sur l'heure/minuit UTC), mais on évite le tri
-    préalable obligatoire de ``group_by_dynamic`` et son moteur de fenêtres.
-    Sur une journée de 60 M de lignes, c'est un facteur mesuré d'environ 6x.
-
-    La clé de regroupement contient déjà ``collector`` : chaque collecteur est
-    agrégé séparément puis concaténé. Les lignes sont identiques, mais l'état du
-    group-by (deux ``n_unique`` par groupe) reste borné à un collecteur. Sans ce
-    découpage, une journée à cinq collecteurs dépasse le seuil mémoire de
-    Polars et le group-by passe son temps à spiller — 368 162 spills mesurés
-    sur le run 46643837889 avant l'abandon.
+    Version en mémoire, pratique pour les petits volumes (tests, journées de
+    démonstration). La chaîne de production utilise ``_churn_par_collecteur``
+    pour écrire chaque table dès qu'elle est calculée.
     """
-    every = _window(window)
-    prefixes: list[pl.DataFrame] = []
-    asns: list[pl.DataFrame] = []
-
-    for collecteur in _collecteurs_avec_donnees(settings, start, end, collectors):
-        lazy = (
-            _elements(settings, start, end, [collecteur])
-            .filter(pl.col("elem_type") != "R")
-            .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
-        )
-        prefixes.append(
-            lazy.group_by(["collector", "prefix", "window_start"])
-            .agg(
-                announcements=(pl.col("elem_type") == "A").sum(),
-                withdrawals=(pl.col("elem_type") == "W").sum(),
-                updates_total=pl.len(),
-                distinct_peers=pl.col("peer_asn").n_unique(),
-                distinct_origins=pl.col("origin_asn").n_unique(),
-            )
-            .with_columns(pl.lit(window).alias("window"))
-            .collect(engine="streaming")
-        )
-        asns.append(
-            lazy.filter(pl.col("origin_asn").is_not_null())
-            .group_by(["collector", "origin_asn", "window_start"])
-            .agg(
-                announcements=(pl.col("elem_type") == "A").sum(),
-                withdrawals=(pl.col("elem_type") == "W").sum(),
-                updates_total=pl.len(),
-                distinct_prefixes=pl.col("prefix").n_unique(),
-            )
-            .with_columns(pl.lit(window).alias("window"))
-            .collect(engine="streaming")
-        )
-
-    return {
-        "metric_churn_prefix": pl.concat(prefixes) if prefixes else pl.DataFrame(),
-        "metric_churn_asn": pl.concat(asns) if asns else pl.DataFrame(),
+    lots: dict[str, list[pl.DataFrame]] = {
+        "metric_churn_prefix": [],
+        "metric_churn_asn": [],
     }
+    for nom, frame in _churn_par_collecteur(settings, start, end, window, collectors):
+        lots[nom].append(frame)
+    return {nom: pl.concat(frames) if frames else pl.DataFrame() for nom, frames in lots.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -546,14 +586,18 @@ def compute_all(
         catalog, "analytics.compute", start=str(start), end=str(end), window=window
     ) as run:
         with _chronometrer_sous_etape("churn"):
-            churn = compute_churn(settings, start, end, window, collectors)
-            written.update(
-                {
-                    name: _persist(settings, catalog, name, frame, run.run_id)
-                    for name, frame in churn.items()
-                }
-            )
-            del churn
+            # Écriture au fil de l'eau : concaténer les cinq collecteurs avant
+            # persistance dépassait le seuil mémoire de Polars.
+            ecritures = {
+                name: _EcritureParLots(settings, catalog, name, run.run_id)
+                for name in ("metric_churn_prefix", "metric_churn_asn")
+            }
+            for name, frame in _churn_par_collecteur(settings, start, end, window, collectors):
+                ecritures[name].ajouter(frame)
+                del frame
+            for name, ecriture in ecritures.items():
+                written[name] = ecriture.fermer()
+            del ecritures
 
         with _chronometrer_sous_etape("aspath"):
             aspath = compute_aspath(settings, start, end, window, collectors)
@@ -612,6 +656,14 @@ def compute_all(
     return written
 
 
+def _timestamp_column(name: str, frame: pl.DataFrame) -> str:
+    if "window_start" in frame.columns:
+        return "window_start"
+    if "snapshot_ts" in frame.columns:
+        return "snapshot_ts"
+    raise ValueError(f"Métrique {name} sans colonne temporelle : partitionnement impossible.")
+
+
 def _persist(
     settings: Settings, catalog: Catalog, name: str, frame: pl.DataFrame, run_id: str
 ) -> int:
@@ -620,22 +672,8 @@ def _persist(
         return 0
 
     target = settings.analytics_dir / name
-    if "window_start" in frame.columns:
-        timestamp = "window_start"
-    elif "snapshot_ts" in frame.columns:
-        timestamp = "snapshot_ts"
-    else:
-        raise ValueError(f"Métrique {name} sans colonne temporelle : partitionnement impossible.")
-
-    # Migration transparente des anciennes tables plates. On écrit d'abord les
-    # partitions, puis supprime les fichiers historiques seulement si tout a réussi.
-    legacy_files = sorted(target.glob("*.parquet")) if target.exists() else []
-    if legacy_files:
-        legacy = pl.read_parquet(legacy_files)
-        for day, partition in _by_day(legacy, timestamp):
-            _write_metric_partition(target, name, day, partition, catalog, run_id)
-        for path in legacy_files:
-            path.unlink()
+    timestamp = _timestamp_column(name, frame)
+    _migrer_partitions_plates(target, name, catalog, run_id)
 
     rows_written = 0
     for day, partition in _by_day(frame, timestamp):
@@ -644,10 +682,88 @@ def _persist(
     return rows_written
 
 
+def _migrer_partitions_plates(target: Path, name: str, catalog: Catalog, run_id: str) -> None:
+    legacy_files = sorted(target.glob("*.parquet")) if target.exists() else []
+    if not legacy_files:
+        return
+    legacy = pl.read_parquet(legacy_files)
+    timestamp = _timestamp_column(name, legacy)
+    for day, partition in _by_day(legacy, timestamp):
+        _write_metric_partition(target, name, day, partition, catalog, run_id)
+    for path in legacy_files:
+        path.unlink()
+
+
+class _EcritureParLots:
+    """Écrit une métrique volume par volume, sans jamais concaténer les volumes.
+
+    ``metric_churn_prefix`` pèse plusieurs gigaoctets sur une journée à cinq
+    collecteurs. Les accumuler puis les recopier dans ``_by_day`` faisait
+    franchir le seuil mémoire de Polars au quatrième collecteur (run
+    46649665692), alors que chaque agrégat pris isolément aboutissait. Chaque
+    lot est donc écrit dans son propre fragment dès qu'il est calculé.
+    """
+
+    def __init__(self, settings: Settings, catalog: Catalog, name: str, run_id: str) -> None:
+        self._root = settings.analytics_dir / name
+        self._name = name
+        self._catalog = catalog
+        self._run_id = run_id
+        self._timestamp: str | None = None
+        self._fragment = 0
+        self._rows: dict[str, int] = {}
+        _migrer_partitions_plates(self._root, name, catalog, run_id)
+
+    def ajouter(self, frame: pl.DataFrame | None) -> None:
+        if frame is None or frame.is_empty():
+            return
+        if self._timestamp is None:
+            self._timestamp = _timestamp_column(self._name, frame)
+        for day, partition in _by_day(frame, self._timestamp):
+            target = self._root / f"date={day}"
+            if day not in self._rows:
+                # Même garantie d'idempotence que ``write_frame(replace=True)`` :
+                # les fragments d'un calcul précédent ne s'ajoutent pas aux nôtres.
+                for stale in target.glob("part-*.parquet"):
+                    stale.unlink()
+                self._rows[day] = 0
+            write_frame(
+                partition,
+                target,
+                filename=f"part-{self._fragment:05d}.parquet",
+                replace=False,
+            )
+            self._fragment += 1
+            self._rows[day] += partition.height
+
+    def fermer(self) -> int:
+        for day, rows in self._rows.items():
+            _register_metric_partition(
+                self._root, self._name, day, rows, self._catalog, self._run_id
+            )
+        return sum(self._rows.values())
+
+
 def _by_day(frame: pl.DataFrame, timestamp: str) -> list[tuple[str, pl.DataFrame]]:
-    """Regroupe une métrique temporelle par date UTC, sans garder la colonne auxiliaire."""
+    """Regroupe une métrique temporelle par date UTC, sans garder la colonne auxiliaire.
+
+    Cas courant (une seule journée, aucune valeur nulle) : la trame est rendue
+    telle quelle. L'ancien chemin la recopiait deux fois — ``with_columns`` puis
+    ``partition_by`` — ce qui doublait le pic mémoire juste au moment d'écrire
+    une métrique volumineuse.
+    """
     if frame.is_empty():
         return []
+    colonne = frame.get_column(timestamp)
+    minimum = colonne.min()
+    maximum = colonne.max()
+    if (
+        minimum is not None
+        and maximum is not None
+        and colonne.null_count() == 0
+        and str(minimum)[:10] == str(maximum)[:10]
+    ):
+        return [(str(minimum)[:10], frame)]
     grouped = frame.filter(pl.col(timestamp).is_not_null()).with_columns(
         pl.col(timestamp).dt.date().cast(pl.String).alias("_day")
     )
@@ -663,8 +779,15 @@ def _write_metric_partition(
 ) -> None:
     target = root / f"date={day}"
     write_frame(frame, target)
+    _register_metric_partition(root, name, day, frame.height, catalog, run_id)
+
+
+def _register_metric_partition(
+    root: Path, name: str, day: str, rows: int, catalog: Catalog, run_id: str
+) -> None:
+    target = root / f"date={day}"
     size = sum(path.stat().st_size for path in target.glob("*.parquet"))
-    catalog.register_partition(name, str(target), frame.height, size, run_id)
+    catalog.register_partition(name, str(target), rows, size, run_id)
 
 
 def _load_reference(settings: Settings, name: str) -> pl.DataFrame:

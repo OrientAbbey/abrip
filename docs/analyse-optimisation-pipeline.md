@@ -718,10 +718,42 @@ jamais inventer un collecteur absent ni en oublier un présent ; un
 compare le résultat découpé à la référence `group_by_dynamic` en passage
 unique, et `test_churn_equivaut_group_by_dynamic` reste vert.
 
-**Suite et limites.** Rejouer analytics seule sous monitoring corrigé pour
-attribuer le pic à une sous-étape et vérifier que les trames libérées font
-baisser le RSS de fond. Ne pas modifier le budget OOC de 1024 Mo ni augmenter
-`POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
+**Run `46649665692` : le découpage seul ne suffit pas.** Le garde-fou a de
+nouveau laissé le runner en vie et l'artefact a été publié, mais `churn` n'a
+toujours pas terminé : 7 agrégats complets (3,5 collecteurs) puis
+`polars: memory usage exceeded` à 480 s. Le détail est instructif — chaque
+agrégat pris isolément aboutit (premier collecteur : 137 791 spills au lieu de
+368 162 pour le passage unique), et le RSS se stabilise à 10,3-10,4 Go pendant
+que les agrégats s'enchaînent. Le compteur d'allocations de Polars, lui, monte
+à chaque agrégat : ce n'est pas un pic de calcul, c'est l'accumulation des
+trames de résultat. `compute_churn` concaténait les cinq collecteurs, puis
+`_persist` recopiait la trame entière deux fois (`with_columns` puis
+`partition_by`) avant d'écrire.
+
+**Écriture au fil de l'eau.** `_churn_par_collecteur` livre désormais une table
+par collecteur, et `_EcritureParLots` l'écrit dans son propre fragment
+(`part-00000.parquet`, `part-00001.parquet`, …) puis la libère : le pic devient
+un agrégat plus son fragment, au lieu de cinq agrégats plus cinq trames. Le
+remplacement des fragments d'un calcul précédent est conservé (suppression au
+premier lot d'une journée), et le catalogue enregistre les lignes cumulées de
+la partition. `_by_day` rend la trame telle quelle quand elle ne couvre qu'une
+journée sans valeur nulle — c'est le cas de tous les calculs incrémentaux — au
+lieu de la recopier. `_collecteurs_avec_donnees` lit enfin les noms de
+répertoires `collector=` au lieu de décoder la colonne `collector` de 4 234
+fichiers, ce qui supprimait plusieurs minutes d'entrée en matière.
+
+Tests ajoutés : `test_by_day_ne_recopie_pas_une_journee_unique`,
+`test_by_day_decoupe_toujours_plusieurs_journees`,
+`test_ecriture_par_lots_conserve_tous_les_fragments`,
+`test_ecriture_par_lots_remplace_les_fragments_d_un_run_precedent`,
+`test_ecriture_par_lots_enregistre_les_lignes_cumulees`,
+`test_collecteurs_lus_dans_les_repertoires_sans_decoder_les_fichiers`.
+
+**Suite et limites.** Rejouer analytics seule pour vérifier que `churn` achève
+les cinq collecteurs, puis que les sous-étapes suivantes s'enchaînent. Un
+marqueur `churn: collecteur <nom>` est maintenant écrit avant chaque agrégat :
+un nouvel abandon nommera le collecteur fautif. Ne pas modifier le budget OOC de
+1024 Mo ni augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
 `POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et
 `POLARS_MAX_BLOCKING_THREAD_COUNT` restent inchangés ; `subhour_withdrawal`
 reste désactivé. Conserver la mesure HF comme résultat provisoire, et comparer
