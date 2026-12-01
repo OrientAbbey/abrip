@@ -14,7 +14,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | Phase | Sujet | État |
 |---|---|---|
 | 0 | OOM, instrumentation et run de référence | Bloquée : run cloud arrêté en code 143 sans cause identifiée ; correction du test CI en cours ; run de référence à refaire |
-| 1 | Téléchargement HF | À faire après confirmation du correctif OOM |
+| 1 | Téléchargement HF | En cours : Xet, workers et mesures implémentés et testés localement ; débit et ressources à relever au prochain run |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
 | 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
@@ -51,11 +51,13 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 
 ### 0.3 Ajouter des mesures lisibles au workflow
 
-- [ ] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation.
-- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes.
-- [ ] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run.
-- [ ] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF.
-- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions.
+- [ ] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation. **Implémenté** : `telecharger_agregation.py` émet `hf_download_finished` avec `duration_seconds`, `downloaded_bytes`, `downloaded_curated_bytes` et `curated_bytes` ; chiffres du prochain run à relever.
+- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. **Implémenté** : `monitorer_ressources.py` journalise `host_memory`, `cgroup_memory` (v2 ou v1) et `disk` à chaque relevé.
+- [ ] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run. **Implémenté** : chaque étape est encadrée par les événements `command_started` / `command_finished` du moniteur ; vérification cloud en attente.
+- [x] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF. Aucun fichier n'est écrit dans `ABRIP_DATA_DIR` par le moniteur ; les sorties sont des lignes JSON sur la sortie standard.
+- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux ajoutés (`tests/test_monitorer_ressources.py`, `tests/test_telecharger_agregation.py`) ; exécution Linux à confirmer par la CI et le prochain run.
+
+**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans annotation d'OOM, d'annulation ou de timeout ; la limite du job est de 360 min. Pour le prochain essai, `scripts/deploy/monitorer_ressources.py` encadre le téléchargement et chaque phase lourde et journalise toutes les 15 à 30 s le RSS de l'arbre de processus, la mémoire de l'hôte, les compteurs cgroup (dont `oom`/`high`/`max`), les limites et l'espace disque. Un SIGTERM reçu par le moniteur est journalisé puis transmis au groupe de processus. Ces relevés ne prouvent pas encore la cause du 143 : ils doivent être lus avant toute conclusion.
 
 ### 0.4 Run de référence après correctif
 
@@ -73,19 +75,19 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 1.1 Vérifier puis activer le transport HF accéléré
 
-- [ ] Vérifier la compatibilité avec les versions épinglées de `huggingface_hub`, le mécanisme de transfert actuellement supporté et le runner CI ; ne pas supposer qu'une ancienne extension native est encore recommandée.
-- [ ] Si compatible, activer le transport accéléré de façon limitée au job `aggreger` et aux commandes de téléchargement nécessaires.
-- [ ] Prévoir un repli vers le client HF standard si l'extension n'est pas disponible ou échoue.
-- [ ] Ajouter un test/configuration vérifiant que l'option est limitée au bon job et ne modifie pas l'ingestion/curation.
-- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat.
+- [x] Vérifier la compatibilité avec les versions épinglées de `huggingface_hub`, le mécanisme de transfert actuellement supporté et le runner CI ; ne pas supposer qu'une ancienne extension native est encore recommandée. Versions retenues : `huggingface_hub==2.5.0` et `hf-xet==1.8.0`. `hf_transfer` est déprécié ; `HF_XET_HIGH_PERFORMANCE=1` est le levier documenté.
+- [x] Si compatible, activer le transport accéléré de façon limitée au job `aggreger` et aux commandes de téléchargement nécessaires. La variable est portée par l'étape « 0/4 Télécharger », pas par l'environnement global du job : l'ingestion et la curation ne la reçoivent pas.
+- [x] Prévoir un repli vers le client HF standard si l'extension n'est pas disponible ou échoue. Le script n'importe pas `hf_xet` directement : `huggingface_hub` utilise Xet lorsqu'il est présent et retombe sur son client standard sinon, conformément à sa documentation.
+- [x] Ajouter un test/configuration vérifiant que l'option est limitée au bon job et ne modifie pas l'ingestion/curation. `tests/test_deploiement_cloud.py` contrôle l'emplacement de `HF_XET_HIGH_PERFORMANCE`, les versions épinglées et l'absence de `HF_HUB_ENABLE_HF_TRANSFER`.
+- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat. Mesure instrumentée, chiffres à relever au prochain run.
 
 ### 1.2 Augmenter le parallélisme de téléchargement
 
-- [ ] Ajouter un paramètre `--max-workers` à `scripts/deploy/telecharger_agregation.py`, valeur initiale proposée : `16`.
-- [ ] Transmettre explicitement la valeur à `snapshot_download`.
-- [ ] Appliquer le même contrôle de concurrence au téléchargement distant de `stable_pairs` dans `scripts/deploy/run_pipeline.py`, si ce chemin utilise le même client et si la mesure le justifie.
-- [ ] Tester que le nombre de workers et les motifs HF demandés sont transmis correctement.
-- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît.
+- [x] Ajouter un paramètre `--max-workers` à `scripts/deploy/telecharger_agregation.py`, valeur initiale proposée : `16`. Valeur par défaut 16, surchargeable par `ABRIP_HF_DOWNLOAD_WORKERS`, bornée à 1–64.
+- [x] Transmettre explicitement la valeur à `snapshot_download`.
+- [ ] Appliquer le même contrôle de concurrence au téléchargement distant de `stable_pairs` dans `scripts/deploy/run_pipeline.py`, si ce chemin utilise le même client et si la mesure le justifie. Non modifié : ce petit téléchargement n'a pas encore été mesuré.
+- [x] Tester que le nombre de workers et les motifs HF demandés sont transmis correctement. `tests/test_telecharger_agregation.py` vérifie `max_workers`, les motifs, les bornes et les compteurs d'octets.
+- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît. Le run `46533146888` sert de référence de durée (7 min 52 s, 4 234 fichiers) mais sans octets ni réglage de workers ; le prochain run fournira la comparaison.
 
 ### 1.3 Comparaison avant/après
 

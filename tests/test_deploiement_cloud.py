@@ -129,6 +129,25 @@ def test_chaque_phase_est_une_etape_visible():
         assert f"--stage {phase}" in pipeline, phase
 
 
+def test_xet_et_mesures_sont_limites_au_job_d_agregation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(contenu)
+    aggreger = valeur["jobs"]["aggreger"]
+    telechargement = next(
+        etape for etape in aggreger["steps"] if etape.get("name", "").startswith("0/4")
+    )
+
+    assert telechargement["env"]["HF_XET_HIGH_PERFORMANCE"] == "1"
+    assert "HF_XET_HIGH_PERFORMANCE" not in aggreger["env"]
+    assert aggreger["env"]["ABRIP_HF_DOWNLOAD_WORKERS"] == "16"
+    assert "HF_HUB_ENABLE_HF_TRANSFER" not in contenu
+    assert "--with hf_transfer" not in contenu
+    for phase in ("analytics", "detect", "precompute", "publish"):
+        assert f"--phase {phase}" in contenu, phase
+    assert contenu.count("huggingface_hub==2.5.0") >= 5
+    assert contenu.count("hf-xet==1.8.0") >= 5
+
+
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     workflow = (RACINE / ".github" / "workflows" / "benchmark-sort.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in workflow

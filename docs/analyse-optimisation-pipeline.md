@@ -555,3 +555,61 @@ ni motif d'annulation ni diagnostic OOM ; contrairement au code 137 du run préc
 143 seul ne prouve donc pas une pression mémoire. Le correctif OOC et le run de
 référence restent non confirmés ; examiner les limites ou événements runner et
 instrumenter mémoire/durée avant un nouvel essai complet.
+
+## 17. Lot 25 — instrumentation du run et téléchargement HF (préparation)
+
+Le code 143 du run `46533146888` reste inexpliqué : le job n'a pas atteint son
+timeout de 360 min, le téléchargement avait réussi, et les seuls logs de
+l'étape analytics sont son démarrage puis son arrêt. Aucune annotation de
+runner ne documente une annulation, un OOM ou un timeout. La conclusion
+honnête est donc qu'il manque des mesures, pas que la cause est connue.
+
+**Instrumentation.** `scripts/deploy/monitorer_ressources.py` encadre désormais
+le téléchargement et les phases `analytics`, `detect`, `precompute` et
+`publish`. Il journalise en JSON :
+
+- le RSS cumulé de l'arbre de processus via `/proc/<pid>/stat` ;
+- la mémoire totale/disponible de l'hôte via `/proc/meminfo` ;
+- les compteurs cgroup v2 (`memory.current`, `memory.peak`, `memory.max`,
+  `memory.events`) ou v1 en repli, ce qui doit exposer `oom`, `high` ou une
+  limite atteinte ;
+- l'espace disque total, utilisé et libre au démarrage, à chaque relevé
+  (15 s pour le téléchargement, 30 s pour les phases) et à la fin ;
+- les événements `command_started`, `signal_received`, `resource_sample` et
+  `command_finished`, avec `elapsed_seconds` et le code de sortie.
+
+Si le moniteur reçoit un SIGTERM, il le journalise, le transmet au groupe de
+processus enfant puis attend jusqu'à 30 s avant un SIGKILL. Les mesures restent
+sur la sortie standard : aucun fichier de données ni artefact n'est ajouté au
+dépôt HF. `tests/test_monitorer_ressources.py` couvre la lecture cgroup v2/v1,
+`/proc/meminfo`, le RSS Linux, les événements de début/fin et la validation de
+l'intervalle ; Windows exécute les tests sauf celui qui dépend de `/proc`.
+
+**Téléchargement HF.** Le script d'agrégation émet maintenant
+`duration_seconds`, `downloaded_bytes`, `downloaded_curated_bytes` et
+`curated_bytes` après nettoyage du cache HF. Le run de référence
+`46533146888` a téléchargé 4 234 fichiers en 7 min 52 s, mais n'a enregistré ni
+octets ni nombre de workers : il ne permet donc pas de calculer un débit de
+référence. Le prochain run fournira cette base.
+
+Deux leviers sont activés, séparément de l'agrégation analytique :
+
+| Levier | Réglage | Portée |
+|---|---|---|
+| Transport | `HF_XET_HIGH_PERFORMANCE=1` | uniquement l'étape de téléchargement du job `aggreger` |
+| Concurrence de fichiers | `--max-workers 16` (`ABRIP_HF_DOWNLOAD_WORKERS`) | `snapshot_download`, via le script |
+
+`hf_transfer` a été écarté : la documentation HF actuelle le déclare déprécié,
+car Hub utilise Xet. Les versions sont épinglées dans les commandes du job :
+`huggingface_hub==2.5.0` et `hf-xet==1.8.0` (compatibilité vérifiée localement).
+Xet est utilisé automatiquement par `huggingface_hub` ; si le paquet `hf-xet`
+manque, le client standard reste le repli. Le petit téléchargement
+`stable_pairs` n'est pas modifié avant d'avoir une mesure dédiée.
+
+**Ce qui n'est pas encore démontré.** Le débit, la mémoire du mode haute
+performance, l'absence de 429/5xx et le gain réel de `max_workers=16` seront
+lus dans les événements du prochain run. Si la durée ou les octets ne
+s'améliorent pas, le réglage sera réduit ou retiré. Le budget
+`POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et
+`POLARS_MAX_BLOCKING_THREAD_COUNT` restent inchangés ; `subhour_withdrawal`
+reste désactivé.

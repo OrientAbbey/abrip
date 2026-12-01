@@ -24,9 +24,11 @@ Hugging Face ``.cache`` sont supprimées avant publication.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
+import time
 from datetime import date
 from pathlib import Path
 
@@ -42,18 +44,64 @@ def motifs(jour: str) -> list[str]:
     ]
 
 
-def telecharger(repo_id: str, jour: str, destination: Path, token: str) -> None:
-    """Télécharge les données d'agrégation puis nettoie les métadonnées HF."""
+def _octets_fichiers(racine: Path) -> int:
+    """Somme les tailles visibles sous ``racine`` en ignorant le cache HF local."""
+    total = 0
+    for chemin in racine.rglob("*"):
+        if ".cache" in chemin.parts:
+            continue
+        try:
+            if chemin.is_file():
+                total += chemin.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def telecharger(
+    repo_id: str,
+    jour: str,
+    destination: Path,
+    token: str,
+    *,
+    max_workers: int = 16,
+) -> dict[str, int | float]:
+    """Télécharge les données d'agrégation puis nettoie les métadonnées HF.
+
+    Le transfert des blobs est assuré par ``hf_xet`` (installé avec
+    ``huggingface_hub``) ; ``max_workers`` règle la concurrence des fichiers,
+    en complément de la concurrence adaptative interne à Xet.
+    """
+    if not 1 <= max_workers <= 64:
+        raise ValueError("max_workers doit être compris entre 1 et 64")
+
     from huggingface_hub import snapshot_download
 
+    curated = destination / "curated"
+    total_avant = _octets_fichiers(destination)
+    curated_avant = _octets_fichiers(curated)
+    debut = time.perf_counter()
     snapshot_download(
         repo_id=repo_id,
         repo_type="dataset",
         local_dir=str(destination),
         allow_patterns=motifs(jour),
         token=token,
+        max_workers=max_workers,
     )
+    duree_s = time.perf_counter() - debut
     shutil.rmtree(destination / ".cache", ignore_errors=True)
+    total_apres = _octets_fichiers(destination)
+    curated_apres = _octets_fichiers(curated)
+    mesures: dict[str, int | float] = {
+        "duration_seconds": round(duree_s, 3),
+        "downloaded_bytes": max(0, total_apres - total_avant),
+        "curated_bytes": curated_apres,
+        "downloaded_curated_bytes": max(0, curated_apres - curated_avant),
+        "max_workers": max_workers,
+    }
+    print(json.dumps({"event": "hf_download_finished", **mesures}), flush=True)
+    return mesures
 
 
 def main() -> None:
@@ -61,6 +109,12 @@ def main() -> None:
     parser.add_argument("--repo", required=True, help="identifiant du dataset Hugging Face")
     parser.add_argument("--day", required=True, help="journée AAAA-MM-JJ à agréger")
     parser.add_argument("--destination", required=True, help="répertoire ABRIP_DATA_DIR")
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=int(os.environ.get("ABRIP_HF_DOWNLOAD_WORKERS", "16")),
+        help="nombre de téléchargements de fichiers concurrents (défaut : 16)",
+    )
     args = parser.parse_args()
 
     try:
@@ -73,9 +127,12 @@ def main() -> None:
     if not token:
         parser.error("HF_TOKEN doit être défini")
 
+    if not 1 <= args.max_workers <= 64:
+        parser.error("--max-workers doit être compris entre 1 et 64")
+
     destination = Path(args.destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    telecharger(args.repo, args.day, destination, token)
+    telecharger(args.repo, args.day, destination, token, max_workers=args.max_workers)
     print(f"Données d'agrégation téléchargées dans {destination}", flush=True)
 
 

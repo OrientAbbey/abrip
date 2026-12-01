@@ -186,6 +186,7 @@ jobs:
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
+      ABRIP_HF_DOWNLOAD_WORKERS: "16"
       # Sans budget, le moteur streaming de Polars a déjà montré un pic de
       # 12,5 Go sur une seule journée : avec cinq collecteurs, l'OOM killer
       # termine l'étape avec le code 137. Le budget est lu à l'import Polars,
@@ -206,35 +207,49 @@ jobs:
         run: uv sync --locked
 
       - name: "0/4 Télécharger les données curées du jour"
+        env:
+          # hf_transfer est déprécié ; Xet est le transport fourni par HF Hub.
+          HF_XET_HIGH_PERFORMANCE: "1"
         run: |
-          uv run --with huggingface_hub python scripts/deploy/telecharger_agregation.py \
+          uv run --locked --with "huggingface_hub==2.5.0" \
+            --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase download --interval 15 -- \
+            python scripts/deploy/telecharger_agregation.py \
             --repo "$HF_DATASET_REPO" --day "$JOUR" --destination "$ABRIP_DATA_DIR"
 
       - name: "1/4 Indicateurs"
         if: ${{ contains(env.STAGES, 'analytics') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase analytics --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage analytics --no-manifest
 
       - name: "2/4 Détection"
         if: ${{ contains(env.STAGES, 'detect') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase detect --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage detect --no-manifest
 
       - name: "3/4 Précalcul"
         if: ${{ contains(env.STAGES, 'precompute') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase precompute --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage precompute --no-manifest
 
       - name: "4/4 Publication Hugging Face"
         if: ${{ contains(env.STAGES, 'publish') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase publish --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage publish --no-manifest
 
