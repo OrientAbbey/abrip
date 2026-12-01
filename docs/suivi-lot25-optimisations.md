@@ -88,7 +88,9 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Écrire `churn` au fil de l'eau (`_EcritureParLots`) : un fragment par collecteur, trame libérée aussitôt ; `_by_day` rend la trame sans copie quand elle ne couvre qu'une journée ; les collecteurs sont lus dans les répertoires `collector=`.
 - [x] Run [`46662468552`](https://github.com/OrientAbbey/abrip/actions/runs/46662468552) : le garde-fou Polars se déclenche encore pendant churn, après les marqueurs collecteurs `route-views.napafrica`, `route-views2` et `rrc00`. RSS arbre ~10,35 Go et `memory.current` ~13,38 Go à 300 s ; compteurs OOM nuls. Les logs ne permettent pas de distinguer le group-by préfixe de celui ASN pour `rrc00`.
 - [x] Remplacer la matérialisation par `collect()` par un `sink_parquet(engine="streaming")` partitionné par jour, en staging, et ajouter des marqueurs par métrique/collecteur. Tests ciblés : persistance, équivalence churn et orchestration.
-- [ ] Lancer la suite complète locale, puis une validation analytics seule avec le sink lazy ; si le garde-fou persiste, utiliser les marqueurs métrique/collecteur pour isoler le calcul.
+- [x] Suite complète locale : `1012 passed, 3 skipped`.
+- [x] Run [`46690194417`](https://github.com/OrientAbbey/abrip/actions/runs/46690194417) : `churn` termine en 348,8 s ; l'échec est ensuite attribué à `aspath`, avec `SIGABRT` Polars et compteurs noyau `oom_kill=0`.
+- [ ] Persister `aspath` directement depuis son `LazyFrame`, puis rejouer analytics seule.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation

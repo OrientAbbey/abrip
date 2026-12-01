@@ -750,11 +750,17 @@ tests et petits volumes. Ajout de tests sur le partitionnement lazy, le
 remplacement idempotent, les lignes cataloguées et la conservation des données
 publiées en cas d'échec du sink.
 
-**Suite et limites.** Lancer d'abord les tests locaux et une validation analytics
-seule sur le workflow ; aucun run distant n'a encore validé ce changement.
-Si le garde-fou se déclenche encore, les marqueurs `analytics_churn_metric_started`
-/`finished` doivent identifier l'agrégat précis. Ne pas modifier le budget OOC
-de 1024 Mo ni augmenter les threads Polars ; `subhour_withdrawal` reste
-désactivé. Conserver la mesure HF comme résultat provisoire et comparer un
-second run avant de considérer Xet haute performance / 16 workers comme réglage
-définitivement validé.
+**Run `46690194417` : le sink lazy permet de terminer `churn`.** Les dix
+agrégations churn se terminent en 348,8 s, avec les fragments Parquet écrits.
+L'échec survient ensuite dans `aspath`, après son marqueur de démarrage et avant
+son marqueur de fin. Polars atteint son seuil à 480 s ; le pic cgroup observé
+est de 15,81 Gio, mais les compteurs `oom_kill` et `oom_group_kill` restent à
+zéro. Le processus analytics se termine par `SIGABRT` propagé par Polars, pas
+par un OOM-kill noyau.
+
+**Prochaine expérimentation : sink lazy de `aspath`.** `compute_aspath_lazy`
+construit la même requête que `compute_aspath`, mais `compute_all` la persiste
+directement avec le sink partitionné au lieu de collecter le résultat puis de
+le recopier dans `_persist`. Le chemin DataFrame de `compute_aspath` reste
+disponible pour les tests et petits volumes. Les budgets OOC et les nombres de
+threads restent inchangés ; `subhour_withdrawal` reste désactivé.

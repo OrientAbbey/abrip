@@ -291,6 +291,16 @@ def compute_aspath(
     window: str = "1h",
     collectors: list[str] | None = None,
 ) -> pl.DataFrame:
+    return compute_aspath_lazy(settings, start, end, window, collectors).collect(engine="streaming")
+
+
+def compute_aspath_lazy(
+    settings: Settings,
+    start: date,
+    end: date,
+    window: str = "1h",
+    collectors: list[str] | None = None,
+) -> pl.LazyFrame:
     every = _window(window)
     return (
         _elements(settings, start, end, collectors)
@@ -311,7 +321,6 @@ def compute_aspath(
             peers=pl.col("peer_asn").n_unique(),
         )
         .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
     )
 
 
@@ -630,11 +639,13 @@ def compute_all(
             del ecritures
 
         with _chronometrer_sous_etape("aspath"):
-            aspath = compute_aspath(settings, start, end, window, collectors)
-            written["metric_aspath"] = _persist(
-                settings, catalog, "metric_aspath", aspath, run.run_id
+            written["metric_aspath"] = _persist_lazy(
+                settings,
+                catalog,
+                "metric_aspath",
+                compute_aspath_lazy(settings, start, end, window, collectors),
+                run.run_id,
             )
-            del aspath
 
         with _chronometrer_sous_etape("upstream"):
             upstream = compute_upstream(settings, start, end, window, collectors)
@@ -712,6 +723,23 @@ def _persist(
     return rows_written
 
 
+def _persist_lazy(
+    settings: Settings,
+    catalog: Catalog,
+    name: str,
+    lazy: pl.LazyFrame,
+    run_id: str,
+) -> int:
+    """Écrit une métrique lazy sans matérialiser son résultat en DataFrame."""
+    ecriture = _EcritureParLots(settings, catalog, name, run_id)
+    try:
+        ecriture.ajouter_lazy(lazy)
+        return ecriture.fermer()
+    except BaseException:
+        ecriture.annuler()
+        raise
+
+
 def _migrer_partitions_plates(target: Path, name: str, catalog: Catalog, run_id: str) -> None:
     legacy_files = sorted(target.glob("*.parquet")) if target.exists() else []
     if not legacy_files:
@@ -725,13 +753,11 @@ def _migrer_partitions_plates(target: Path, name: str, catalog: Catalog, run_id:
 
 
 class _EcritureParLots:
-    """Écrit chaque agrégat churn en streaming vers des fragments Parquet.
+    """Écrit une agrégation en streaming vers des fragments Parquet.
 
-    ``metric_churn_prefix`` pèse plusieurs gigaoctets sur une journée à cinq
-    collecteurs. Matérialiser puis accumuler les agrégats en DataFrames faisait
-    franchir le seuil mémoire de Polars pendant churn (run 46662468552). Le sink
-    écrit vers un répertoire de staging, puis les fragments sont publiés une
-    fois tous les agrégats calculés.
+    Les agrégats volumineux peuvent franchir le seuil mémoire de Polars si leur
+    résultat est matérialisé avant persistance. Le sink écrit vers un répertoire
+    de staging, puis les fragments sont publiés une fois le calcul terminé.
     """
 
     def __init__(self, settings: Settings, catalog: Catalog, name: str, run_id: str) -> None:
@@ -791,9 +817,9 @@ class _EcritureParLots:
                 day = next(part for part in path.parts if part.startswith("date="))[5:]
                 self._rows[day] += item.num_rows
                 log.info(
-                    "churn: fragment Parquet écrit",
+                    "métrique: fragment Parquet écrit",
                     extra={
-                        "event": "analytics_churn_fragment_written",
+                        "event": "analytics_metric_fragment_written",
                         "metric": self._name,
                         "date": day,
                         "rows": item.num_rows,
@@ -804,9 +830,9 @@ class _EcritureParLots:
         # Le fragment temporaire reste isolé : si le calcul échoue, les résultats
         # incomplets ne remplacent pas la partition actuellement publiée.
         log.info(
-            "churn: écriture streaming démarrée",
+            "métrique: écriture streaming démarrée",
             extra={
-                "event": "analytics_churn_sink_started",
+                "event": "analytics_metric_sink_started",
                 "metric": self._name,
                 "sink_index": sink_index,
             },
@@ -827,9 +853,9 @@ class _EcritureParLots:
             engine="streaming",
         )
         log.info(
-            "churn: écriture streaming terminée",
+            "métrique: écriture streaming terminée",
             extra={
-                "event": "analytics_churn_sink_finished",
+                "event": "analytics_metric_sink_finished",
                 "metric": self._name,
                 "sink_index": sink_index,
             },
