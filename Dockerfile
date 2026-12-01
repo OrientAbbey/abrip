@@ -12,7 +12,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # --- étape 2 : application ---------------------------------------------------
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Pas de fichiers .pyc, sortie non tamponnée pour que les journaux
 # apparaissent en direct dans la console de l'hébergeur.
