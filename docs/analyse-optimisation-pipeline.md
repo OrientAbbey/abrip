@@ -764,13 +764,12 @@ seuil pendant le group-by, avant le premier fragment. Le calcul est donc
 volumineux dans son état d'agrégation, et non seulement dans la matérialisation
 de son résultat.
 
-**Prochaine expérimentation : états `aspath` par collecteur.** Chaque collecteur
-sera d'abord agrégé séparément en listes compactes (chemins, origines, pairs et
-longueurs), écrites sur disque. Une seconde requête fusionnera ces états par
-préfixe et fenêtre : unions pour les distincts, concaténation pour la médiane,
-sommes et maximum pour les autres mesures. Cela conserve les valeurs produites
-par l'agrégation globale tout en évitant de maintenir les lignes brutes des
-cinq collecteurs dans un seul group-by. Le chemin DataFrame de
+**Prochaine expérimentation : supprimer la clé texte de `aspath`.** Le schéma
+curé stocke déjà `as_path_dedup` en `List[UInt32]`. `compute_aspath` comptait
+jusqu'ici les chemins distincts après conversion de chaque liste en chaîne ;
+la prochaine version utilise directement `n_unique` sur la liste, sans créer
+`path_str`. Cela conserve l'égalité des chemins tout en supprimant une
+allocation texte massive dans le group-by. Le chemin DataFrame de
 `compute_aspath` reste disponible pour les tests et petits volumes. Les budgets
 OOC et les nombres de threads restent inchangés ; `subhour_withdrawal` reste
 désactivé.

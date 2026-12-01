@@ -24,12 +24,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from abrip.analytics.metrics import (
-    _persist_aspath_par_collecteur,
-    compute_aspath,
-    compute_churn,
-    compute_upstream,
-)
+from abrip.analytics.metrics import compute_aspath, compute_churn, compute_upstream
 from abrip.anomaly.base import DetectionContext, robust_zscore
 from abrip.anomaly.detectors import ChurnSpikeDetector
 from abrip.models import BGP_ELEMENTS_SCHEMA, RoaEntry, RpkiStatus
@@ -242,41 +237,6 @@ def test_churn_decoupe_par_collecteur_equivaut_au_passage_unique(tmp_path):
     # Un filtre explicite reste respecté, et un nom absent est ignoré comme avant.
     partiel = compute_churn(settings, DAY, DAY, "1h", collectors=["rrc00", "absent"])
     assert set(partiel["metric_churn_prefix"].get_column("collector")) == {"rrc00"}
-
-
-def test_aspath_par_collecteur_conserve_les_agregats_multi_collecteurs(tmp_path):
-    frame = pl.DataFrame(_dataset_rows(), schema=BGP_ELEMENTS_SCHEMA)
-    for nom in ("rrc00", "rrc19"):
-        target = tmp_path / "bgp_elements" / "date=2026-08-24" / f"collector={nom}"
-        target.mkdir(parents=True)
-        frame.with_columns(pl.lit(nom).alias("collector")).write_parquet(
-            target / "part-00000.parquet"
-        )
-
-    settings = SimpleNamespace(
-        curated_dir=tmp_path,
-        analytics_dir=tmp_path / "analytics",
-    )
-
-    class _Catalog:
-        def register_partition(
-            self, table_name: str, path: str, rows: int, size_bytes: int, run_id: str
-        ) -> None:
-            pass
-
-    expected = compute_aspath(settings, DAY, DAY, "1h")
-    assert (
-        _persist_aspath_par_collecteur(settings, _Catalog(), DAY, DAY, "1h", None, "run-aspath")
-        == expected.height
-    )
-    actual = pl.read_parquet(settings.analytics_dir / "metric_aspath" / "date=*/*.parquet")
-
-    assert_frame_equal(
-        actual.select(expected.columns)
-        .with_columns(pl.col("origins").list.sort())
-        .sort(["prefix", "window_start"]),
-        expected.with_columns(pl.col("origins").list.sort()).sort(["prefix", "window_start"]),
-    )
 
 
 def _ref_aspath(lazy: pl.LazyFrame, every: str, window: str) -> pl.DataFrame:
