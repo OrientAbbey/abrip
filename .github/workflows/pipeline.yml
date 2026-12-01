@@ -193,6 +193,15 @@ jobs:
       # donc positionné au niveau du job, avant toute commande Python.
       POLARS_OOC_MEMORY_BUDGET_MB: "1024"
       POLARS_MAX_THREADS: "4"
+      # Polars 2.1+ interrompt lui-même la requête qui franchit ce seuil, au
+      # lieu de laisser le noyau tuer la VM : le run 46629427950 est mort avec
+      # l'étape « 1/4 » encore `in_progress`, sans logs ni artefact. Le seuil
+      # porte sur les allocations de Polars comparées à la RAM totale qu'il
+      # voit (min de sysinfo et des limites cgroup, ~15,6 Gio ici) : 0,6
+      # plafonne Polars vers 10 Go et laisse le reste au runner et au cache.
+      POLARS_OOMKILL_THRESHOLD_FRACTION: "0.6"
+      # Statistiques de spill par requête : nomment l'opération qui sature.
+      POLARS_OOC_LOG_METRICS: "1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}

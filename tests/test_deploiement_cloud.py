@@ -116,6 +116,10 @@ def test_pipeline_par_jour_et_collecteur():
     # RAM mesurés sur une journée suffisent à l'OOM killer avec 5 collecteurs.
     assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOC_MEMORY_BUDGET_MB"] == "1024"
     assert valeur["jobs"]["aggreger"]["env"]["POLARS_MAX_THREADS"] == "4"
+    # La VM est morte avant l'OOM killer applicatif (run 46629427950) : Polars
+    # doit s'arrêter lui-même pour que l'étape puisse publier ses logs.
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOMKILL_THRESHOLD_FRACTION"] == "0.6"
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOC_LOG_METRICS"] == "1"
     assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}" in pipeline
     assert "0/3 Vérifier la place disque" in pipeline
     assert "2,5/3 Vérifier la place disque après curation" in pipeline

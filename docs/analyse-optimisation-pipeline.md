@@ -665,8 +665,35 @@ GitHub a perdu l'archive de ses logs (`log not found`, absent du zip du run).
 `tee` dans `$RUNNER_TEMP/analytics-logs/analytics-console.log`, et un artefact
 `analytics-logs-<jour>` publie ce fichier avec `logs/abrip.log` sous
 `if: always()`. L'étape analytics est bornée à 45 minutes pour qu'un moniteur
-bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Le prochain run
-devra être jugé sur l'artefact, pas sur l'archive du job.
+bloqué après OOM laisse les étapes de sauvegarde s'exécuter.
+
+**Run `46629427950` : la VM meurt avant les étapes de sauvegarde.** Le
+2026-12-01, sur le commit `f9ba123`, analytics a atteint 10,87 Go de RSS et
+15,71 Go de cgroup à 990 s ; le dernier relevé du moniteur date de `11:01:52Z`.
+Le job a ensuite été déclaré en échec à `11:47:00Z` alors que l'étape
+« 1/4 Indicateurs » restait `in_progress` et que l'étape `if: always()` n'avait
+jamais démarré : ni l'artefact `analytics-logs-2026-11-20` ni le log du job
+n'existent, et le `timeout-minutes: 45` de l'étape n'a pas été appliqué. C'est
+donc la VM du runner elle-même qui disparaît : aucune écriture locale ni étape
+`always()` ne peut survivre à ce mode de panne. Un artefact ne devient utile
+que si le processus analytics s'arrête avant le noyau.
+
+**Arrêt par Polars avant le noyau.** Polars 2.1 a introduit
+`POLARS_OOMKILL_THRESHOLD_MB` et `POLARS_OOMKILL_THRESHOLD_FRACTION` : quand les
+allocations de Polars franchissent le seuil, la requête est interrompue et le
+processus se termine sur `polars: memory usage exceeded ... aborting`. Le seuil
+compare ces allocations à la RAM totale vue par Polars — le minimum de la RAM
+système et des limites cgroup, soit ≈15,6 Gio ici — et non au cgroup courant,
+qui inclut le cache de pages. Le job `aggreger` fixe désormais
+`POLARS_OOMKILL_THRESHOLD_FRACTION=0.6`, soit ≈10 Go, et
+`POLARS_OOC_LOG_METRICS=1` pour journaliser les statistiques de spill par
+requête. Le mécanisme a été vérifié localement sur Polars 2.2.0 : avec un seuil
+volontairement bas, la requête est abandonnée au lieu de saturer la machine. Le
+runner survit donc à l'échec, l'étape `always()` publie l'artefact, et le dernier
+`analytics_step_started` sans `analytics_step_finished` nomme la sous-étape
+fautive. Le budget `POLARS_OOC_MEMORY_BUDGET_MB=1024` reste le réglage documenté
+par Polars 2.1 pour le group-by hors mémoire : il ne borne que les opérations
+capables de spiller, donc un pic de 10 Go n'implique pas qu'il soit ignoré.
 
 **Suite et limites.** Rejouer analytics seule sous monitoring corrigé pour
 attribuer le pic à une sous-étape et vérifier que les trames libérées font

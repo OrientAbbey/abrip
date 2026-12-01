@@ -80,6 +80,8 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Constater la perte des logs du job d'agrégation après annulation : `gh` renvoie `log not found` et le zip du run ne contient que les jobs de curation. Ne pas dépendre de l'archive GitHub pour un job interrompu.
 - [x] Capturer la sortie console d'analytics dans `$RUNNER_TEMP/analytics-logs/analytics-console.log` et publier `analytics-console.log` + `logs/abrip.log` via `actions/upload-artifact@v4` avec `if: always()`.
 - [x] Borner l'étape analytics à 45 minutes pour qu'un moniteur bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Test : `tests/test_deploiement_cloud.py` (`30 passed`).
+- [x] Rejouer analytics seule avec ces sauvegardes : run [`46629427950`](https://github.com/OrientAbbey/abrip/actions/runs/46629427950). Le RSS atteint 10,87 Go à 990 s, puis la VM meurt : le job est déclaré en échec à `11:47:00Z` avec l'étape « 1/4 » toujours `in_progress`, sans artefact ni log. Un `if: always()` ne survit pas à la disparition du runner ; le `timeout-minutes` de l'étape n'a pas été appliqué non plus.
+- [x] Faire arrêter Polars avant le noyau : `POLARS_OOMKILL_THRESHOLD_FRACTION=0.6` et `POLARS_OOC_LOG_METRICS=1` sur le job `aggreger`. Mécanisme 2.1+ vérifié localement sur Polars 2.2.0 (message `polars: memory usage exceeded ... aborting`). Tests : `tests/test_deploiement_cloud.py` (`30 passed`).
 - [ ] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
