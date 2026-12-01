@@ -695,6 +695,29 @@ fautive. Le budget `POLARS_OOC_MEMORY_BUDGET_MB=1024` reste le réglage document
 par Polars 2.1 pour le group-by hors mémoire : il ne borne que les opérations
 capables de spiller, donc un pic de 10 Go n'implique pas qu'il soit ignoré.
 
+**Run `46643837889` : attribution à `churn`.** Avec le seuil à 0,6, le runner a
+survécu et l'artefact `analytics-logs-2026-11-20` a été publié — première fois
+depuis le début de l'incident. Le journal ne contient qu'un marqueur
+`sous-étape analytics démarrée: churn`, sans `finished` correspondant : c'est
+donc la première agrégation de `churn` (`metric_churn_prefix`) qui a consommé
+toute la mémoire, pendant 640 s, jusqu'à l'abandon
+`polars: memory usage exceeded` (SIGABRT). Les métriques de spill le
+confirment : 368 162 spills, 6,74 Go écrits puis relus, 2 008 s cumulées
+d'écriture de spill. Le RSS est resté vers 1,5 Go les six premières minutes
+(lecture des partitions), puis est monté à 8-10 Go dès l'agrégation ; aucune
+sous-étape suivante n'a démarré.
+
+**Découpage de `churn` par collecteur.** La clé de `metric_churn_prefix` et de
+`metric_churn_asn` contient déjà `collector` : agréger chaque collecteur
+séparément puis concaténer produit exactement les mêmes lignes, mais borne
+l'état du group-by — deux `n_unique` par groupe — au cinquième. La liste des
+collecteurs est lue dans les partitions (`_collecteurs_avec_donnees`) pour ne
+jamais inventer un collecteur absent ni en oublier un présent ; un
+`--collectors` explicite reste filtré dessus. Vérification :
+`tests/test_optimisations_equivalence.py::test_churn_decoupe_par_collecteur_equivaut_au_passage_unique`
+compare le résultat découpé à la référence `group_by_dynamic` en passage
+unique, et `test_churn_equivaut_group_by_dynamic` reste vert.
+
 **Suite et limites.** Rejouer analytics seule sous monitoring corrigé pour
 attribuer le pic à une sous-étape et vérifier que les trames libérées font
 baisser le RSS de fond. Ne pas modifier le budget OOC de 1024 Mo ni augmenter

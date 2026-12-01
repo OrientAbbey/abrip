@@ -84,6 +84,33 @@ def _elements(
 # ---------------------------------------------------------------------------
 # F4.1 — churn
 # ---------------------------------------------------------------------------
+def _collecteurs_avec_donnees(
+    settings: Settings, start: date, end: date, collectors: list[str] | None
+) -> list[str]:
+    """Collecteurs réellement présents, dans un ordre stable.
+
+    Sert à découper les agrégats dont la clé contient déjà ``collector`` : le
+    résultat est identique, mais l'état du moteur est borné à un collecteur.
+    Les noms sont lus dans les partitions plutôt que dans la configuration pour
+    ne jamais inventer un collecteur absent ni en oublier un présent.
+    """
+    presents = (
+        read_partitions(
+            settings.curated_dir,
+            "bgp_elements",
+            date_from=start.isoformat(),
+            date_to=end.isoformat(),
+        )
+        .select("collector")
+        .unique()
+        .collect(engine="streaming")
+        .get_column("collector")
+        .to_list()
+    )
+    wanted = set(collectors) if collectors else None
+    return sorted(name for name in presents if wanted is None or name in wanted)
+
+
 def compute_churn(
     settings: Settings,
     start: date,
@@ -98,40 +125,53 @@ def compute_churn(
     alignées sur l'époque, donc sur l'heure/minuit UTC), mais on évite le tri
     préalable obligatoire de ``group_by_dynamic`` et son moteur de fenêtres.
     Sur une journée de 60 M de lignes, c'est un facteur mesuré d'environ 6x.
+
+    La clé de regroupement contient déjà ``collector`` : chaque collecteur est
+    agrégé séparément puis concaténé. Les lignes sont identiques, mais l'état du
+    group-by (deux ``n_unique`` par groupe) reste borné à un collecteur. Sans ce
+    découpage, une journée à cinq collecteurs dépasse le seuil mémoire de
+    Polars et le group-by passe son temps à spiller — 368 162 spills mesurés
+    sur le run 46643837889 avant l'abandon.
     """
     every = _window(window)
-    lazy = (
-        _elements(settings, start, end, collectors)
-        .filter(pl.col("elem_type") != "R")
-        .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
-    )
+    prefixes: list[pl.DataFrame] = []
+    asns: list[pl.DataFrame] = []
 
-    by_prefix = (
-        lazy.group_by(["collector", "prefix", "window_start"])
-        .agg(
-            announcements=(pl.col("elem_type") == "A").sum(),
-            withdrawals=(pl.col("elem_type") == "W").sum(),
-            updates_total=pl.len(),
-            distinct_peers=pl.col("peer_asn").n_unique(),
-            distinct_origins=pl.col("origin_asn").n_unique(),
+    for collecteur in _collecteurs_avec_donnees(settings, start, end, collectors):
+        lazy = (
+            _elements(settings, start, end, [collecteur])
+            .filter(pl.col("elem_type") != "R")
+            .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
         )
-        .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
-    )
+        prefixes.append(
+            lazy.group_by(["collector", "prefix", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_peers=pl.col("peer_asn").n_unique(),
+                distinct_origins=pl.col("origin_asn").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window"))
+            .collect(engine="streaming")
+        )
+        asns.append(
+            lazy.filter(pl.col("origin_asn").is_not_null())
+            .group_by(["collector", "origin_asn", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_prefixes=pl.col("prefix").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window"))
+            .collect(engine="streaming")
+        )
 
-    by_asn = (
-        lazy.filter(pl.col("origin_asn").is_not_null())
-        .group_by(["collector", "origin_asn", "window_start"])
-        .agg(
-            announcements=(pl.col("elem_type") == "A").sum(),
-            withdrawals=(pl.col("elem_type") == "W").sum(),
-            updates_total=pl.len(),
-            distinct_prefixes=pl.col("prefix").n_unique(),
-        )
-        .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
-    )
-    return {"metric_churn_prefix": by_prefix, "metric_churn_asn": by_asn}
+    return {
+        "metric_churn_prefix": pl.concat(prefixes) if prefixes else pl.DataFrame(),
+        "metric_churn_asn": pl.concat(asns) if asns else pl.DataFrame(),
+    }
 
 
 # ---------------------------------------------------------------------------

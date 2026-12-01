@@ -209,6 +209,36 @@ def test_churn_equivaut_group_by_dynamic(settings):
     )
 
 
+def test_churn_decoupe_par_collecteur_equivaut_au_passage_unique(tmp_path):
+    frame = pl.DataFrame(_dataset_rows(), schema=BGP_ELEMENTS_SCHEMA)
+    for nom in ("rrc00", "rrc19"):
+        target = tmp_path / "bgp_elements" / "date=2026-08-24" / f"collector={nom}"
+        target.mkdir(parents=True)
+        # Le collecteur est une colonne du fichier, pas seulement du chemin.
+        frame.with_columns(pl.lit(nom).alias("collector")).write_parquet(
+            target / "part-00000.parquet"
+        )
+    settings = SimpleNamespace(curated_dir=tmp_path)
+
+    got = compute_churn(settings, DAY, DAY, "1h")
+    ref_prefix, ref_asn = _ref_churn(_scan(settings), "1h", "1h")
+
+    # Le découpage par collecteur ne doit ni perdre ni inventer de lignes.
+    assert set(got["metric_churn_prefix"].get_column("collector")) == {"rrc00", "rrc19"}
+    assert_frame_equal(
+        got["metric_churn_prefix"].sort(["collector", "prefix", "window_start"]),
+        ref_prefix.sort(["collector", "prefix", "window_start"]),
+    )
+    assert_frame_equal(
+        got["metric_churn_asn"].sort(["collector", "origin_asn", "window_start"]),
+        ref_asn.sort(["collector", "origin_asn", "window_start"]),
+    )
+
+    # Un filtre explicite reste respecté, et un nom absent est ignoré comme avant.
+    partiel = compute_churn(settings, DAY, DAY, "1h", collectors=["rrc00", "absent"])
+    assert set(partiel["metric_churn_prefix"].get_column("collector")) == {"rrc00"}
+
+
 def _ref_aspath(lazy: pl.LazyFrame, every: str, window: str) -> pl.DataFrame:
     return (
         lazy.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())

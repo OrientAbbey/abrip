@@ -82,7 +82,9 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Borner l'étape analytics à 45 minutes pour qu'un moniteur bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Test : `tests/test_deploiement_cloud.py` (`30 passed`).
 - [x] Rejouer analytics seule avec ces sauvegardes : run [`46629427950`](https://github.com/OrientAbbey/abrip/actions/runs/46629427950). Le RSS atteint 10,87 Go à 990 s, puis la VM meurt : le job est déclaré en échec à `11:47:00Z` avec l'étape « 1/4 » toujours `in_progress`, sans artefact ni log. Un `if: always()` ne survit pas à la disparition du runner ; le `timeout-minutes` de l'étape n'a pas été appliqué non plus.
 - [x] Faire arrêter Polars avant le noyau : `POLARS_OOMKILL_THRESHOLD_FRACTION=0.6` et `POLARS_OOC_LOG_METRICS=1` sur le job `aggreger`. Mécanisme 2.1+ vérifié localement sur Polars 2.2.0 (message `polars: memory usage exceeded ... aborting`). Tests : `tests/test_deploiement_cloud.py` (`30 passed`).
-- [ ] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape.
+- [x] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape. Run [`46643837889`](https://github.com/OrientAbbey/abrip/actions/runs/46643837889) : le runner survit, l'artefact est publié, et le seul marqueur est `sous-étape analytics démarrée: churn` sans `finished`. `metric_churn_prefix` n'a jamais terminé (640 s, 368 162 spills, SIGABRT sur le seuil Polars).
+- [x] Découper `compute_churn` par collecteur : la clé contient déjà `collector`, les lignes sont identiques et l'état du group-by est divisé par cinq. Tests : `test_churn_decoupe_par_collecteur_equivaut_au_passage_unique` et `test_churn_equivaut_group_by_dynamic`.
+- [ ] Rejouer analytics seule après ce découpage et vérifier `churn` termine sans atteindre le seuil.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
