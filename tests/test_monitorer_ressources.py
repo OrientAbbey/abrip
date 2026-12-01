@@ -55,6 +55,26 @@ def test_lit_cgroup_v1_en_repli(tmp_path):
     assert mesures["memory_events"] == {"failcnt": 3}
 
 
+def test_lit_cgroup_dans_le_sous_groupe_du_processus(tmp_path):
+    module = _module()
+    racine = tmp_path / "cgroup"
+    sous_groupe = racine / "actions.slice" / "job.scope"
+    sous_groupe.mkdir(parents=True)
+    (sous_groupe / "memory.current").write_text("8192\n", encoding="ascii")
+    (sous_groupe / "memory.peak").write_text("16384\n", encoding="ascii")
+    (sous_groupe / "memory.max").write_text("32768\n", encoding="ascii")
+    (sous_groupe / "memory.events").write_text("oom 0\nhigh 1\n", encoding="ascii")
+    cgroup_proc = tmp_path / "proc-cgroup"
+    cgroup_proc.write_text("0::/actions.slice/job.scope\n", encoding="ascii")
+
+    mesures = module.lire_cgroup(racine, tmp_path / "v1", cgroup_proc)
+
+    assert mesures["memory_current_bytes"] == 8192
+    assert mesures["memory_peak_bytes"] == 16384
+    assert mesures["memory_limit_bytes"] == 32768
+    assert mesures["memory_events"] == {"oom": 0, "high": 1}
+
+
 def test_lit_memoire_hote(tmp_path):
     module = _module()
     meminfo = tmp_path / "meminfo"

@@ -51,13 +51,13 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 
 ### 0.3 Ajouter des mesures lisibles au workflow
 
-- [ ] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation. **Implémenté** : `telecharger_agregation.py` émet `hf_download_finished` avec `duration_seconds`, `downloaded_bytes`, `downloaded_curated_bytes` et `curated_bytes` ; chiffres du prochain run à relever.
-- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. **Implémenté** : `monitorer_ressources.py` journalise `host_memory`, `cgroup_memory` (v2 ou v1) et `disk` à chaque relevé.
-- [ ] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run. **Implémenté** : chaque étape est encadrée par les événements `command_started` / `command_finished` du moniteur ; vérification cloud en attente.
+- [x] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation. `telecharger_agregation.py` émet `hf_download_finished` avec durée et octets ; run `46543581481` : 133,851 s, 10 181 447 455 octets au total, 10 180 173 774 sous `curated/**`.
+- [ ] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. Les compteurs sont journalisés, mais l'instrumentation cgroup était incomplète : l'accès à la racine ne lisait pas le sous-groupe du job ; correctif ajouté, en attente de validation cloud.
+- [x] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run. Chaque étape est encadrée par `command_started` / `command_finished` ; analytics a été annulée à 924,9 s par Actions.
 - [x] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF. Aucun fichier n'est écrit dans `ABRIP_DATA_DIR` par le moniteur ; les sorties sont des lignes JSON sur la sortie standard.
-- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux ajoutés (`tests/test_monitorer_ressources.py`, `tests/test_telecharger_agregation.py`) ; exécution Linux à confirmer par la CI et le prochain run.
+- [ ] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux : `40 passed, 1 skipped` ; CI PR verte. Correctif cgroup du sous-groupe ajouté après run, validation Linux attendue.
 
-**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans annotation d'OOM, d'annulation ou de timeout ; la limite du job est de 360 min. Pour le prochain essai, `scripts/deploy/monitorer_ressources.py` encadre le téléchargement et chaque phase lourde et journalise toutes les 15 à 30 s le RSS de l'arbre de processus, la mémoire de l'hôte, les compteurs cgroup (dont `oom`/`high`/`max`), les limites et l'espace disque. Un SIGTERM reçu par le moniteur est journalisé puis transmis au groupe de processus. Ces relevés ne prouvent pas encore la cause du 143 : ils doivent être lus avant toute conclusion.
+**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans motif d'arrêt explicite. Le run instrumenté `46543581481` a ensuite réussi le téléchargement en 133,9 s (4 234 fichiers, 10,18 Go curated, `max_workers=16`), mais Actions a annulé analytics au bout de 15 min 24 s. Le RSS de l'arbre a atteint 8,71 Go et la mémoire disponible hôte est descendue à 3,75 Go ; ce n'est pas une preuve d'OOM. Le premier relevé cgroup était invalide car il lisait la racine plutôt que le sous-groupe du job ; correctif apporté pour le prochain essai. Ne pas augmenter le budget OOC ni `POLARS_MAX_BLOCKING_THREAD_COUNT` sans nouveau diagnostic.
 
 ### 0.4 Run de référence après correctif
 
@@ -79,7 +79,7 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 - [x] Si compatible, activer le transport accéléré de façon limitée au job `aggreger` et aux commandes de téléchargement nécessaires. La variable est portée par l'étape « 0/4 Télécharger », pas par l'environnement global du job : l'ingestion et la curation ne la reçoivent pas.
 - [x] Prévoir un repli vers le client HF standard si l'extension n'est pas disponible ou échoue. Le script n'importe pas `hf_xet` directement : `huggingface_hub` utilise Xet lorsqu'il est présent et retombe sur son client standard sinon, conformément à sa documentation.
 - [x] Ajouter un test/configuration vérifiant que l'option est limitée au bon job et ne modifie pas l'ingestion/curation. `tests/test_deploiement_cloud.py` contrôle l'emplacement de `HF_XET_HIGH_PERFORMANCE`, les versions épinglées et l'absence de `HF_HUB_ENABLE_HF_TRANSFER`.
-- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat. Mesure instrumentée, chiffres à relever au prochain run.
+- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat. Première mesure : 133,851 s et 10,18 Go, contre 7 min 52 s auparavant ; gain observé ≈3,5×, mais comparaison non contrôlée et à confirmer sur un autre run.
 
 ### 1.2 Augmenter le parallélisme de téléchargement
 
@@ -87,7 +87,7 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 - [x] Transmettre explicitement la valeur à `snapshot_download`.
 - [ ] Appliquer le même contrôle de concurrence au téléchargement distant de `stable_pairs` dans `scripts/deploy/run_pipeline.py`, si ce chemin utilise le même client et si la mesure le justifie. Non modifié : ce petit téléchargement n'a pas encore été mesuré.
 - [x] Tester que le nombre de workers et les motifs HF demandés sont transmis correctement. `tests/test_telecharger_agregation.py` vérifie `max_workers`, les motifs, les bornes et les compteurs d'octets.
-- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît. Le run `46533146888` sert de référence de durée (7 min 52 s, 4 234 fichiers) mais sans octets ni réglage de workers ; le prochain run fournira la comparaison.
+- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît. Run `46543581481` : 10,18 Go en 133,851 s, soit ≈76,1 Mo/s ; RSS download observé jusqu'à 4,56 Go sur un relevé, puis ~143 Mo. Le résultat est encourageant mais non contrôlé ; à confirmer.
 
 ### 1.3 Comparaison avant/après
 

@@ -34,24 +34,67 @@ def _entier_fichier(chemin: Path) -> int | None:
         return None
 
 
+def _chemin_processus_cgroup(chemin: Path, manette: str) -> str | None:
+    try:
+        lignes = chemin.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return None
+    for ligne in lignes:
+        morceaux = ligne.split(":", 2)
+        if len(morceaux) != 3:
+            continue
+        _, controleurs, chemin_cgroup = morceaux
+        if (manette == "v2" and not controleurs) or (
+            manette == "v1" and "memory" in controleurs.split(",")
+        ):
+            morceaux_chemin = [partie for partie in chemin_cgroup.split("/") if partie]
+            if ".." not in morceaux_chemin:
+                return "/".join(morceaux_chemin)
+    return None
+
+
 def lire_cgroup(
     racine: Path = Path("/sys/fs/cgroup"),
     racine_v1: Path = Path("/sys/fs/cgroup/memory"),
+    fichier_processus: Path = Path("/proc/self/cgroup"),
 ) -> dict[str, Any]:
-    """Lit les compteurs mémoire cgroup v2, ou v1 si présent."""
-    chemins = {
-        "memory_current_bytes": racine / "memory.current",
-        "memory_peak_bytes": racine / "memory.peak",
-        "memory_limit_bytes": racine / "memory.max",
-        "memory_events": racine / "memory.events",
-    }
-    if not chemins["memory_current_bytes"].exists():
-        racine = racine_v1
+    """Lit les compteurs mémoire cgroup v2/v1, y compris dans un sous-groupe."""
+    chemin_v2 = _chemin_processus_cgroup(fichier_processus, "v2")
+    chemin_v1 = _chemin_processus_cgroup(fichier_processus, "v1")
+    candidats_v2 = [racine / chemin_v2] if chemin_v2 else []
+    candidats_v2.append(racine)
+    candidats_v1 = [racine_v1 / chemin_v1] if chemin_v1 else []
+    candidats_v1.append(racine_v1)
+
+    racine_mesure = next(
+        (candidat for candidat in candidats_v2 if (candidat / "memory.current").exists()),
+        None,
+    )
+    version = 2
+    if racine_mesure is None:
+        racine_mesure = next(
+            (
+                candidat
+                for candidat in candidats_v1
+                if (candidat / "memory.usage_in_bytes").exists()
+            ),
+            racine_v1,
+        )
+        version = 1
+
+    if version == 2:
         chemins = {
-            "memory_current_bytes": racine / "memory.usage_in_bytes",
-            "memory_peak_bytes": racine / "memory.max_usage_in_bytes",
-            "memory_limit_bytes": racine / "memory.limit_in_bytes",
-            "memory_events": racine / "memory.failcnt",
+            "memory_current_bytes": racine_mesure / "memory.current",
+            "memory_peak_bytes": racine_mesure / "memory.peak",
+            "memory_limit_bytes": racine_mesure / "memory.max",
+            "memory_events": racine_mesure / "memory.events",
+        }
+    else:
+        chemins = {
+            "memory_current_bytes": racine_mesure / "memory.usage_in_bytes",
+            "memory_peak_bytes": racine_mesure / "memory.max_usage_in_bytes",
+            "memory_limit_bytes": racine_mesure / "memory.limit_in_bytes",
+            "memory_events": racine_mesure / "memory.failcnt",
         }
 
     mesures: dict[str, Any] = {
@@ -183,13 +226,13 @@ def main(argv: list[str] | None = None) -> int:
         _journaliser("command_start_failed", args.phase, debut, error=str(exc))
         return 127
 
+    anciens_handlers: dict[int, Any] = {}
     signal_recu: int | None = None
 
     def recevoir_signal(numero: int, _frame: Any) -> None:
         nonlocal signal_recu
         signal_recu = numero
 
-    anciens_handlers: dict[int, Any] = {}
     for numero in (signal.SIGTERM, signal.SIGINT):
         anciens_handlers[numero] = signal.signal(numero, recevoir_signal)
 

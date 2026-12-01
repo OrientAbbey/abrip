@@ -606,10 +606,34 @@ Xet est utilisé automatiquement par `huggingface_hub` ; si le paquet `hf-xet`
 manque, le client standard reste le repli. Le petit téléchargement
 `stable_pairs` n'est pas modifié avant d'avoir une mesure dédiée.
 
-**Ce qui n'est pas encore démontré.** Le débit, la mémoire du mode haute
-performance, l'absence de 429/5xx et le gain réel de `max_workers=16` seront
-lus dans les événements du prochain run. Si la durée ou les octets ne
-s'améliorent pas, le réglage sera réduit ou retiré. Le budget
+**Premier run instrumenté (`46543581481`, 2026-12-01).** Le téléchargement
+avec Xet haute performance et 16 workers a traité 4 234 fichiers en 133,851 s,
+soit environ 10,18 Go (10 180 173 774 octets sous `curated/**`, 10 181 447 455
+octets au total) : environ 76,1 Mo/s décimaux et **3,5× plus rapide** que les
+7 min 52 s du run de référence, malgré des runners différents. C'est un signal
+encourageant, pas encore une comparaison contrôlée : les blobs peuvent être en
+cache côté HF ou runner ; il faut un autre run représentatif avant de retenir
+le réglage comme gain établi. Pendant ce transfert, le RSS échantillonné a
+atteint environ 4,56 Go au premier relevé, puis est redescendu près de 143 Mo ;
+Xet haute performance mérite donc surveillance mémoire accrue.
+
+Analytics a fonctionné 15 min 24 s avant que le moniteur voie son enfant sortir
+avec `-15` (SIGTERM), puis Actions a annoté explicitement « The operation was
+canceled ». Les ressources aux relevés précédant l'arrêt montrent un pic RSS
+d'arbre de 8,71 Go, puis 6,8–7,4 Go ; la mémoire disponible hôte est tombée de
+14,5 Go à 3,75 Go au dernier relevé. Le cgroup était jusque-là mal lu à la
+racine, ce qui explique les compteurs `null` : le correctif lit maintenant le
+chemin courant de `/proc/self/cgroup` et les compteurs de son sous-groupe. Il
+reste à vérifier ces compteurs dans un nouveau run. On ne peut pas conclure à
+un OOM : l'événement observé est une annulation d'Actions, sans diagnostic OOM,
+et la mémoire disponible hôte n'est pas une limite cgroup.
+
+**Suite et limites.** Avant d'attribuer la cause du SIGTERM, inspecter les
+événements du runner/Actions et les prochains compteurs cgroup. Rejouer d'abord
+analytics seule sous monitoring corrigé, sans modifier le budget OOC de 1024 Mo
+ni augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`. Le budget
 `POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et
 `POLARS_MAX_BLOCKING_THREAD_COUNT` restent inchangés ; `subhour_withdrawal`
-reste désactivé.
+reste désactivé. Conserver la mesure HF comme résultat provisoire, et comparer
+un second run avant de considérer Xet haute performance / 16 workers comme
+réglage définitivement validé.
