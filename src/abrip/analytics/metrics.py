@@ -688,12 +688,6 @@ def compute_all(
                 ecriture.annuler()
                 raise
 
-        with _chronometrer_sous_etape("upstream"):
-            upstream = compute_upstream(settings, start, end, window, collectors)
-            written["metric_upstream"] = _persist(
-                settings, catalog, "metric_upstream", upstream, run.run_id
-            )
-
         ref_asn = _load_reference(settings, "ref_asn")
 
         with _chronometrer_sous_etape("coverage"):
@@ -706,6 +700,12 @@ def compute_all(
             visibility = compute_visibility(settings, start, end, collectors)
             written["metric_visibility"] = _persist(
                 settings, catalog, "metric_visibility", visibility, run.run_id
+            )
+
+        with _chronometrer_sous_etape("upstream"):
+            upstream = compute_upstream(settings, start, end, window, collectors)
+            written["metric_upstream"] = _persist(
+                settings, catalog, "metric_upstream", upstream, run.run_id
             )
 
         with _chronometrer_sous_etape("country"):

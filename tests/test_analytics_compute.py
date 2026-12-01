@@ -109,9 +109,9 @@ def test_compute_all_journalise_les_sous_etapes_et_produit_les_metriques(tmp_pat
     assert etapes == [
         "churn",
         "aspath",
-        "upstream",
         "coverage",
         "visibility",
+        "upstream",
         "country",
         "rpki_coverage",
         "daily_summaries",

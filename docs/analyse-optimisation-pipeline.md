@@ -646,11 +646,12 @@ cours. `compute_all` émet désormais un événement `analytics_step_started` pu
 `analytics_step_finished` avec `analytics_step`, `analytics_step_status` et
 `duration_s` pour `churn`, `aspath`, `upstream`, `coverage`, `visibility`,
 `country`, `rpki_coverage` et `daily_summaries`. Le même changement libère
-`churn` et `aspath` après leur écriture, calcule `visibility` seulement après
-`coverage`, et libère `upstream`, `visibility`, `coverage`, `country`, puis les
-références RPKI dès leur dernier usage. Les calculs et les sorties ne changent
-pas ; ce changement doit être validé par un run instrumenté et
-`tests/test_analytics_compute.py`.
+`churn` et `aspath` après leur écriture, calcule `coverage` et `visibility` avant
+`upstream` pour ne pas faire coexister le group-by de visibilité avec le
+DataFrame upstream volumineux, et libère `upstream`, `visibility`, `coverage`,
+`country`, puis les références RPKI dès leur dernier usage. Les calculs et les
+sorties ne changent pas ; ce changement doit être validé par un run instrumenté
+et `tests/test_analytics_compute.py`.
 
 **Run instrumenté `46616894543` et perte des logs.** Sur la branche
 `fix/aggregation-ooc-budget`, analytics seule pour `2026-11-20` a de nouveau
@@ -771,7 +772,8 @@ son group-by global. Le pic cgroup est de 15,72 Gio, avec
 `oom_kill=0` et `oom_group_kill=0`; l'échec reste donc une interruption
 volontaire de la garde Polars.
 
-**Correction suivante : découper `aspath` par fenêtres temporelles.** Chaque
+**Run `46715654330` : le découpage temporel permet à `aspath` de terminer.**
+Chaque
 sink traite désormais un lot d'une heure au maximum, ou une fenêtre complète
 pour les granularités supérieures, avec des bornes alignées sur
 `window_start`. Les collecteurs restent agrégés ensemble dans chaque lot :
@@ -779,4 +781,11 @@ aucun résultat n'est dupliqué et les distincts restent exacts. Le staging
 accumule les fragments et ne remplace les partitions publiées qu'après le
 dernier lot réussi. Le chemin DataFrame de `compute_aspath` reste disponible
 pour les tests et petits volumes. Les budgets OOC et les nombres de threads
-restent inchangés ; `subhour_withdrawal` reste désactivé.
+restent inchangés ; `subhour_withdrawal` reste désactivé. `aspath` termine en
+356,16 s et `upstream` en 111,87 s, mais `visibility` atteint ensuite le seuil
+Polars (pic cgroup 15,71 Gio, compteurs OOM nuls) alors que le DataFrame
+`upstream` est encore vivant.
+
+**Correction suivante : calculer `visibility` avant `upstream`.** Ce calcul ne
+dépend pas d'`upstream`; le réordonner réduit le pic simultané sans modifier les
+résultats ni le budget.
