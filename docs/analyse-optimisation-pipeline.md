@@ -764,12 +764,19 @@ seuil pendant le group-by, avant le premier fragment. Le calcul est donc
 volumineux dans son état d'agrégation, et non seulement dans la matérialisation
 de son résultat.
 
-**Prochaine expérimentation : supprimer la clé texte de `aspath`.** Le schéma
-curé stocke déjà `as_path_dedup` en `List[UInt32]`. `compute_aspath` comptait
-jusqu'ici les chemins distincts après conversion de chaque liste en chaîne ;
-la prochaine version utilise directement `n_unique` sur la liste, sans créer
-`path_str`. Cela conserve l'égalité des chemins tout en supprimant une
-allocation texte massive dans le group-by. Le chemin DataFrame de
-`compute_aspath` reste disponible pour les tests et petits volumes. Les budgets
-OOC et les nombres de threads restent inchangés ; `subhour_withdrawal` reste
-désactivé.
+**Run `46709554974` : la suppression de la clé texte ne suffit pas.** Le schéma
+curé stocke bien `as_path_dedup` en `List[UInt32]`, et `n_unique` évite
+l'allocation de `path_str`, mais `aspath` dépasse encore le seuil Polars pendant
+son group-by global. Le pic cgroup est de 15,72 Gio, avec
+`oom_kill=0` et `oom_group_kill=0`; l'échec reste donc une interruption
+volontaire de la garde Polars.
+
+**Correction suivante : découper `aspath` par fenêtres temporelles.** Chaque
+sink traite désormais un lot d'une heure au maximum, ou une fenêtre complète
+pour les granularités supérieures, avec des bornes alignées sur
+`window_start`. Les collecteurs restent agrégés ensemble dans chaque lot :
+aucun résultat n'est dupliqué et les distincts restent exacts. Le staging
+accumule les fragments et ne remplace les partitions publiées qu'après le
+dernier lot réussi. Le chemin DataFrame de `compute_aspath` reste disponible
+pour les tests et petits volumes. Les budgets OOC et les nombres de threads
+restent inchangés ; `subhour_withdrawal` reste désactivé.

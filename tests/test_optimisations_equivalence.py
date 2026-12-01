@@ -16,7 +16,7 @@ valeur produite.
 from __future__ import annotations
 
 import ipaddress
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,7 +24,13 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from abrip.analytics.metrics import compute_aspath, compute_churn, compute_upstream
+from abrip.analytics.metrics import (
+    _aspath_slices,
+    compute_aspath,
+    compute_aspath_lazy,
+    compute_churn,
+    compute_upstream,
+)
 from abrip.anomaly.base import DetectionContext, robust_zscore
 from abrip.anomaly.detectors import ChurnSpikeDetector
 from abrip.models import BGP_ELEMENTS_SCHEMA, RoaEntry, RpkiStatus
@@ -272,6 +278,33 @@ def test_aspath_equivaut_group_by_dynamic(settings):
         got.with_columns(pl.col("origins").list.sort()).sort(["prefix", "window_start"]),
         ref.with_columns(pl.col("origins").list.sort()).sort(["prefix", "window_start"]),
     )
+
+
+def test_aspath_lazy_filtre_les_lots_temporels(settings):
+    lazy = compute_aspath_lazy(
+        settings,
+        DAY,
+        DAY,
+        "1h",
+        ts_from=datetime(2026, 8, 24),
+        ts_to=datetime(2026, 8, 24, 1),
+    )
+
+    result = lazy.collect(engine="streaming")
+    assert result.height == 3
+    assert result.get_column("window_start").unique().to_list() == [datetime(2026, 8, 24)]
+
+
+def test_aspath_slices_ne_coupent_pas_une_fenetre():
+    midnight = datetime.combine(DAY, datetime.min.time())
+    assert list(_aspath_slices(DAY, DAY, "15m")) == [
+        (midnight + timedelta(hours=hour), midnight + timedelta(hours=hour + 1))
+        for hour in range(24)
+    ]
+    assert list(_aspath_slices(DAY, DAY, "6h")) == [
+        (midnight + timedelta(hours=hour), midnight + timedelta(hours=hour + 6))
+        for hour in range(0, 24, 6)
+    ]
 
 
 def _ref_upstream(lazy: pl.LazyFrame, every: str, window: str) -> pl.DataFrame:

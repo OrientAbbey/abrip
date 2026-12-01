@@ -10,7 +10,7 @@ from __future__ import annotations
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
@@ -32,6 +32,14 @@ from abrip.storage.parquet import (
 log = get_logger(__name__)
 
 WINDOW_ALIASES = {"5m": "5m", "15m": "15m", "1h": "1h", "6h": "6h", "24h": "1d", "1d": "1d"}
+WINDOW_DELTAS = {
+    "5m": timedelta(minutes=5),
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "6h": timedelta(hours=6),
+    "24h": timedelta(days=1),
+    "1d": timedelta(days=1),
+}
 
 
 def _window(value: str) -> str:
@@ -300,10 +308,18 @@ def compute_aspath_lazy(
     end: date,
     window: str = "1h",
     collectors: list[str] | None = None,
+    *,
+    ts_from: datetime | None = None,
+    ts_to: datetime | None = None,
 ) -> pl.LazyFrame:
     every = _window(window)
+    lazy = _elements(settings, start, end, collectors)
+    if ts_from is not None:
+        lazy = lazy.filter(pl.col("ts") >= ts_from)
+    if ts_to is not None:
+        lazy = lazy.filter(pl.col("ts") < ts_to)
     return (
-        _elements(settings, start, end, collectors)
+        lazy
         .filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
         .with_columns(
             pl.col("ts").dt.truncate(every).alias("window_start"),
@@ -321,6 +337,21 @@ def compute_aspath_lazy(
         )
         .with_columns(pl.lit(window).alias("window"))
     )
+
+
+def _aspath_slices(
+    start: date, end: date, window: str
+) -> Iterator[tuple[datetime, datetime]]:
+    """Découpe la période en lots sans jamais couper une fenêtre d'agrégation."""
+    _window(window)
+    delta = WINDOW_DELTAS[window]
+    slice_delta = max(delta, timedelta(hours=1))
+    cursor = datetime.combine(start, datetime.min.time())
+    stop = datetime.combine(end + timedelta(days=1), datetime.min.time())
+    while cursor < stop:
+        next_cursor = min(cursor + slice_delta, stop)
+        yield cursor, next_cursor
+        cursor = next_cursor
 
 
 # ---------------------------------------------------------------------------
@@ -638,13 +669,24 @@ def compute_all(
             del ecritures
 
         with _chronometrer_sous_etape("aspath"):
-            written["metric_aspath"] = _persist_lazy(
-                settings,
-                catalog,
-                "metric_aspath",
-                compute_aspath_lazy(settings, start, end, window, collectors),
-                run.run_id,
-            )
+            ecriture = _EcritureParLots(settings, catalog, "metric_aspath", run.run_id)
+            try:
+                for ts_from, ts_to in _aspath_slices(start, end, window):
+                    ecriture.ajouter_lazy(
+                        compute_aspath_lazy(
+                            settings,
+                            start,
+                            end,
+                            window,
+                            collectors,
+                            ts_from=ts_from,
+                            ts_to=ts_to,
+                        )
+                    )
+                written["metric_aspath"] = ecriture.fermer()
+            except BaseException:
+                ecriture.annuler()
+                raise
 
         with _chronometrer_sous_etape("upstream"):
             upstream = compute_upstream(settings, start, end, window, collectors)
