@@ -324,6 +324,93 @@ def compute_aspath_lazy(
     )
 
 
+def _aspath_partiel(
+    settings: Settings,
+    start: date,
+    end: date,
+    window: str,
+    collector: str,
+) -> pl.LazyFrame:
+    every = _window(window)
+    return (
+        _elements(settings, start, end, [collector])
+        .filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        .with_columns(
+            pl.col("as_path_dedup").cast(pl.List(pl.Utf8)).list.join(" ").alias("path_str"),
+            pl.col("ts").dt.truncate(every).alias("window_start"),
+        )
+        .group_by(["prefix", "window_start"])
+        .agg(
+            path_values=pl.col("path_str").unique(),
+            origin_values=pl.col("origin_asn").unique(),
+            path_lengths=pl.col("as_path_len"),
+            has_as_set=pl.col("has_as_set").any(),
+            announcements=pl.len(),
+            peer_values=pl.col("peer_asn").unique(),
+        )
+    )
+
+
+def _persist_aspath_par_collecteur(
+    settings: Settings,
+    catalog: Catalog,
+    start: date,
+    end: date,
+    window: str,
+    collectors: list[str] | None,
+    run_id: str,
+) -> int:
+    """Agrège AS-path collecteur par collecteur puis fusionne les états compacts."""
+    partial_root = settings.analytics_dir.parent / f".metric-aspath-partials-{uuid4().hex}"
+    partial_files: list[Path] = []
+    try:
+        for index, collector in enumerate(
+            _collecteurs_avec_donnees(settings, start, end, collectors)
+        ):
+            partial_path = partial_root / f"part-{index:05d}.parquet"
+            _aspath_partiel(settings, start, end, window, collector).sink_parquet(
+                partial_path,
+                mkdir=True,
+                engine="streaming",
+            )
+            partial_files.append(partial_path)
+
+        if not partial_files:
+            return 0
+
+        merged = (
+            pl.scan_parquet(partial_files)
+            .group_by(["prefix", "window_start"])
+            .agg(
+                path_values=pl.concat_list("path_values").list.explode(),
+                origin_values=pl.concat_list("origin_values").list.explode(),
+                path_lengths=pl.concat_list("path_lengths").list.explode(),
+                has_as_set=pl.col("has_as_set").any(),
+                announcements=pl.col("announcements").sum(),
+                peer_values=pl.concat_list("peer_values").list.explode(),
+            )
+            .with_columns(
+                pl.col("path_values").list.unique().alias("path_values"),
+                pl.col("origin_values").list.unique().alias("origin_values"),
+                pl.col("path_lengths").list.sort().alias("path_lengths"),
+                pl.col("peer_values").list.unique().alias("peer_values"),
+            )
+            .with_columns(
+                distinct_paths=pl.col("path_values").list.len(),
+                distinct_origins=pl.col("origin_values").list.len(),
+                origins=pl.col("origin_values"),
+                median_path_len=pl.col("path_lengths").list.median(),
+                max_path_len=pl.col("path_lengths").list.max(),
+                peers=pl.col("peer_values").list.len(),
+                window=pl.lit(window),
+            )
+            .drop("path_values", "origin_values", "path_lengths", "peer_values")
+        )
+        return _persist_lazy(settings, catalog, "metric_aspath", merged, run_id)
+    finally:
+        shutil.rmtree(partial_root, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # F4.4 / F4.6 — upstreams et concentration
 # ---------------------------------------------------------------------------
@@ -639,11 +726,13 @@ def compute_all(
             del ecritures
 
         with _chronometrer_sous_etape("aspath"):
-            written["metric_aspath"] = _persist_lazy(
+            written["metric_aspath"] = _persist_aspath_par_collecteur(
                 settings,
                 catalog,
-                "metric_aspath",
-                compute_aspath_lazy(settings, start, end, window, collectors),
+                start,
+                end,
+                window,
+                collectors,
                 run.run_id,
             )
 

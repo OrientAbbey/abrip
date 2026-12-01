@@ -90,7 +90,8 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Remplacer la matérialisation par `collect()` par un `sink_parquet(engine="streaming")` partitionné par jour, en staging, et ajouter des marqueurs par métrique/collecteur. Tests ciblés : persistance, équivalence churn et orchestration.
 - [x] Suite complète locale : `1012 passed, 3 skipped`.
 - [x] Run [`46690194417`](https://github.com/OrientAbbey/abrip/actions/runs/46690194417) : `churn` termine en 348,8 s ; l'échec est ensuite attribué à `aspath`, avec `SIGABRT` Polars et compteurs noyau `oom_kill=0`.
-- [ ] Persister `aspath` directement depuis son `LazyFrame`, puis rejouer analytics seule.
+- [x] Persister `aspath` directement depuis son `LazyFrame` : run [`46693763119`](https://github.com/OrientAbbey/abrip/actions/runs/46693763119), mais le group-by dépasse le seuil avant le premier fragment.
+- [ ] Découper l'état `aspath` par collecteur, fusionner les listes compactes et rejouer analytics seule.
 - [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation

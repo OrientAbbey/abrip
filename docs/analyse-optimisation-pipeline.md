@@ -758,9 +758,19 @@ est de 15,81 Gio, mais les compteurs `oom_kill` et `oom_group_kill` restent à
 zéro. Le processus analytics se termine par `SIGABRT` propagé par Polars, pas
 par un OOM-kill noyau.
 
-**Prochaine expérimentation : sink lazy de `aspath`.** `compute_aspath_lazy`
-construit la même requête que `compute_aspath`, mais `compute_all` la persiste
-directement avec le sink partitionné au lieu de collecter le résultat puis de
-le recopier dans `_persist`. Le chemin DataFrame de `compute_aspath` reste
-disponible pour les tests et petits volumes. Les budgets OOC et les nombres de
-threads restent inchangés ; `subhour_withdrawal` reste désactivé.
+**Run `46693763119` : le sink ne réduit pas l'état du group-by `aspath`.**
+`aspath` démarre bien son sink lazy, mais Polars atteint immédiatement son
+seuil pendant le group-by, avant le premier fragment. Le calcul est donc
+volumineux dans son état d'agrégation, et non seulement dans la matérialisation
+de son résultat.
+
+**Prochaine expérimentation : états `aspath` par collecteur.** Chaque collecteur
+sera d'abord agrégé séparément en listes compactes (chemins, origines, pairs et
+longueurs), écrites sur disque. Une seconde requête fusionnera ces états par
+préfixe et fenêtre : unions pour les distincts, concaténation pour la médiane,
+sommes et maximum pour les autres mesures. Cela conserve les valeurs produites
+par l'agrégation globale tout en évitant de maintenir les lignes brutes des
+cinq collecteurs dans un seul group-by. Le chemin DataFrame de
+`compute_aspath` reste disponible pour les tests et petits volumes. Les budgets
+OOC et les nombres de threads restent inchangés ; `subhour_withdrawal` reste
+désactivé.
