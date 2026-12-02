@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -318,7 +319,16 @@ def run_detection(
     names = detectors or list(DETECTORS)
 
     with RunContext(catalog, "detect.run", start=str(start), end=str(end), detectors=names) as run:
+        debut_contexte = time.monotonic()
+        log.info("détection: contexte démarré", extra={"event": "detection_context_started"})
         context = build_context(settings, start, end, run.run_id, collectors)
+        log.info(
+            "détection: contexte terminé",
+            extra={
+                "event": "detection_context_finished",
+                "duration_seconds": round(time.monotonic() - debut_contexte, 3),
+            },
+        )
         all_events: list[Event] = []
         per_detector: dict[str, int] = {}
 
@@ -328,24 +338,85 @@ def run_detection(
                 continue
             detector = DETECTORS[name](configs.get(name, {}))
             if not detector.enabled:
+                log.info(
+                    "détecteur ignoré (désactivé)",
+                    extra={"detector": name, "event": "detector_skipped"},
+                )
                 continue
+            debut_detecteur = time.monotonic()
+            log.info(
+                "détecteur démarré",
+                extra={"detector": name, "event": "detector_started"},
+            )
             try:
                 events = detector.detect(context)
             except Exception as exc:
                 log.error("détecteur en échec", extra={"detector": name, "error": str(exc)})
+                log.info(
+                    "détecteur terminé",
+                    extra={
+                        "detector": name,
+                        "status": "error",
+                        "duration_seconds": round(time.monotonic() - debut_detecteur, 3),
+                        "event": "detector_finished",
+                    },
+                )
                 continue
             if african_only and context.african_asns:
                 events = [e for e in events if _touches_africa(e, context)]
             per_detector[name] = len(events)
             all_events.extend(events)
+            log.info(
+                "détecteur terminé",
+                extra={
+                    "detector": name,
+                    "status": "ok",
+                    "duration_seconds": round(time.monotonic() - debut_detecteur, 3),
+                    "events": len(events),
+                    "event": "detector_finished",
+                },
+            )
 
         if settings.enrichment.dataplane_enabled and all_events:
+            debut_enrichissement = time.monotonic()
+            log.info(
+                "enrichissement dataplane démarré",
+                extra={"event": "detection_enrichment_started"},
+            )
             all_events = _enrich_dataplane(settings, all_events)
+            log.info(
+                "enrichissement dataplane terminé",
+                extra={
+                    "event": "detection_enrichment_finished",
+                    "duration_seconds": round(time.monotonic() - debut_enrichissement, 3),
+                },
+            )
 
+        debut_correlation = time.monotonic()
+        log.info("corrélation démarrée", extra={"event": "detection_correlation_started"})
         incidents = correlate(all_events, settings.detection)
+        log.info(
+            "corrélation terminée",
+            extra={
+                "event": "detection_correlation_finished",
+                "duration_seconds": round(time.monotonic() - debut_correlation, 3),
+                "incidents": len(incidents),
+            },
+        )
+        debut_persistance = time.monotonic()
+        log.info("persistance démarrée", extra={"event": "detection_persistence_started"})
         rows = persist_events(settings, catalog, all_events, run.run_id)
         persist_incidents(settings, catalog, incidents, run.run_id)
         run.rows_out = rows
+        log.info(
+            "persistance terminée",
+            extra={
+                "event": "detection_persistence_finished",
+                "duration_seconds": round(time.monotonic() - debut_persistance, 3),
+                "event_rows": rows,
+                "incidents": len(incidents),
+            },
+        )
 
     log.info(
         "détection terminée",

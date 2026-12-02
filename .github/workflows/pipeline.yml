@@ -264,11 +264,25 @@ jobs:
       - name: "2/4 Détection"
         if: ${{ contains(env.STAGES, 'detect') }}
         run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/detection-logs"
           uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
             python scripts/deploy/monitorer_ressources.py --phase detect --interval 30 -- \
             python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage detect --no-manifest
+            --stage detect --no-manifest 2>&1 \
+            | tee "$RUNNER_TEMP/detection-logs/detection-console.log"
+
+      - name: "2/4b Conserver les logs de détection"
+        if: ${{ always() && contains(env.STAGES, 'detect') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: detection-logs-${{ matrix.day }}
+          path: |
+            ${{ runner.temp }}/detection-logs/detection-console.log
+            logs/abrip.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: "3/4 Précalcul"
         if: ${{ contains(env.STAGES, 'precompute') }}

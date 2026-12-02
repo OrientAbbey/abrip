@@ -174,6 +174,23 @@ def test_logs_analytics_sont_conserves_meme_en_cas_d_annulation():
     assert "logs/abrip.log" in sauvegarde["with"]["path"]
 
 
+def test_logs_detection_sont_conserves_meme_en_cas_d_annulation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    aggreger = yaml.safe_load(contenu)["jobs"]["aggreger"]
+    detection = next(etape for etape in aggreger["steps"] if etape.get("name") == "2/4 Détection")
+    sauvegarde = next(
+        etape
+        for etape in aggreger["steps"]
+        if etape.get("name") == "2/4b Conserver les logs de détection"
+    )
+
+    assert 'tee "$RUNNER_TEMP/detection-logs/detection-console.log"' in detection["run"]
+    assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'detect') }}"
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert "detection-console.log" in sauvegarde["with"]["path"]
+    assert "logs/abrip.log" in sauvegarde["with"]["path"]
+
+
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
     workflow = (RACINE / ".github" / "workflows" / "benchmark-sort.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in workflow
