@@ -8,7 +8,9 @@ l'ont déclenché, pour qu'un ingénieur puisse trancher lui-même.
 from __future__ import annotations
 
 import ipaddress
+import tempfile
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, cast
 
 import polars as pl
@@ -25,6 +27,8 @@ from abrip.reference.anycast import is_anycast_candidate
 from abrip.reference.relationships import valley_free_violation
 
 log = get_logger(__name__)
+
+_CHURN_INPUT_BATCH_ROWS = 500_000
 
 
 class MoasDetector(Detector):
@@ -622,9 +626,10 @@ class ChurnSpikeDetector(Detector):
         """Agrège le churn par collecteur avant de fusionner les fenêtres.
 
         Le calcul monolithique gardait simultanément l'état du group-by et les
-        listes ``collectors`` pour toute la journée. Les collecteurs sont déjà
-        une dimension indépendante de la clé métier ; les traiter un par un
-        réduit l'état maximal sans modifier les valeurs :
+        listes ``collectors`` pour toute la journée. Les collecteurs sont lus
+        par lots d'entrée indépendants, puis les agrégats intermédiaires sont
+        relus depuis le disque. Les regroupements finaux recomposent les clés
+        éventuellement présentes dans plusieurs lots sans modifier les valeurs :
 
         - les mises à jour et retraits sont additives ;
         - les pairs sont dédoublonnés après union des listes par collecteur ;
@@ -648,107 +653,174 @@ class ChurnSpikeDetector(Detector):
         if not collectors:
             return pl.DataFrame()
 
-        partials: list[pl.DataFrame] = []
-        origin_partials: list[pl.DataFrame] = []
-        for collector in collectors:
+        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
+            temporary_path = Path(temporary)
+            main_paths: list[str] = []
+            origin_paths: list[str] = []
+            for collector in collectors:
+                log.info(
+                    "churn: agrégation principale démarrée: %s",
+                    collector,
+                    extra={
+                        "event": "churn_collector_aggregation_started",
+                        "collector": collector,
+                    },
+                )
+                collector_main_rows = 0
+                collector_origin_rows = 0
+                log.info(
+                    "churn: comptes d'origines démarrés: %s",
+                    collector,
+                    extra={
+                        "event": "churn_origin_counts_started",
+                        "collector": collector,
+                    },
+                )
+                collector_base = base.filter(pl.col("collector") == collector).select(
+                    ["prefix", "window_start", "peer_asn", "elem_type", "origin_asn"]
+                )
+                for batch_number, batch in enumerate(
+                    collector_base.collect_batches(
+                        chunk_size=_CHURN_INPUT_BATCH_ROWS,
+                        maintain_order=False,
+                        engine="streaming",
+                    )
+                ):
+                    log.info(
+                        "churn: lot démarré: %s/%d",
+                        collector,
+                        batch_number,
+                        extra={
+                            "event": "churn_collector_bucket_started",
+                            "collector": collector,
+                            "bucket": batch_number,
+                        },
+                    )
+                    partial = (
+                        batch.lazy()
+                        .group_by(["prefix", "window_start"])
+                        .agg(
+                            updates=pl.len(),
+                            _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
+                            withdrawals=(pl.col("elem_type") == "W").sum(),
+                        )
+                        .collect(engine="streaming")
+                        .with_columns(pl.lit(collector).alias("collector"))
+                    )
+                    if not partial.is_empty():
+                        path = temporary_path / f"main-{len(main_paths):04d}.parquet"
+                        partial.write_parquet(path)
+                        main_paths.append(str(path))
+                        collector_main_rows += partial.height
+                    del partial
+
+                    origin_partial = (
+                        batch.lazy()
+                        .filter(pl.col("origin_asn").is_not_null())
+                        .group_by(["prefix", "window_start", "origin_asn"])
+                        .agg(_origin_count=pl.len())
+                        .collect(engine="streaming")
+                    )
+                    if not origin_partial.is_empty():
+                        path = temporary_path / f"origin-{len(origin_paths):04d}.parquet"
+                        origin_partial.write_parquet(path)
+                        origin_paths.append(str(path))
+                        collector_origin_rows += origin_partial.height
+                    del origin_partial
+                    log.info(
+                        "churn: lot terminé: %s/%d (%d fenêtres, %d origines)",
+                        collector,
+                        batch_number,
+                        collector_main_rows,
+                        collector_origin_rows,
+                        extra={
+                            "event": "churn_collector_bucket_finished",
+                            "collector": collector,
+                            "bucket": batch_number,
+                            "windows": collector_main_rows,
+                            "origins": collector_origin_rows,
+                        },
+                    )
+                log.info(
+                    "churn: agrégation principale terminée: %s (%d fenêtres)",
+                    collector,
+                    collector_main_rows,
+                    extra={
+                        "event": "churn_collector_aggregation_finished",
+                        "collector": collector,
+                        "windows": collector_main_rows,
+                    },
+                )
+                log.info(
+                    "churn: comptes d'origines terminés: %s (%d lignes)",
+                    collector,
+                    collector_origin_rows,
+                    extra={
+                        "event": "churn_origin_counts_finished",
+                        "collector": collector,
+                        "rows": collector_origin_rows,
+                    },
+                )
+
             log.info(
-                "churn: agrégation principale démarrée: %s",
-                collector,
-                extra={"event": "churn_collector_aggregation_started", "collector": collector},
+                "churn: fusion des agrégations démarrée",
+                extra={"event": "churn_partial_merge_started"},
             )
-            collector_base = base.filter(pl.col("collector") == collector)
-            partials.append(
-                collector_base.group_by(["prefix", "window_start"])
+            frame = (
+                pl.scan_parquet(main_paths)
+                .group_by(["prefix", "window_start"])
                 .agg(
-                    updates=pl.len(),
-                    _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
-                    withdrawals=(pl.col("elem_type") == "W").sum(),
+                    updates=pl.col("updates").sum(),
+                    peers=pl.col("_peer_asns").explode().explode().n_unique(),
+                    collectors=pl.col("collector").unique(),
+                    withdrawals=pl.col("withdrawals").sum(),
                 )
                 .collect(engine="streaming")
-                .with_columns(pl.lit(collector).alias("collector"))
             )
             log.info(
-                "churn: agrégation principale terminée: %s (%d fenêtres)",
-                collector,
-                partials[-1].height,
-                extra={
-                    "event": "churn_collector_aggregation_finished",
-                    "collector": collector,
-                    "windows": partials[-1].height,
-                },
+                "churn: fusion des agrégations terminée (%d fenêtres)",
+                frame.height,
+                extra={"event": "churn_partial_merge_finished", "windows": frame.height},
             )
             log.info(
-                "churn: comptes d'origines démarrés: %s",
-                collector,
-                extra={"event": "churn_origin_counts_started", "collector": collector},
+                "churn: fusion des origines démarrée",
+                extra={"event": "churn_origin_merge_started"},
             )
-            origin_partials.append(
-                collector_base.filter(pl.col("origin_asn").is_not_null())
-                .group_by(["prefix", "window_start", "origin_asn"])
-                .agg(_origin_count=pl.len())
-                .collect(engine="streaming")
+            if origin_paths:
+                origins = (
+                    pl.scan_parquet(origin_paths)
+                    .group_by(["prefix", "window_start", "origin_asn"])
+                    .agg(_origin_count=pl.col("_origin_count").sum())
+                    .sort(
+                        ["prefix", "window_start", "_origin_count", "origin_asn"],
+                        descending=[False, False, True, False],
+                    )
+                    .group_by(["prefix", "window_start"], maintain_order=True)
+                    .agg(origin_asn=pl.col("origin_asn").first())
+                    .collect(engine="streaming")
+                )
+            else:
+                origins = (
+                    frame.select(["prefix", "window_start"])
+                    .head(0)
+                    .with_columns(pl.lit(None, dtype=pl.Int64).alias("origin_asn"))
+                )
+            log.info(
+                "churn: fusion des origines terminée (%d fenêtres)",
+                origins.height,
+                extra={"event": "churn_origin_merge_finished", "windows": origins.height},
             )
             log.info(
-                "churn: comptes d'origines terminés: %s (%d lignes)",
-                collector,
-                origin_partials[-1].height,
-                extra={
-                    "event": "churn_origin_counts_finished",
-                    "collector": collector,
-                    "rows": origin_partials[-1].height,
-                },
+                "churn: jointure finale démarrée",
+                extra={"event": "churn_final_join_started"},
             )
-
-        log.info(
-            "churn: fusion des agrégations démarrée",
-            extra={"event": "churn_partial_merge_started"},
-        )
-        frame = (
-            pl.concat(partials, how="vertical_relaxed")
-            .group_by(["prefix", "window_start"])
-            .agg(
-                updates=pl.col("updates").sum(),
-                peers=pl.col("_peer_asns").explode().explode().n_unique(),
-                collectors=pl.col("collector").unique(),
-                withdrawals=pl.col("withdrawals").sum(),
+            result = frame.join(origins, on=["prefix", "window_start"], how="left")
+            log.info(
+                "churn: jointure finale terminée (%d fenêtres)",
+                result.height,
+                extra={"event": "churn_final_join_finished", "windows": result.height},
             )
-        )
-        log.info(
-            "churn: fusion des agrégations terminée (%d fenêtres)",
-            frame.height,
-            extra={"event": "churn_partial_merge_finished", "windows": frame.height},
-        )
-        log.info(
-            "churn: fusion des origines démarrée",
-            extra={"event": "churn_origin_merge_started"},
-        )
-        origins = (
-            pl.concat(origin_partials, how="vertical_relaxed")
-            .group_by(["prefix", "window_start", "origin_asn"])
-            .agg(_origin_count=pl.col("_origin_count").sum())
-            .sort(
-                ["prefix", "window_start", "_origin_count", "origin_asn"],
-                descending=[False, False, True, False],
-            )
-            .group_by(["prefix", "window_start"], maintain_order=True)
-            .agg(origin_asn=pl.col("origin_asn").first())
-        )
-        log.info(
-            "churn: fusion des origines terminée (%d fenêtres)",
-            origins.height,
-            extra={"event": "churn_origin_merge_finished", "windows": origins.height},
-        )
-        log.info(
-            "churn: jointure finale démarrée",
-            extra={"event": "churn_final_join_started"},
-        )
-        result = frame.join(origins, on=["prefix", "window_start"], how="left")
-        log.info(
-            "churn: jointure finale terminée (%d fenêtres)",
-            result.height,
-            extra={"event": "churn_final_join_finished", "windows": result.height},
-        )
-        return result
+            return result
 
 
 class VisibilityDropDetector(Detector):

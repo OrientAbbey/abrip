@@ -24,6 +24,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+import abrip.anomaly.detectors as detector_module
 from abrip.analytics.metrics import (
     _aspath_slices,
     compute_aspath,
@@ -438,7 +439,8 @@ def _ref_spikes(frame: pl.DataFrame, threshold: float, minimum: int):
     return sorted(found)
 
 
-def test_churn_aggregation_par_collecteur_conserve_les_valeurs():
+def test_churn_aggregation_par_collecteur_recompose_les_lots(monkeypatch):
+    monkeypatch.setattr(detector_module, "_CHURN_INPUT_BATCH_ROWS", 3)
     frame = _spike_elements().with_columns(
         pl.Series(
             "collector",
