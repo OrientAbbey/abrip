@@ -31,9 +31,9 @@ from abrip.analytics.metrics import (
     compute_churn,
     compute_upstream,
 )
-from abrip.anomaly.base import DetectionContext, robust_zscore
+from abrip.anomaly.base import DetectionContext, confidence_from_peers, robust_zscore
 from abrip.anomaly.detectors import ChurnSpikeDetector, MoasDetector
-from abrip.models import BGP_ELEMENTS_SCHEMA, RoaEntry, RpkiStatus
+from abrip.models import BGP_ELEMENTS_SCHEMA, Event, RoaEntry, RpkiStatus
 from abrip.reference.irr import IrrValidator
 from abrip.reference.rpki import RpkiValidator
 
@@ -612,7 +612,7 @@ def test_index_irr_entier_equivaut_index_textuel(prefix):
 # ---------------------------------------------------------------------------
 # 4. MOAS : préfixes multi-origines filtrés avant l'agrégation détaillée
 # ---------------------------------------------------------------------------
-def _moas_monolithique(context: DetectionContext, min_peers: int):
+def _moas_monolithique(context: DetectionContext, min_peers: int) -> list[Event]:
     """Ancien plan de ``MoasDetector`` : détail agrégé pour tous les couples.
 
     Conservé ici comme référence : l'optimisation ne doit changer ni les
@@ -641,7 +641,7 @@ def _moas_monolithique(context: DetectionContext, min_peers: int):
     if multi.is_empty():
         return []
     detector = MoasDetector({"min_peers_per_origin": min_peers})
-    events = []
+    events: list[Event] = []
     for prefix, group in frame.join(multi, on="prefix", how="inner").group_by("prefix"):
         prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
         rows = group.sort("announcements", descending=True).to_dicts()
@@ -653,28 +653,45 @@ def _moas_monolithique(context: DetectionContext, min_peers: int):
             and not detector._legitimate(context, prefix_str, incumbent, row)
         ]
         for challenger in challengers:
+            origins = [int(incumbent["origin_asn"]), int(challenger["origin_asn"])]
+            rpki_status = detector._rpki(context, prefix_str, int(challenger["origin_asn"]))
+            score = detector._score(challenger, incumbent, rpki_status)
+            collectors = sorted(set(challenger["collectors"]))
             events.append(
-                (
-                    prefix_str,
-                    tuple(sorted((int(incumbent["origin_asn"]), int(challenger["origin_asn"])))),
-                    int(challenger["peers"]),
-                    int(challenger["announcements"]),
-                    tuple(sorted(set(challenger["collectors"]))),
+                detector.build_event(
+                    context=context,
+                    prefix=prefix_str,
+                    asns=origins,
+                    first_seen=challenger["first_seen"],
+                    last_seen=challenger["last_seen"],
+                    score=score,
+                    confidence=confidence_from_peers(int(challenger["peers"]), len(collectors)),
+                    collectors=collectors,
+                    evidence={
+                        "incumbent_origin": int(incumbent["origin_asn"]),
+                        "incumbent_peers": int(incumbent["peers"]),
+                        "incumbent_announcements": int(incumbent["announcements"]),
+                        "competing_origin": int(challenger["origin_asn"]),
+                        "competing_peers": int(challenger["peers"]),
+                        "competing_announcements": int(challenger["announcements"]),
+                        "rpki_status": rpki_status,
+                        "collectors": collectors,
+                    },
+                    explanation=(
+                        f"Le préfixe {prefix_str} est annoncé par AS{challenger['origin_asn']} "
+                        f"alors que l'origine habituelle sur la fenêtre est "
+                        f"AS{incumbent['origin_asn']}. Statut RPKI de l'origine concurrente : "
+                        f"{rpki_status}. Candidat à investiguer, pas un détournement confirmé."
+                    ),
                 )
             )
-    return sorted(events)
+    return events
 
 
-def _moas_normalise(events):
+def _moas_snapshot(events: list[Event]) -> list[dict[str, Any]]:
     return sorted(
-        (
-            event.prefix,
-            tuple(sorted(event.asns_involved)),
-            int(event.evidence["competing_peers"]),
-            int(event.evidence["competing_announcements"]),
-            tuple(sorted(event.collectors)),
-        )
-        for event in events
+        (event.model_dump(mode="json") for event in events),
+        key=lambda event: event["event_id"],
     )
 
 
@@ -769,7 +786,7 @@ def test_moas_decompose_equivaut_au_plan_monolithique(caplog):
     with caplog.at_level(logging.INFO, logger="abrip.anomaly.detectors"):
         events = MoasDetector(config).detect(context)
 
-    assert _moas_normalise(events) == reference
+    assert _moas_snapshot(events) == _moas_snapshot(reference)
     # Contrôle de non-vacuité : l'événement simple et l'événement détaillé
     # doivent bien être présents, et l'anycast connu doit rester filtré.
     prefixes = {event.prefix for event in events}
