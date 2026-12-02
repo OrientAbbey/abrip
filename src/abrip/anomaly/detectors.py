@@ -640,12 +640,22 @@ class ChurnSpikeDetector(Detector):
             .get_column("collector")
             .to_list()
         )
+        log.info(
+            "churn: collecteurs identifiés (%d)",
+            len(collectors),
+            extra={"event": "churn_collectors_identified", "collectors": len(collectors)},
+        )
         if not collectors:
             return pl.DataFrame()
 
         partials: list[pl.DataFrame] = []
         origin_partials: list[pl.DataFrame] = []
         for collector in collectors:
+            log.info(
+                "churn: agrégation principale démarrée: %s",
+                collector,
+                extra={"event": "churn_collector_aggregation_started", "collector": collector},
+            )
             collector_base = base.filter(pl.col("collector") == collector)
             partials.append(
                 collector_base.group_by(["prefix", "window_start"])
@@ -657,13 +667,42 @@ class ChurnSpikeDetector(Detector):
                 .collect(engine="streaming")
                 .with_columns(pl.lit(collector).alias("collector"))
             )
+            log.info(
+                "churn: agrégation principale terminée: %s (%d fenêtres)",
+                collector,
+                partials[-1].height,
+                extra={
+                    "event": "churn_collector_aggregation_finished",
+                    "collector": collector,
+                    "windows": partials[-1].height,
+                },
+            )
+            log.info(
+                "churn: comptes d'origines démarrés: %s",
+                collector,
+                extra={"event": "churn_origin_counts_started", "collector": collector},
+            )
             origin_partials.append(
                 collector_base.filter(pl.col("origin_asn").is_not_null())
                 .group_by(["prefix", "window_start", "origin_asn"])
                 .agg(_origin_count=pl.len())
                 .collect(engine="streaming")
             )
+            log.info(
+                "churn: comptes d'origines terminés: %s (%d lignes)",
+                collector,
+                origin_partials[-1].height,
+                extra={
+                    "event": "churn_origin_counts_finished",
+                    "collector": collector,
+                    "rows": origin_partials[-1].height,
+                },
+            )
 
+        log.info(
+            "churn: fusion des agrégations démarrée",
+            extra={"event": "churn_partial_merge_started"},
+        )
         frame = (
             pl.concat(partials, how="vertical_relaxed")
             .group_by(["prefix", "window_start"])
@@ -673,6 +712,15 @@ class ChurnSpikeDetector(Detector):
                 collectors=pl.col("collector").unique(),
                 withdrawals=pl.col("withdrawals").sum(),
             )
+        )
+        log.info(
+            "churn: fusion des agrégations terminée (%d fenêtres)",
+            frame.height,
+            extra={"event": "churn_partial_merge_finished", "windows": frame.height},
+        )
+        log.info(
+            "churn: fusion des origines démarrée",
+            extra={"event": "churn_origin_merge_started"},
         )
         origins = (
             pl.concat(origin_partials, how="vertical_relaxed")
@@ -685,7 +733,22 @@ class ChurnSpikeDetector(Detector):
             .group_by(["prefix", "window_start"], maintain_order=True)
             .agg(origin_asn=pl.col("origin_asn").first())
         )
-        return frame.join(origins, on=["prefix", "window_start"], how="left")
+        log.info(
+            "churn: fusion des origines terminée (%d fenêtres)",
+            origins.height,
+            extra={"event": "churn_origin_merge_finished", "windows": origins.height},
+        )
+        log.info(
+            "churn: jointure finale démarrée",
+            extra={"event": "churn_final_join_started"},
+        )
+        result = frame.join(origins, on=["prefix", "window_start"], how="left")
+        log.info(
+            "churn: jointure finale terminée (%d fenêtres)",
+            result.height,
+            extra={"event": "churn_final_join_finished", "windows": result.height},
+        )
+        return result
 
 
 class VisibilityDropDetector(Detector):
