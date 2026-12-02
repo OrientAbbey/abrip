@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -352,12 +354,13 @@ def run_detection(
                 "duration_seconds": round(time.monotonic() - debut_contexte, 3),
             },
         )
-        event_frames: list[pl.DataFrame] = []
+        event_frame_paths: list[str] = []
         correlation_events: list[_CorrelationEvent] = []
         all_events: list[Event] = []
         per_detector: dict[str, int] = {}
         total_events = 0
         dataplane_enabled = settings.enrichment.dataplane_enabled
+        frames_dir = Path(tempfile.mkdtemp(prefix="abrip-detect-frames-"))
 
         for name in names:
             if name not in DETECTORS:
@@ -406,7 +409,9 @@ def run_detection(
             elif events:
                 correlation_events.extend(_correlation_event(e) for e in events)
                 frame = events_to_frame(events)
-                event_frames.append(frame)
+                frame_path = frames_dir / f"{len(event_frame_paths):04d}-{name}.parquet"
+                frame.write_parquet(frame_path)
+                event_frame_paths.append(str(frame_path))
                 del events, frame
             log.info(
                 "détecteur terminé: %s (status=ok)",
@@ -451,21 +456,24 @@ def run_detection(
         del correlation_events
         debut_persistance = time.monotonic()
         log.info("persistance démarrée", extra={"event": "detection_persistence_started"})
-        if dataplane_enabled:
-            rows = persist_events(settings, catalog, all_events, run.run_id)
-        else:
-            rows = persist_event_frames(settings, catalog, event_frames, run.run_id)
-        persist_incidents(settings, catalog, incidents, run.run_id)
-        run.rows_out = rows
-        log.info(
-            "persistance terminée",
-            extra={
-                "event": "detection_persistence_finished",
-                "duration_seconds": round(time.monotonic() - debut_persistance, 3),
-                "event_rows": rows,
-                "incidents": len(incidents),
-            },
-        )
+        try:
+            if dataplane_enabled:
+                rows = persist_events(settings, catalog, all_events, run.run_id)
+            else:
+                rows = persist_event_frames(settings, catalog, event_frame_paths, run.run_id)
+            persist_incidents(settings, catalog, incidents, run.run_id)
+            run.rows_out = rows
+            log.info(
+                "persistance terminée",
+                extra={
+                    "event": "detection_persistence_finished",
+                    "duration_seconds": round(time.monotonic() - debut_persistance, 3),
+                    "event_rows": rows,
+                    "incidents": len(incidents),
+                },
+            )
+        finally:
+            shutil.rmtree(frames_dir, ignore_errors=True)
 
     log.info(
         "détection terminée",
@@ -618,15 +626,20 @@ def events_to_frame(events: list[Event]) -> pl.DataFrame:
 
 
 def persist_event_frames(
-    settings: Settings, catalog: Catalog, frames: list[pl.DataFrame], run_id: str
+    settings: Settings,
+    catalog: Catalog,
+    frames: Sequence[pl.DataFrame | str | Path],
+    run_id: str,
 ) -> int:
     """Écrit des événements déjà convertis en trames, en fusionnant par ``event_id``."""
     target = settings.analytics_dir / "events"
     existing = target / "part-00000.parquet"
 
-    merged = [pl.read_parquet(existing)] if existing.exists() else []
-    merged.extend(frame for frame in frames if not frame.is_empty())
-    frames.clear()
+    merged: list[pl.DataFrame] = [pl.read_parquet(existing)] if existing.exists() else []
+    for item in frames:
+        frame = pl.read_parquet(str(item)) if isinstance(item, (str, Path)) else item
+        if not frame.is_empty():
+            merged.append(frame)
     if not merged:
         return 0
 
