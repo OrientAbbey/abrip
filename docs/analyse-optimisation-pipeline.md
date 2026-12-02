@@ -845,3 +845,31 @@ le fichier est écrit sous `ABRIP_DATA_DIR/logs/abrip.log`, pas sous le chemin
 relatif `logs/abrip.log`. La reproduction contrôlée avec ces deux améliorations
 reste nécessaire avant d'optimiser un calcul, afin de garder des résultats
 inchangés et ne pas deviner quelle agrégation doit être modifiée.
+
+**Run `46856915673` : MOAS explicitement nommé, agrégation monolithique en
+échec.** La console contient désormais `détecteur démarré: moas`, puis, environ
+71 s plus tard, le garde-fou Polars ; aucun autre détecteur n'a démarré. Le
+sous-processus est constaté en `SIGABRT: 6` à 10:33:45, avec
+`oom=0`, `oom_kill=0` et `oom_group_kill=0`. L'arrêt est donc attribué au
+détecteur MOAS, sans distinguer encore laquelle de ses agrégations de listes
+franchit le seuil.
+
+Le plan d'origine matérialisait une ligne par couple `(préfixe, origine)` pour
+toute la journée, avec la liste des collecteurs et jusqu'à cinq chemins. La
+sortie analytics du même jour compte 31 750 174 couples de ce type, alors que
+seuls les préfixes annoncés par plusieurs origines peuvent produire un
+événement MOAS. Le plan est décomposé en deux passes strictement équivalentes :
+
+1. un décompte `n_unique(origin_asn)` par préfixe, sans colonne de liste, qui
+   ne retient que les préfixes multi-origines ;
+2. l'agrégation détaillée (pairs, collecteurs, dates, annonces, chemins),
+   limitée par semi-jointure aux préfixes retenus à l'étape 1.
+
+Les marqueurs `moas_multi_prefixes_started/finished` et
+`moas_details_started/finished` publient le nombre de préfixes et de couples
+effectivement agrégés ; ils localisent l'étape active si un nouvel arrêt natif
+survient. `tests/test_optimisations_equivalence.py` compare cette décomposition
+au plan monolithique d'origine, y compris le filtre anycast qui consomme les
+chemins. Aucun seuil, filtre ou résultat métier n'est modifié ; budget OOC,
+threads et `subhour_withdrawal` restent inchangés. La validation cloud de ce
+plan reste à faire.

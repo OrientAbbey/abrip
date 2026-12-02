@@ -32,7 +32,7 @@ from abrip.analytics.metrics import (
     compute_upstream,
 )
 from abrip.anomaly.base import DetectionContext, robust_zscore
-from abrip.anomaly.detectors import ChurnSpikeDetector
+from abrip.anomaly.detectors import ChurnSpikeDetector, MoasDetector
 from abrip.models import BGP_ELEMENTS_SCHEMA, RoaEntry, RpkiStatus
 from abrip.reference.irr import IrrValidator
 from abrip.reference.rpki import RpkiValidator
@@ -607,3 +607,175 @@ def test_index_irr_entier_equivaut_index_textuel(prefix):
     validator = IrrValidator(_IRR_ROUTES)
     index = _irr_text_index(_IRR_ROUTES)
     assert validator.covering_routes(prefix) == _irr_text_covering(index, prefix)
+
+
+# ---------------------------------------------------------------------------
+# 4. MOAS : préfixes multi-origines filtrés avant l'agrégation détaillée
+# ---------------------------------------------------------------------------
+def _moas_monolithique(context: DetectionContext, min_peers: int):
+    """Ancien plan de ``MoasDetector`` : détail agrégé pour tous les couples.
+
+    Conservé ici comme référence : l'optimisation ne doit changer ni les
+    événements ni leurs preuves, seulement l'ensemble des lignes agrégées.
+    """
+    frame = (
+        context.elements.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        .group_by(["prefix", "origin_asn"])
+        .agg(
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            first_seen=pl.col("ts").min(),
+            last_seen=pl.col("ts").max(),
+            announcements=pl.len(),
+            paths=pl.col("as_path_dedup").unique().head(5),
+        )
+        .collect(engine="streaming")
+    )
+    if frame.is_empty():
+        return []
+    multi = (
+        frame.group_by("prefix")
+        .agg(origin_count=pl.col("origin_asn").n_unique())
+        .filter(pl.col("origin_count") > 1)
+    )
+    if multi.is_empty():
+        return []
+    detector = MoasDetector({"min_peers_per_origin": min_peers})
+    events = []
+    for prefix, group in frame.join(multi, on="prefix", how="inner").group_by("prefix"):
+        prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
+        rows = group.sort("announcements", descending=True).to_dicts()
+        incumbent = rows[0]
+        challengers = [
+            row
+            for row in rows[1:]
+            if row["peers"] >= min_peers
+            and not detector._legitimate(context, prefix_str, incumbent, row)
+        ]
+        for challenger in challengers:
+            events.append(
+                (
+                    prefix_str,
+                    tuple(sorted((int(incumbent["origin_asn"]), int(challenger["origin_asn"])))),
+                    int(challenger["peers"]),
+                    int(challenger["announcements"]),
+                    tuple(sorted(set(challenger["collectors"]))),
+                )
+            )
+    return sorted(events)
+
+
+def _moas_normalise(events):
+    return sorted(
+        (
+            event.prefix,
+            tuple(sorted(event.asns_involved)),
+            int(event.evidence["competing_peers"]),
+            int(event.evidence["competing_announcements"]),
+            tuple(sorted(event.collectors)),
+        )
+        for event in events
+    )
+
+
+def _moas_rows() -> list[dict[str, Any]]:
+    rows = [
+        # MOAS simple : deux origines corroborées par deux pairs.
+        _row(datetime(2026, 8, 24, 0, 5), peer_asn=174),
+        _row(datetime(2026, 8, 24, 0, 5), peer_asn=3356),
+        _row(datetime(2026, 8, 24, 0, 10), peer_asn=174),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            origin_asn=45090,
+            path=(3356, 45090),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            origin_asn=45090,
+            path=(6939, 45090),
+            peer_asn=6453,
+        ),
+        # Une seule origine : jamais candidat.
+        _row(datetime(2026, 8, 24, 0, 10), prefix="41.0.0.0/8", origin_asn=36800),
+        _row(
+            datetime(2026, 8, 24, 0, 10),
+            prefix="41.0.0.0/8",
+            origin_asn=36800,
+            peer_asn=3356,
+        ),
+        # Deux origines mais un seul pair chacune : écartées par ``min_peers``.
+        _row(datetime(2026, 8, 24, 0, 15), prefix="102.0.0.0/24", origin_asn=64500),
+        _row(
+            datetime(2026, 8, 24, 0, 15),
+            prefix="102.0.0.0/24",
+            origin_asn=64501,
+            path=(3356, 64501),
+        ),
+        # Anycast connu, chemins disjoints : filtré, mais les chemins doivent
+        # rester identiques entre les deux plans.
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65000,
+            path=(174, 3320, 65000),
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65000,
+            path=(174, 3320, 65000),
+            peer_asn=3356,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65001,
+            path=(6939, 1299, 65001),
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65001,
+            path=(6939, 1299, 65001),
+            peer_asn=6453,
+        ),
+        # Retraits : ignorés par le filtre ``elem_type == "A"``.
+        _row(datetime(2026, 8, 24, 0, 25), elem_type="W", origin_asn=45090),
+        _row(
+            datetime(2026, 8, 24, 0, 25),
+            elem_type="W",
+            prefix="41.0.0.0/8",
+            origin_asn=36800,
+        ),
+    ]
+    return rows
+
+
+def test_moas_decompose_equivaut_au_plan_monolithique(caplog):
+    import logging
+
+    elements = pl.DataFrame(_moas_rows(), schema=BGP_ELEMENTS_SCHEMA, strict=False)
+    context = DetectionContext(
+        start=DAY,
+        end=DAY,
+        elements=elements.lazy(),
+        anycast_prefixes=frozenset({"192.0.2.0/24"}),
+        config={"detectors": {}},
+    )
+    config = {"min_peers_per_origin": 2}
+
+    reference = _moas_monolithique(context, min_peers=2)
+    with caplog.at_level(logging.INFO, logger="abrip.anomaly.detectors"):
+        events = MoasDetector(config).detect(context)
+
+    assert _moas_normalise(events) == reference
+    # Contrôle de non-vacuité : l'événement simple et l'événement détaillé
+    # doivent bien être présents, et l'anycast connu doit rester filtré.
+    prefixes = {event.prefix for event in events}
+    assert prefixes == {"197.155.64.0/22"}
+    markers = [getattr(record, "event", None) for record in caplog.records]
+    assert "moas_multi_prefixes_started" in markers
+    assert "moas_multi_prefixes_finished" in markers
+    assert "moas_details_started" in markers
+    assert "moas_details_finished" in markers

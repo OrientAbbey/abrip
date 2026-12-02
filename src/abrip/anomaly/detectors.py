@@ -19,9 +19,12 @@ from abrip.anomaly.base import (
     confidence_from_peers,
 )
 from abrip.etl.normalize import is_bogon_prefix, is_private_asn
+from abrip.logging_conf import get_logger
 from abrip.models import Confidence, Event, IrrStatus, RpkiStatus
 from abrip.reference.anycast import is_anycast_candidate
 from abrip.reference.relationships import valley_free_violation
+
+log = get_logger(__name__)
 
 
 class MoasDetector(Detector):
@@ -37,10 +40,43 @@ class MoasDetector(Detector):
 
     def detect(self, context: DetectionContext) -> list[Event]:
         min_peers = int(self.config.get("min_peers_per_origin", 2))
+        elements = context.elements.filter(
+            (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
+        )
+
+        # Première passe volontairement étroite : seuls les préfixes annoncés
+        # par plusieurs origines peuvent produire un MOAS. Elle ne matérialise
+        # ni chemins ni listes de collecteurs, alors que l'agrégation complète
+        # sur toute la journée le faisait pour chaque couple (préfixe, origine),
+        # y compris ceux qui seront écartés juste après.
+        log.info(
+            "moas: préfixes multi-origines démarré",
+            extra={"event": "moas_multi_prefixes_started"},
+        )
+        multi = (
+            elements.group_by("prefix")
+            .agg(origin_count=pl.col("origin_asn").n_unique())
+            .filter(pl.col("origin_count") > 1)
+            .collect(engine="streaming")
+        )
+        log.info(
+            "moas: préfixes multi-origines terminé (%d préfixes)",
+            multi.height,
+            extra={"event": "moas_multi_prefixes_finished", "prefixes": multi.height},
+        )
+        if multi.is_empty():
+            return []
+
+        # Seconde passe limitée aux préfixes retenus : les agrégations de
+        # listes (chemins, collecteurs) ne portent plus que sur les couples qui
+        # peuvent réellement devenir candidats. Le semi-joint filtre avant le
+        # group_by, donc aucune ligne écartée n'est agrégée en mémoire.
+        log.info(
+            "moas: détail des couples démarré",
+            extra={"event": "moas_details_started", "prefixes": multi.height},
+        )
         frame = (
-            context.elements.filter(
-                (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
-            )
+            elements.join(multi.lazy().select("prefix"), on="prefix", how="semi")
             .group_by(["prefix", "origin_asn"])
             .agg(
                 peers=pl.col("peer_asn").n_unique(),
@@ -55,15 +91,12 @@ class MoasDetector(Detector):
             )
             .collect(engine="streaming")
         )
-        if frame.is_empty():
-            return []
-
-        multi = (
-            frame.group_by("prefix")
-            .agg(origin_count=pl.col("origin_asn").n_unique())
-            .filter(pl.col("origin_count") > 1)
+        log.info(
+            "moas: détail des couples terminé (%d couples)",
+            frame.height,
+            extra={"event": "moas_details_finished", "pairs": frame.height},
         )
-        if multi.is_empty():
+        if frame.is_empty():
             return []
 
         events: list[Event] = []

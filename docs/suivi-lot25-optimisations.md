@@ -77,8 +77,9 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Établir la nature de l'arrêt : Polars annonce son garde-fou mémoire puis le subprocess est constaté en `SIGABRT: 6`; compteurs cgroup `oom=0`, `oom_kill=0`, `oom_group_kill=0`. Ce n'est pas un OOM-kill noyau prouvé.
 - [x] Constater la limite d'observabilité : `detector_started` ne contenait le nom que dans les champs structurés, invisibles du formatter texte CLI. L'ordre indique MOAS comme premier détecteur activé, mais le run ne prouve pas l'expression Polars qui échoue.
 - [x] Afficher le nom du détecteur dans les messages texte de démarrage/fin/erreur et inclure le journal JSON via `${{ env.ABRIP_DATA_DIR }}/logs/abrip.log` dans l'artefact ; tests ciblés locaux réussis (`33 passed`).
-- [ ] Rejouer `analytics,detect` avec ces traces avant tout changement de calcul.
-- [ ] Après attribution explicite, tester une modification mémoire strictement équivalente au comportement MOAS et comparer les événements ; garder budget OOC 1 024 Mio, 4 threads et `subhour_withdrawal` désactivé.
+- [x] Rejouer `analytics,detect` avec ces traces : run [`46856915673`](https://github.com/OrientAbbey/abrip/actions/runs/46856915673). La console nomme `moas` au démarrage, puis le garde-fou Polars arrête le sous-processus (`SIGABRT`, compteurs OOM nuls). L'arrêt est attribué à MOAS, pas à l'expression de liste précise.
+- [x] Remplacer l'agrégation monolithique de tous les couples par deux passes équivalentes : préfixes multi-origines sans colonnes de liste, puis détail limité à ces préfixes par semi-jointure. Marqueurs `moas_multi_prefixes_*` et `moas_details_*` avec cardinalités ; test d'équivalence contre le plan monolithique (`54 passed` sur les tests ciblés). Budget OOC 1 024 Mio, 4 threads et `subhour_withdrawal` désactivé.
+- [ ] Rejouer `analytics,detect` avec le plan décomposé et vérifier le pic mémoire, les cardinalités et les événements produits.
 - [ ] Ne poursuivre précalcul/publication qu'après détection réussie.
 
 ### 0.5 Attribuer et réduire le pic mémoire d'analytics
