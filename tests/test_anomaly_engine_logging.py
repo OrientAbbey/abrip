@@ -61,4 +61,8 @@ def test_run_detection_journalise_les_phases_et_le_detecteur(tmp_path, monkeypat
     assert detector_finish.status == "ok"
     assert detector_finish.events == 0
     assert detector_finish.duration_seconds >= 0
+    detector_start = next(
+        record for record in caplog.records if getattr(record, "event", None) == "detector_started"
+    )
+    assert detector_start.getMessage() == "détecteur démarré: noop"
     assert result["per_detector"] == {"noop": 0}

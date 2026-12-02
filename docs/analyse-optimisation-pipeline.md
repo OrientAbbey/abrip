@@ -822,3 +822,26 @@ run analytics-only réussit de bout en bout : `daily_summaries` termine en
 (~14,67 Gio) avec `oom_kill=0` et `oom_group_kill=0`; le processus sort avec le
 code 0. Le budget OOC de 1 024 Mo, `POLARS_MAX_THREADS`, le nombre de threads de
 blocage et `subhour_withdrawal` restent inchangés.
+
+**Run `46848312723` : échec de la détection, sans OOM noyau.** La reprise a
+sauté la curation, téléchargé les données curées et terminé analytics. En
+séquence, `detect.run` a construit son contexte, puis le moteur a écrit le
+marqueur de démarrage du premier détecteur ; aucun marqueur de fin n'apparaît.
+À 30 s, le moniteur mesure environ 1,55 Go de RSS d'arbre ; vers 43 s, Polars
+écrit `memory usage exceeded POLARS_OOMKILL_THRESHOLD_MB or
+POLARS_OOMKILL_THRESHOLD_FRACTION, aborting`, puis le traceback constate que le
+sous-processus s'est terminé par `SIGABRT: 6`. Les compteurs cgroup restent à
+`oom=0`, `oom_kill=0` et `oom_group_kill=0`. C'est donc un abandon par le garde-fou
+mémoire de Polars, pas une preuve d'OOM-kill noyau.
+
+Le nom du détecteur n'était pas présent dans la ligne console : le CLI configure
+un formatter texte qui n'affiche que le message, alors que `detector=moas` était
+un champ structuré. L'ordre d'exécution et la configuration montrent que MOAS
+est le premier détecteur activé, mais ce run seul n'attribue pas explicitement
+le message d'abandon à ce détecteur ni à une expression précise de son plan.
+Le prochain patch rend le nom visible dans chaque message console de démarrage,
+fin et erreur de détecteur, et corrige le chemin d'artefact du journal JSON :
+le fichier est écrit sous `ABRIP_DATA_DIR/logs/abrip.log`, pas sous le chemin
+relatif `logs/abrip.log`. La reproduction contrôlée avec ces deux améliorations
+reste nécessaire avant d'optimiser un calcul, afin de garder des résultats
+inchangés et ne pas deviner quelle agrégation doit être modifiée.

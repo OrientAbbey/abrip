@@ -171,7 +171,8 @@ def test_logs_analytics_sont_conserves_meme_en_cas_d_annulation():
     assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'analytics') }}"
     assert sauvegarde["uses"] == "actions/upload-artifact@v4"
     assert "analytics-console.log" in sauvegarde["with"]["path"]
-    assert "logs/abrip.log" in sauvegarde["with"]["path"]
+    assert "${{ env.ABRIP_DATA_DIR }}/logs/abrip.log" in sauvegarde["with"]["path"]
+    assert sauvegarde["with"]["include-hidden-files"] is True
 
 
 def test_logs_detection_sont_conserves_meme_en_cas_d_annulation():
@@ -188,7 +189,8 @@ def test_logs_detection_sont_conserves_meme_en_cas_d_annulation():
     assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'detect') }}"
     assert sauvegarde["uses"] == "actions/upload-artifact@v4"
     assert "detection-console.log" in sauvegarde["with"]["path"]
-    assert "logs/abrip.log" in sauvegarde["with"]["path"]
+    assert "${{ env.ABRIP_DATA_DIR }}/logs/abrip.log" in sauvegarde["with"]["path"]
+    assert sauvegarde["with"]["include-hidden-files"] is True
 
 
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():

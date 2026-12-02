@@ -13,7 +13,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | **Terminé** : analytics réussie au run [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067), `daily_summaries` 352,69 s, pic cgroup 14,67 Gio, `oom_kill=0`, sortie 0 |
+| 0 | OOM, instrumentation et run de référence | **Partiel** : analytics réussie au run [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067), mais validation détection échouée au run [`46848312723`](https://github.com/OrientAbbey/abrip/actions/runs/46848312723) par garde-fou Polars (`SIGABRT`, compteurs OOM nuls) |
 | 1 | Téléchargement HF | **Implémenté, mesure à confirmer** : Xet, workers et repli en place ; premier relevé ~76 Mo/s à reproduire sur un run contrôlé |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
@@ -62,12 +62,24 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 ### 0.4 Run de référence après correctif
 
 - [ ] Relancer un run complet contrôlé pour `2026-11-20`, cinq collecteurs, toutes les phases.
+- [x] Valider séparément le mode de reprise sans curation : run [`46848312723`](https://github.com/OrientAbbey/abrip/actions/runs/46848312723) a téléchargé les partitions curées et analytics s'est achevée ; détection non validée (voir § 0.4 bis).
 - [ ] Vérifier la réussite des cinq jobs de curation et de l'agrégation, sans code 137.
 - [ ] Vérifier la génération du manifeste et la présence des partitions de référence attendues.
 - [ ] Vérifier que `analytics/events` et `analytics/incidents` conservent l'historique et ne sont pas écrasés par le traitement journalier.
 - [ ] Enregistrer les durées, octets téléchargés, pic/disponibilité disque et résultat dans ce document et dans `docs/analyse-optimisation-pipeline.md`.
 
 **Critère de sortie :** run complet vert, sans OOM, sous la limite de six heures, sorties et historique vérifiés. Ne pas tirer de conclusion de performance à partir d'un run qui a échoué ou d'un téléchargement non mesuré.
+
+### 0.4 bis Diagnostic mémoire de détection
+
+- [x] Exécuter `analytics,detect` uniquement le 2026-11-20, en réutilisant les données HF curées : run [`46848312723`](https://github.com/OrientAbbey/abrip/actions/runs/46848312723). Curation ignorée, analytics réussie ; précalcul et publication non exécutés.
+- [x] Télécharger l'artefact `detection-logs-2026-11-20` et corréler le journal console avec le moniteur ressources.
+- [x] Établir la nature de l'arrêt : Polars annonce son garde-fou mémoire puis le subprocess est constaté en `SIGABRT: 6`; compteurs cgroup `oom=0`, `oom_kill=0`, `oom_group_kill=0`. Ce n'est pas un OOM-kill noyau prouvé.
+- [x] Constater la limite d'observabilité : `detector_started` ne contenait le nom que dans les champs structurés, invisibles du formatter texte CLI. L'ordre indique MOAS comme premier détecteur activé, mais le run ne prouve pas l'expression Polars qui échoue.
+- [x] Afficher le nom du détecteur dans les messages texte de démarrage/fin/erreur et inclure le journal JSON via `${{ env.ABRIP_DATA_DIR }}/logs/abrip.log` dans l'artefact ; tests ciblés locaux réussis (`33 passed`).
+- [ ] Rejouer `analytics,detect` avec ces traces avant tout changement de calcul.
+- [ ] Après attribution explicite, tester une modification mémoire strictement équivalente au comportement MOAS et comparer les événements ; garder budget OOC 1 024 Mio, 4 threads et `subhour_withdrawal` désactivé.
+- [ ] Ne poursuivre précalcul/publication qu'après détection réussie.
 
 ### 0.5 Attribuer et réduire le pic mémoire d'analytics
 

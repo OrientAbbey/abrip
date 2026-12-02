@@ -257,7 +257,8 @@ jobs:
           name: analytics-logs-${{ matrix.day }}
           path: |
             ${{ runner.temp }}/analytics-logs/analytics-console.log
-            logs/abrip.log
+            ${{ env.ABRIP_DATA_DIR }}/logs/abrip.log
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
 
@@ -280,7 +281,8 @@ jobs:
           name: detection-logs-${{ matrix.day }}
           path: |
             ${{ runner.temp }}/detection-logs/detection-console.log
-            logs/abrip.log
+            ${{ env.ABRIP_DATA_DIR }}/logs/abrip.log
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
 

@@ -339,21 +339,28 @@ def run_detection(
             detector = DETECTORS[name](configs.get(name, {}))
             if not detector.enabled:
                 log.info(
-                    "détecteur ignoré (désactivé)",
+                    "détecteur ignoré (désactivé): %s",
+                    name,
                     extra={"detector": name, "event": "detector_skipped"},
                 )
                 continue
             debut_detecteur = time.monotonic()
             log.info(
-                "détecteur démarré",
+                "détecteur démarré: %s",
+                name,
                 extra={"detector": name, "event": "detector_started"},
             )
             try:
                 events = detector.detect(context)
             except Exception as exc:
-                log.error("détecteur en échec", extra={"detector": name, "error": str(exc)})
+                log.error(
+                    "détecteur en échec: %s",
+                    name,
+                    extra={"detector": name, "error": str(exc)},
+                )
                 log.info(
-                    "détecteur terminé",
+                    "détecteur terminé: %s (status=error)",
+                    name,
                     extra={
                         "detector": name,
                         "status": "error",
@@ -367,7 +374,8 @@ def run_detection(
             per_detector[name] = len(events)
             all_events.extend(events)
             log.info(
-                "détecteur terminé",
+                "détecteur terminé: %s (status=ok)",
+                name,
                 extra={
                     "detector": name,
                     "status": "ok",
