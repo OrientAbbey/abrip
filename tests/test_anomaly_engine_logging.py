@@ -33,6 +33,7 @@ def test_run_detection_journalise_les_phases_et_le_detecteur(tmp_path, monkeypat
     monkeypatch.setattr(engine, "DETECTORS", {"noop": _NoopDetector})
     monkeypatch.setattr(engine, "correlate", lambda events, config: [])
     monkeypatch.setattr(engine, "persist_events", lambda *args: 0)
+    monkeypatch.setattr(engine, "persist_event_frames", lambda *args: 0)
     monkeypatch.setattr(engine, "persist_incidents", lambda *args: None)
 
     with caplog.at_level(logging.INFO, logger="abrip.anomaly.engine"):

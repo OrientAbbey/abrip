@@ -564,39 +564,43 @@ class ChurnSpikeDetector(Detector):
             # ``robust_zscore`` : médiane + 1,4826 x MAD, repli sur l'écart-type
             # quand le MAD est nul, et 0 pour une série vide ou constante.
             scored = self._score_windows(merged, threshold=threshold, minimum=minimum)
+            scored_path = Path(temporary) / "scored.parquet"
+            scored.write_parquet(scored_path)
+            del scored
 
             events: list[Event] = []
-            for row in scored.iter_rows(named=True):
-                z = float(row["_z"])
-                median = float(cast(Any, row["_median"]) or 0.0)
-                collectors = sorted(set(row["collectors"]))
-                origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
-                events.append(
-                    self.build_event(
-                        context=context,
-                        prefix=row["prefix"],
-                        asns=[origin] if origin else [],
-                        first_seen=row["window_start"],
-                        last_seen=row["window_start"] + timedelta(hours=1),
-                        score=min(0.75, 0.25 + z / 40),
-                        confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
-                        collectors=collectors,
-                        evidence={
-                            "updates_observed": int(row["updates"]),
-                            "withdrawals": int(row["withdrawals"]),
-                            "baseline_median": median,
-                            "robust_zscore": round(z, 2),
-                            "threshold": threshold,
-                            "window": "1h",
-                        },
-                        explanation=(
-                            f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
-                            f"contre une médiane de {median:.0f} sur la fenêtre analysée "
-                            f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
-                            f"événement réseau."
-                        ),
+            for batch in pl.scan_parquet(str(scored_path)).collect_batches(engine="streaming"):
+                for row in batch.iter_rows(named=True):
+                    z = float(row["_z"])
+                    median = float(cast(Any, row["_median"]) or 0.0)
+                    collectors = sorted(set(row["collectors"]))
+                    origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+                    events.append(
+                        self.build_event(
+                            context=context,
+                            prefix=row["prefix"],
+                            asns=[origin] if origin else [],
+                            first_seen=row["window_start"],
+                            last_seen=row["window_start"] + timedelta(hours=1),
+                            score=min(0.75, 0.25 + z / 40),
+                            confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                            collectors=collectors,
+                            evidence={
+                                "updates_observed": int(row["updates"]),
+                                "withdrawals": int(row["withdrawals"]),
+                                "baseline_median": median,
+                                "robust_zscore": round(z, 2),
+                                "threshold": threshold,
+                                "window": "1h",
+                            },
+                            explanation=(
+                                f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
+                                f"contre une médiane de {median:.0f} sur la fenêtre analysée "
+                                f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
+                                f"événement réseau."
+                            ),
+                        )
                     )
-                )
             return events
 
     @staticmethod

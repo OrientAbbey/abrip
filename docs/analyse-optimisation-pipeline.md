@@ -912,5 +912,25 @@ Les formules, seuils, preuves, scores et identifiants restent inchangés ;
 calcul monolithique avec trois collecteurs et des lots plus petits qu'une
 fenêtre. Une validation d'échelle locale sur `864 480` lignes synthétiques
 (`72 000` fenêtres, `24` heures, `4` collecteurs) produit une agrégation
-identique au calcul monolithique et les événements attendus. La validation
-cloud de ce plan reste à faire.
+identique au calcul monolithique et les événements attendus.
+
+**Run `46949622110` : fusion churn bornée réussie, échec déplacé après `churn_spike`.**
+Le commit `792749a` a fusionné les 4 515 fenêtres horaires (`74 158 870`
+fenêtres au total) sans reproduire l'arrêt de la fusion globale. Le scoring
+borné a également terminé : `1 506 798` préfixes, `2 042 417` fenêtres retenues,
+puis `churn_spike` a terminé avec `status=ok` et `events=2042417`. L'échec est
+survenu ensuite, pendant `visibility_drop` : Polars a écrit `memory usage
+exceeded POLARS_OOMKILL_THRESHOLD_MB or POLARS_OOMKILL_THRESHOLD_FRACTION,
+aborting`, suivi de `SIGABRT: 6`. Le pic cgroup observé est
+`15 917 334 528` octets (~14,82 Gio), le RSS d'arbre a atteint
+`14 586 572 800` octets, avec `oom=0`, `oom_kill=0` et
+`oom_group_kill=0`; l'espace disque libre a chuté jusqu'à ~48,9 Go avant la
+fin du processus.
+
+Ce résultat valide la fusion bornée du churn, mais révèle une pression mémoire
+résiduelle dans le moteur de détection : conserver des millions d'objets
+`Event` Python et leurs trames simultanément fait dépasser le budget avant la
+fin de `visibility_drop`. Le correctif en cours libère les événements par
+détecteur après conversion en trame Polars et ne conserve que les champs
+légers nécessaires à la corrélation ; la validation cloud de ce correctif
+reste à faire.

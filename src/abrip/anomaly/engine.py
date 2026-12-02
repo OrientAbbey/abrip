@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import date, timedelta
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -306,6 +308,27 @@ def _compute_stable_pairs(
     return frozenset((row["prefix"], int(row["origin_asn"])) for row in pairs.iter_rows(named=True))
 
 
+@dataclass(slots=True)
+class _CorrelationEvent:
+    event_id: str
+    detector: str
+    score: float
+    prefix: str | None
+    first_seen: datetime
+    last_seen: datetime
+
+
+def _correlation_event(event: Event) -> _CorrelationEvent:
+    return _CorrelationEvent(
+        event_id=event.event_id,
+        detector=event.detector,
+        score=event.score,
+        prefix=event.prefix,
+        first_seen=event.first_seen,
+        last_seen=event.last_seen,
+    )
+
+
 def run_detection(
     settings: Settings,
     catalog: Catalog,
@@ -329,8 +352,12 @@ def run_detection(
                 "duration_seconds": round(time.monotonic() - debut_contexte, 3),
             },
         )
+        event_frames: list[pl.DataFrame] = []
+        correlation_events: list[_CorrelationEvent] = []
         all_events: list[Event] = []
         per_detector: dict[str, int] = {}
+        total_events = 0
+        dataplane_enabled = settings.enrichment.dataplane_enabled
 
         for name in names:
             if name not in DETECTORS:
@@ -371,8 +398,16 @@ def run_detection(
                 continue
             if african_only and context.african_asns:
                 events = [e for e in events if _touches_africa(e, context)]
+
             per_detector[name] = len(events)
-            all_events.extend(events)
+            total_events += len(events)
+            if dataplane_enabled:
+                all_events.extend(events)
+            elif events:
+                correlation_events.extend(_correlation_event(e) for e in events)
+                frame = events_to_frame(events)
+                event_frames.append(frame)
+                del events, frame
             log.info(
                 "détecteur terminé: %s (status=ok)",
                 name,
@@ -380,12 +415,12 @@ def run_detection(
                     "detector": name,
                     "status": "ok",
                     "duration_seconds": round(time.monotonic() - debut_detecteur, 3),
-                    "events": len(events),
+                    "events": per_detector[name],
                     "event": "detector_finished",
                 },
             )
 
-        if settings.enrichment.dataplane_enabled and all_events:
+        if dataplane_enabled and all_events:
             debut_enrichissement = time.monotonic()
             log.info(
                 "enrichissement dataplane démarré",
@@ -402,7 +437,9 @@ def run_detection(
 
         debut_correlation = time.monotonic()
         log.info("corrélation démarrée", extra={"event": "detection_correlation_started"})
-        incidents = correlate(all_events, settings.detection)
+        incidents = correlate(
+            all_events if dataplane_enabled else correlation_events, settings.detection
+        )
         log.info(
             "corrélation terminée",
             extra={
@@ -411,9 +448,13 @@ def run_detection(
                 "incidents": len(incidents),
             },
         )
+        del correlation_events
         debut_persistance = time.monotonic()
         log.info("persistance démarrée", extra={"event": "detection_persistence_started"})
-        rows = persist_events(settings, catalog, all_events, run.run_id)
+        if dataplane_enabled:
+            rows = persist_events(settings, catalog, all_events, run.run_id)
+        else:
+            rows = persist_event_frames(settings, catalog, event_frames, run.run_id)
         persist_incidents(settings, catalog, incidents, run.run_id)
         run.rows_out = rows
         log.info(
@@ -428,10 +469,10 @@ def run_detection(
 
     log.info(
         "détection terminée",
-        extra={"events": len(all_events), "incidents": len(incidents), **per_detector},
+        extra={"events": total_events, "incidents": len(incidents), **per_detector},
     )
     return {
-        "events": len(all_events),
+        "events": total_events,
         "incidents": len(incidents),
         "per_detector": per_detector,
         "run_id": context.run_id,
@@ -485,7 +526,9 @@ def _touches_africa(event: Event, context: DetectionContext) -> bool:
     return any(asn in context.african_asns for asn in event.asns_involved)
 
 
-def correlate(events: list[Event], config: dict[str, Any]) -> list[Incident]:
+def correlate(
+    events: Sequence[Event | _CorrelationEvent], config: dict[str, Any]
+) -> list[Incident]:
     """Regroupe les événements par préfixe et fenêtre temporelle.
 
     Le score de l'incident combine les scores pondérés des détecteurs qui l'ont
@@ -497,7 +540,7 @@ def correlate(events: list[Event], config: dict[str, Any]) -> list[Incident]:
     minutes = int((config.get("correlation", {}) or {}).get("incident_window_minutes", 60))
     span = timedelta(minutes=minutes)
 
-    buckets: dict[str, list[Event]] = {}
+    buckets: dict[str, list[Event | _CorrelationEvent]] = {}
     for event in sorted(events, key=lambda e: (e.prefix or "", e.first_seen)):
         placed = False
         for key, group in buckets.items():
@@ -532,7 +575,7 @@ def correlate(events: list[Event], config: dict[str, Any]) -> list[Incident]:
     return sorted(incidents, key=lambda i: (-i.score, i.first_seen))
 
 
-def _summarise(group: list[Event], detectors: list[str]) -> str:
+def _summarise(group: Sequence[Event | _CorrelationEvent], detectors: list[str]) -> str:
     prefix = group[0].prefix or "plusieurs préfixes"
     if len(detectors) == 1:
         return f"{prefix} : signalé par le détecteur {detectors[0]}."
@@ -574,27 +617,22 @@ def events_to_frame(events: list[Event]) -> pl.DataFrame:
     )
 
 
-def persist_events(settings: Settings, catalog: Catalog, events: list[Event], run_id: str) -> int:
-    """Écrit les événements en fusionnant avec l'existant sur ``event_id``.
-
-    L'identifiant étant déterministe, rejouer une fenêtre met à jour les
-    événements au lieu de les dupliquer.
-    """
-    frame = events_to_frame(events)
+def persist_event_frames(
+    settings: Settings, catalog: Catalog, frames: list[pl.DataFrame], run_id: str
+) -> int:
+    """Écrit des événements déjà convertis en trames, en fusionnant par ``event_id``."""
     target = settings.analytics_dir / "events"
     existing = target / "part-00000.parquet"
 
-    if existing.exists():
-        previous = pl.read_parquet(existing)
-        if not frame.is_empty():
-            frame = pl.concat([previous, frame], how="vertical_relaxed").unique(
-                subset=["event_id"], keep="last"
-            )
-        else:
-            frame = previous
-    if frame.is_empty():
+    merged = [pl.read_parquet(existing)] if existing.exists() else []
+    merged.extend(frame for frame in frames if not frame.is_empty())
+    frames.clear()
+    if not merged:
         return 0
 
+    frame = pl.concat(merged, how="vertical_relaxed")
+    del merged
+    frame = frame.unique(subset=["event_id"], keep="last")
     frame = frame.sort("first_seen", descending=True)
     write_frame(frame, target)
     catalog.register_partition(
@@ -605,6 +643,15 @@ def persist_events(settings: Settings, catalog: Catalog, events: list[Event], ru
         run_id,
     )
     return frame.height
+
+
+def persist_events(settings: Settings, catalog: Catalog, events: list[Event], run_id: str) -> int:
+    """Écrit les événements en fusionnant avec l'existant sur ``event_id``.
+
+    L'identifiant étant déterministe, rejouer une fenêtre met à jour les
+    événements au lieu de les dupliquer.
+    """
+    return persist_event_frames(settings, catalog, [events_to_frame(events)], run_id)
 
 
 def persist_incidents(
