@@ -438,6 +438,39 @@ def _ref_spikes(frame: pl.DataFrame, threshold: float, minimum: int):
     return sorted(found)
 
 
+def test_churn_aggregation_par_collecteur_conserve_les_valeurs():
+    frame = _spike_elements().with_columns(
+        pl.Series(
+            "collector",
+            ["rrc19" if index % 2 else "rrc20" for index in range(len(_spike_elements()))],
+        )
+    )
+    context = DetectionContext(start=DAY, end=DAY, elements=frame.lazy())
+
+    reference = (
+        frame.lazy()
+        .filter(pl.col("elem_type") != "R")
+        .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
+        .group_by(["prefix", "window_start"])
+        .agg(
+            updates=pl.len(),
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            withdrawals=(pl.col("elem_type") == "W").sum(),
+            origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
+        )
+        .collect(engine="streaming")
+        .with_columns(pl.col("collectors").list.sort())
+        .sort(["prefix", "window_start"])
+    )
+    got = (
+        ChurnSpikeDetector._aggregate_by_collector(context)
+        .with_columns(pl.col("collectors").list.sort())
+        .sort(["prefix", "window_start"])
+    )
+    assert_frame_equal(got, reference)
+
+
 def test_churn_spike_fenetre_equivaut_boucle_par_prefixe():
     frame = _spike_elements()
     config = {"mad_threshold": 2.0, "min_absolute_updates": 1}

@@ -546,19 +546,7 @@ class ChurnSpikeDetector(Detector):
         threshold = float(self.config.get("mad_threshold", 6.0))
         minimum = int(self.config.get("min_absolute_updates", 50))
 
-        frame = (
-            context.elements.filter(pl.col("elem_type") != "R")
-            .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
-            .group_by(["prefix", "window_start"])
-            .agg(
-                updates=pl.len(),
-                peers=pl.col("peer_asn").n_unique(),
-                collectors=pl.col("collector").unique(),
-                withdrawals=(pl.col("elem_type") == "W").sum(),
-                origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
-            )
-            .collect(engine="streaming")
-        )
+        frame = self._aggregate_by_collector(context)
         if frame.is_empty():
             return []
 
@@ -628,6 +616,76 @@ class ChurnSpikeDetector(Detector):
                 )
             )
         return events
+
+    @staticmethod
+    def _aggregate_by_collector(context: DetectionContext) -> pl.DataFrame:
+        """Agrège le churn par collecteur avant de fusionner les fenêtres.
+
+        Le calcul monolithique gardait simultanément l'état du group-by et les
+        listes ``collectors`` pour toute la journée. Les collecteurs sont déjà
+        une dimension indépendante de la clé métier ; les traiter un par un
+        réduit l'état maximal sans modifier les valeurs :
+
+        - les mises à jour et retraits sont additives ;
+        - les pairs sont dédoublonnés après union des listes par collecteur ;
+        - le mode d'origine est recomposé à partir des comptes par origine.
+        """
+        base = context.elements.filter(pl.col("elem_type") != "R").with_columns(
+            pl.col("ts").dt.truncate("1h").alias("window_start")
+        )
+        collectors = (
+            base.select("collector")
+            .unique()
+            .collect(engine="streaming")
+            .get_column("collector")
+            .to_list()
+        )
+        if not collectors:
+            return pl.DataFrame()
+
+        partials: list[pl.DataFrame] = []
+        origin_partials: list[pl.DataFrame] = []
+        for collector in collectors:
+            collector_base = base.filter(pl.col("collector") == collector)
+            partials.append(
+                collector_base.group_by(["prefix", "window_start"])
+                .agg(
+                    updates=pl.len(),
+                    _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
+                    withdrawals=(pl.col("elem_type") == "W").sum(),
+                )
+                .collect(engine="streaming")
+                .with_columns(pl.lit(collector).alias("collector"))
+            )
+            origin_partials.append(
+                collector_base.filter(pl.col("origin_asn").is_not_null())
+                .group_by(["prefix", "window_start", "origin_asn"])
+                .agg(_origin_count=pl.len())
+                .collect(engine="streaming")
+            )
+
+        frame = (
+            pl.concat(partials, how="vertical_relaxed")
+            .group_by(["prefix", "window_start"])
+            .agg(
+                updates=pl.col("updates").sum(),
+                peers=pl.col("_peer_asns").explode().explode().n_unique(),
+                collectors=pl.col("collector").unique(),
+                withdrawals=pl.col("withdrawals").sum(),
+            )
+        )
+        origins = (
+            pl.concat(origin_partials, how="vertical_relaxed")
+            .group_by(["prefix", "window_start", "origin_asn"])
+            .agg(_origin_count=pl.col("_origin_count").sum())
+            .sort(
+                ["prefix", "window_start", "_origin_count", "origin_asn"],
+                descending=[False, False, True, False],
+            )
+            .group_by(["prefix", "window_start"], maintain_order=True)
+            .agg(origin_asn=pl.col("origin_asn").first())
+        )
+        return frame.join(origins, on=["prefix", "window_start"], how="left")
 
 
 class VisibilityDropDetector(Detector):
