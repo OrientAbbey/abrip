@@ -806,3 +806,19 @@ ensuite attribué à `daily_summaries` : DuckDB ne peut pas allouer un bloc de
 OOM noyau. Les requêtes ont déjà un ordre de sortie explicite; désactiver la
 conservation implicite de l'ordre d'insertion réduit cet état DuckDB sans
 modifier les tables produites.
+
+**Run `46776663542` : l'ordre d'insertion ne suffit pas.** Le même échec DuckDB
+se reproduit à 953,5 Mio, toujours sans compteur OOM noyau. L'état consommé
+provient donc de l'agrégation globale d'une journée, pas du tri implicite de
+sortie.
+
+**Run `46782179067` : agrégation collecteur par collecteur, puis fusion.** Le
+traitement produit un partiel par collecteur, fusionne les compteurs de
+`daily_prefix_origin` par somme et les couples de `daily_adjacency` par
+`DISTINCT`; ces deux opérations sont équivalentes à l'agrégation globale. Le
+run analytics-only réussit de bout en bout : `daily_summaries` termine en
+352,69 s, `daily_adjacency` produit 9 043 191 lignes et `daily_prefix_origin`
+31 750 174 lignes. Le pic cgroup observé est de 15 754 694 656 octets
+(~14,67 Gio) avec `oom_kill=0` et `oom_group_kill=0`; le processus sort avec le
+code 0. Le budget OOC de 1 024 Mo, `POLARS_MAX_THREADS`, le nombre de threads de
+blocage et `subhour_withdrawal` restent inchangés.

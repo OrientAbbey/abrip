@@ -97,8 +97,8 @@ Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune
 - [x] Calculer `coverage` et `visibility` avant `upstream` : le run [`46764481326`](https://github.com/OrientAbbey/abrip/actions/runs/46764481326) confirme que `visibility` reste trop volumineuse seule (pic cgroup 15,69 Gio, garde-fou Polars, compteurs OOM nuls).
 - [x] Découper `visibility` par lots horaires et relire uniquement son résumé compact pour `country` : le run [`46772373874`](https://github.com/OrientAbbey/abrip/actions/runs/46772373874) termine `visibility` en 91,37 s et `upstream` en 79,39 s ; l'échec est déplacé à `daily_summaries`.
 - [x] Désactiver la conservation implicite de l'ordre d'insertion DuckDB : le run [`46776663542`](https://github.com/OrientAbbey/abrip/actions/runs/46776663542) échoue encore dans l'agrégation globale à 953,5 Mio (`oom_kill=0`).
-- [ ] Agréger les tables journalières collecteur par collecteur puis fusionner les résultats, et rejouer analytics seule.
-- [ ] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic.
+- [x] Agréger les tables journalières collecteur par collecteur puis fusionner les résultats, et rejouer analytics seule : le run [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067) réussit `daily_summaries` en 352,69 s (9 043 191 lignes d'adjacence, 31 750 174 lignes préfixe/origine), pic cgroup 14,67 Gio, `oom_kill=0`, code de sortie 0.
+- [x] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic : le workflow conserve `POLARS_OOC_MEMORY_BUDGET_MB: "1024"` et `POLARS_MAX_THREADS: "4"`, et `configs/detection.yaml` garde `subhour_withdrawal.enabled: false`.
 
 ## Phase 1 — Accélérer le téléchargement d'agrégation
 
