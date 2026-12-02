@@ -473,6 +473,111 @@ def test_churn_aggregation_par_collecteur_recompose_les_lots(monkeypatch):
     assert_frame_equal(got, reference)
 
 
+def _churn_event_signature(event: Event) -> tuple[Any, ...]:
+    return (
+        event.event_id,
+        event.prefix,
+        tuple(event.asns_involved),
+        event.first_seen,
+        event.last_seen,
+        event.confidence,
+        tuple(event.collectors),
+        event.evidence,
+        event.explanation,
+    )
+
+
+def test_churn_evenements_equivalents_au_calcul_monolithique(monkeypatch):
+    """La détection bornée par fenêtre produit exactement les événements de référence.
+
+    Trois collecteurs et des lots plus petits qu'une fenêtre forcent à la fois
+    l'union des pairs, la recomposition des collecteurs et le découpage des
+    agrégats intermédiaires.
+    """
+    monkeypatch.setattr(detector_module, "_CHURN_INPUT_BATCH_ROWS", 7)
+    config = {"mad_threshold": 2.0, "min_absolute_updates": 1}
+    base = _spike_elements()
+    frame = pl.concat(
+        [
+            base.with_columns(
+                pl.lit(collector).alias("collector"),
+                (pl.col("peer_asn") + offset).alias("peer_asn"),
+            )
+            for collector, offset in (
+                ("rrc19", 0),
+                ("rrc20", 1_000),
+                ("route-views2", 2_000),
+            )
+        ]
+    )
+    context = DetectionContext(start=DAY, end=DAY, elements=frame.lazy(), config=config)
+    detector = ChurnSpikeDetector(config)
+    got = sorted(detector.detect(context), key=lambda e: (e.prefix or "", e.first_seen))
+
+    hourly = (
+        frame.lazy()
+        .filter(pl.col("elem_type") != "R")
+        .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
+        .group_by(["prefix", "window_start"])
+        .agg(
+            updates=pl.len(),
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            withdrawals=(pl.col("elem_type") == "W").sum(),
+            origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
+        )
+        .collect(engine="streaming")
+    )
+    expected: list[Event] = []
+    for prefix, group in hourly.group_by("prefix"):
+        if group.height < 6:
+            continue
+        prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
+        series = group.get_column("updates").cast(pl.Float64)
+        scores = robust_zscore(series)
+        median = float(series.median())
+        for row, score in zip(group.iter_rows(named=True), scores.to_list(), strict=False):
+            if score is None or score < config["mad_threshold"]:
+                continue
+            if row["updates"] < config["min_absolute_updates"]:
+                continue
+            z = float(score)
+            collectors = sorted(set(row["collectors"]))
+            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+            expected.append(
+                detector.build_event(
+                    context=context,
+                    prefix=prefix_str,
+                    asns=[origin] if origin else [],
+                    first_seen=row["window_start"],
+                    last_seen=row["window_start"] + timedelta(hours=1),
+                    score=min(0.75, 0.25 + z / 40),
+                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                    collectors=collectors,
+                    evidence={
+                        "updates_observed": int(row["updates"]),
+                        "withdrawals": int(row["withdrawals"]),
+                        "baseline_median": median,
+                        "robust_zscore": round(z, 2),
+                        "threshold": config["mad_threshold"],
+                        "window": "1h",
+                    },
+                    explanation=(
+                        f"{prefix_str} a généré {row['updates']} messages sur une heure, "
+                        f"contre une médiane de {median:.0f} sur la fenêtre analysée "
+                        f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
+                        f"événement réseau."
+                    ),
+                )
+            )
+    expected.sort(key=lambda e: (e.prefix or "", e.first_seen))
+
+    assert [_churn_event_signature(event) for event in got] == [
+        _churn_event_signature(event) for event in expected
+    ]
+    assert [event.score for event in got] == pytest.approx([event.score for event in expected])
+
+
 def test_churn_spike_fenetre_equivaut_boucle_par_prefixe():
     frame = _spike_elements()
     config = {"mad_threshold": 2.0, "min_absolute_updates": 1}

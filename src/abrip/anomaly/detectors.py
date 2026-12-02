@@ -8,6 +8,7 @@ l'ont déclenché, pour qu'un ingénieur puisse trancher lui-même.
 from __future__ import annotations
 
 import ipaddress
+import shutil
 import tempfile
 from datetime import timedelta
 from pathlib import Path
@@ -550,90 +551,82 @@ class ChurnSpikeDetector(Detector):
         threshold = float(self.config.get("mad_threshold", 6.0))
         minimum = int(self.config.get("min_absolute_updates", 50))
 
-        frame = self._aggregate_by_collector(context)
-        if frame.is_empty():
-            return []
+        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
+            merged = self._merge_by_window(context, Path(temporary))
+            if merged is None:
+                return []
 
-        # Le score z robuste est calculé par préfixe avec des fonctions fenêtre,
-        # sans boucle Python sur chaque couple (préfixe, heure) : la boucle ne
-        # parcourt plus que les rares fenêtres qui franchissent le seuil. Le
-        # calcul reproduit exactement ``robust_zscore`` : médiane + 1,4826 x MAD,
-        # repli sur l'écart-type quand le MAD est nul, et 0 pour une série vide
-        # ou constante. Mesuré à ~19x plus rapide sur une journée réelle.
-        scored = (
-            frame.with_columns(pl.col("updates").cast(pl.Float64).alias("_updates"))
-            .with_columns(pl.col("_updates").median().over("prefix").alias("_median"))
-            .with_columns(
-                (pl.col("_updates") - pl.col("_median"))
-                .abs()
-                .median()
-                .over("prefix")
-                .alias("_mad"),
-                pl.col("_updates").std().over("prefix").alias("_std"),
-                pl.len().over("prefix").alias("_windows"),
-            )
-            .with_columns(
-                pl.when(pl.col("_mad").is_not_null() & (pl.col("_mad") != 0))
-                .then((pl.col("_updates") - pl.col("_median")) / (1.4826 * pl.col("_mad")))
-                .when(pl.col("_std").is_not_null() & (pl.col("_std") != 0))
-                .then((pl.col("_updates") - pl.col("_median")) / pl.col("_std"))
-                .otherwise(0.0)
-                .alias("_z")
-            )
-            .filter(
-                (pl.col("_windows") >= 6)
-                & (pl.col("_z") >= threshold)
-                & (pl.col("updates") >= minimum)
-            )
-        )
+            # Le score z robuste est calculé par préfixe sans matérialiser les
+            # dizaines de millions de fenêtres : deux agrégations bornées
+            # produisent médiane, MAD, écart-type et nombre de fenêtres par
+            # préfixe, puis un scan filtré ne conserve que les rares fenêtres
+            # au-dessus du seuil. Les formules reproduisent exactement
+            # ``robust_zscore`` : médiane + 1,4826 x MAD, repli sur l'écart-type
+            # quand le MAD est nul, et 0 pour une série vide ou constante.
+            scored = self._score_windows(merged, threshold=threshold, minimum=minimum)
 
-        events: list[Event] = []
-        for row in scored.iter_rows(named=True):
-            z = float(row["_z"])
-            median = float(cast(Any, row["_median"]) or 0.0)
-            collectors = sorted(set(row["collectors"]))
-            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
-            events.append(
-                self.build_event(
-                    context=context,
-                    prefix=row["prefix"],
-                    asns=[origin] if origin else [],
-                    first_seen=row["window_start"],
-                    last_seen=row["window_start"] + timedelta(hours=1),
-                    score=min(0.75, 0.25 + z / 40),
-                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
-                    collectors=collectors,
-                    evidence={
-                        "updates_observed": int(row["updates"]),
-                        "withdrawals": int(row["withdrawals"]),
-                        "baseline_median": median,
-                        "robust_zscore": round(z, 2),
-                        "threshold": threshold,
-                        "window": "1h",
-                    },
-                    explanation=(
-                        f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
-                        f"contre une médiane de {median:.0f} sur la fenêtre analysée "
-                        f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
-                        f"événement réseau."
-                    ),
+            events: list[Event] = []
+            for row in scored.iter_rows(named=True):
+                z = float(row["_z"])
+                median = float(cast(Any, row["_median"]) or 0.0)
+                collectors = sorted(set(row["collectors"]))
+                origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+                events.append(
+                    self.build_event(
+                        context=context,
+                        prefix=row["prefix"],
+                        asns=[origin] if origin else [],
+                        first_seen=row["window_start"],
+                        last_seen=row["window_start"] + timedelta(hours=1),
+                        score=min(0.75, 0.25 + z / 40),
+                        confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                        collectors=collectors,
+                        evidence={
+                            "updates_observed": int(row["updates"]),
+                            "withdrawals": int(row["withdrawals"]),
+                            "baseline_median": median,
+                            "robust_zscore": round(z, 2),
+                            "threshold": threshold,
+                            "window": "1h",
+                        },
+                        explanation=(
+                            f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
+                            f"contre une médiane de {median:.0f} sur la fenêtre analysée "
+                            f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
+                            f"événement réseau."
+                        ),
+                    )
                 )
-            )
-        return events
+            return events
 
     @staticmethod
     def _aggregate_by_collector(context: DetectionContext) -> pl.DataFrame:
-        """Agrège le churn par collecteur avant de fusionner les fenêtres.
+        """Recompose les fenêtres (préfixe, heure) à partir des agrégats par lot.
 
-        Le calcul monolithique gardait simultanément l'état du group-by et les
-        listes ``collectors`` pour toute la journée. Les collecteurs sont lus
-        par lots d'entrée indépendants, puis les agrégats intermédiaires sont
-        relus depuis le disque. Les regroupements finaux recomposent les clés
-        éventuellement présentes dans plusieurs lots sans modifier les valeurs :
+        Point d'entrée conservé pour les tests d'équivalence. La détection
+        utilise directement ``_merge_by_window`` afin de scorer sans
+        matérialiser la trame complète.
+        """
+        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
+            merged = ChurnSpikeDetector._merge_by_window(context, Path(temporary))
+            if merged is None:
+                return pl.DataFrame()
+            return pl.read_parquet(merged)
 
-        - les mises à jour et retraits sont additives ;
-        - les pairs sont dédoublonnés après union des listes par collecteur ;
-        - le mode d'origine est recomposé à partir des comptes par origine.
+    @staticmethod
+    def _merge_by_window(context: DetectionContext, root: Path) -> str | None:
+        """Agrège le churn par lots puis fusionne fenêtre par fenêtre.
+
+        Les lots d'entrée sont écrits dans des répertoires ``window=...`` : une
+        fenêtre horaire ne contient qu'une fraction bornée des couples
+        (préfixe, heure). La fusion finale ne maintient donc jamais l'état des
+        dizaines de millions de lignes intermédiaires en mémoire. Les valeurs
+        restent additives ; les pairs sont dédoublonnés après union des listes
+        par collecteur et le mode d'origine est recomposé à partir des comptes
+        par origine.
+
+        Retourne le motif des fichiers fusionnés, ou ``None`` si aucune
+        fenêtre n'a été produite.
         """
         base = context.elements.filter(pl.col("elem_type") != "R").with_columns(
             pl.col("ts").dt.truncate("1h").alias("window_start")
@@ -651,123 +644,143 @@ class ChurnSpikeDetector(Detector):
             extra={"event": "churn_collectors_identified", "collectors": len(collectors)},
         )
         if not collectors:
-            return pl.DataFrame()
+            return None
 
-        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
-            temporary_path = Path(temporary)
-            main_paths: list[str] = []
-            origin_paths: list[str] = []
-            for collector in collectors:
+        main_root = root / "main"
+        origin_root = root / "origin"
+        merged_root = root / "merged"
+        for directory in (main_root, origin_root, merged_root):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        for collector in collectors:
+            log.info(
+                "churn: agrégation principale démarrée: %s",
+                collector,
+                extra={
+                    "event": "churn_collector_aggregation_started",
+                    "collector": collector,
+                },
+            )
+            collector_main_rows = 0
+            collector_origin_rows = 0
+            log.info(
+                "churn: comptes d'origines démarrés: %s",
+                collector,
+                extra={
+                    "event": "churn_origin_counts_started",
+                    "collector": collector,
+                },
+            )
+            collector_base = base.filter(pl.col("collector") == collector).select(
+                ["prefix", "window_start", "peer_asn", "elem_type", "origin_asn"]
+            )
+            for batch_number, batch in enumerate(
+                collector_base.collect_batches(
+                    chunk_size=_CHURN_INPUT_BATCH_ROWS,
+                    maintain_order=False,
+                    engine="streaming",
+                )
+            ):
                 log.info(
-                    "churn: agrégation principale démarrée: %s",
+                    "churn: lot démarré: %s/%d",
                     collector,
+                    batch_number,
                     extra={
-                        "event": "churn_collector_aggregation_started",
+                        "event": "churn_collector_bucket_started",
                         "collector": collector,
+                        "bucket": batch_number,
                     },
                 )
-                collector_main_rows = 0
-                collector_origin_rows = 0
-                log.info(
-                    "churn: comptes d'origines démarrés: %s",
-                    collector,
-                    extra={
-                        "event": "churn_origin_counts_started",
-                        "collector": collector,
-                    },
+                partial = (
+                    batch.lazy()
+                    .group_by(["prefix", "window_start"])
+                    .agg(
+                        updates=pl.len(),
+                        _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
+                        withdrawals=(pl.col("elem_type") == "W").sum(),
+                    )
+                    .collect(engine="streaming")
+                    .with_columns(pl.lit(collector).alias("collector"))
                 )
-                collector_base = base.filter(pl.col("collector") == collector).select(
-                    ["prefix", "window_start", "peer_asn", "elem_type", "origin_asn"]
-                )
-                for batch_number, batch in enumerate(
-                    collector_base.collect_batches(
-                        chunk_size=_CHURN_INPUT_BATCH_ROWS,
-                        maintain_order=False,
-                        engine="streaming",
+                if not partial.is_empty():
+                    ChurnSpikeDetector._write_window_partitions(
+                        partial, main_root, f"{collector}-{batch_number:05d}"
                     )
-                ):
-                    log.info(
-                        "churn: lot démarré: %s/%d",
-                        collector,
-                        batch_number,
-                        extra={
-                            "event": "churn_collector_bucket_started",
-                            "collector": collector,
-                            "bucket": batch_number,
-                        },
-                    )
-                    partial = (
-                        batch.lazy()
-                        .group_by(["prefix", "window_start"])
-                        .agg(
-                            updates=pl.len(),
-                            _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
-                            withdrawals=(pl.col("elem_type") == "W").sum(),
-                        )
-                        .collect(engine="streaming")
-                        .with_columns(pl.lit(collector).alias("collector"))
-                    )
-                    if not partial.is_empty():
-                        path = temporary_path / f"main-{len(main_paths):04d}.parquet"
-                        partial.write_parquet(path)
-                        main_paths.append(str(path))
-                        collector_main_rows += partial.height
-                    del partial
+                    collector_main_rows += partial.height
+                del partial
 
-                    origin_partial = (
-                        batch.lazy()
-                        .filter(pl.col("origin_asn").is_not_null())
-                        .group_by(["prefix", "window_start", "origin_asn"])
-                        .agg(_origin_count=pl.len())
-                        .collect(engine="streaming")
+                origin_partial = (
+                    batch.lazy()
+                    .filter(pl.col("origin_asn").is_not_null())
+                    .group_by(["prefix", "window_start", "origin_asn"])
+                    .agg(_origin_count=pl.len())
+                    .collect(engine="streaming")
+                )
+                if not origin_partial.is_empty():
+                    ChurnSpikeDetector._write_window_partitions(
+                        origin_partial, origin_root, f"{collector}-{batch_number:05d}"
                     )
-                    if not origin_partial.is_empty():
-                        path = temporary_path / f"origin-{len(origin_paths):04d}.parquet"
-                        origin_partial.write_parquet(path)
-                        origin_paths.append(str(path))
-                        collector_origin_rows += origin_partial.height
-                    del origin_partial
-                    log.info(
-                        "churn: lot terminé: %s/%d (%d fenêtres, %d origines)",
-                        collector,
-                        batch_number,
-                        collector_main_rows,
-                        collector_origin_rows,
-                        extra={
-                            "event": "churn_collector_bucket_finished",
-                            "collector": collector,
-                            "bucket": batch_number,
-                            "windows": collector_main_rows,
-                            "origins": collector_origin_rows,
-                        },
-                    )
+                    collector_origin_rows += origin_partial.height
+                del origin_partial
                 log.info(
-                    "churn: agrégation principale terminée: %s (%d fenêtres)",
+                    "churn: lot terminé: %s/%d (%d fenêtres, %d origines)",
                     collector,
+                    batch_number,
                     collector_main_rows,
-                    extra={
-                        "event": "churn_collector_aggregation_finished",
-                        "collector": collector,
-                        "windows": collector_main_rows,
-                    },
-                )
-                log.info(
-                    "churn: comptes d'origines terminés: %s (%d lignes)",
-                    collector,
                     collector_origin_rows,
                     extra={
-                        "event": "churn_origin_counts_finished",
+                        "event": "churn_collector_bucket_finished",
                         "collector": collector,
-                        "rows": collector_origin_rows,
+                        "bucket": batch_number,
+                        "windows": collector_main_rows,
+                        "origins": collector_origin_rows,
                     },
                 )
-
             log.info(
-                "churn: fusion des agrégations démarrée",
-                extra={"event": "churn_partial_merge_started"},
+                "churn: agrégation principale terminée: %s (%d fenêtres)",
+                collector,
+                collector_main_rows,
+                extra={
+                    "event": "churn_collector_aggregation_finished",
+                    "collector": collector,
+                    "windows": collector_main_rows,
+                },
+            )
+            log.info(
+                "churn: comptes d'origines terminés: %s (%d lignes)",
+                collector,
+                collector_origin_rows,
+                extra={
+                    "event": "churn_origin_counts_finished",
+                    "collector": collector,
+                    "rows": collector_origin_rows,
+                },
+            )
+
+        log.info(
+            "churn: fusion des agrégations démarrée",
+            extra={"event": "churn_partial_merge_started"},
+        )
+        merged_windows = 0
+        window_directories = sorted(main_root.glob("window=*"))
+        for index, window_directory in enumerate(window_directories):
+            partial_files = len(list(window_directory.glob("*.parquet")))
+            log.info(
+                "churn: fusion fenêtre démarrée: %d/%d %s (%d fichiers)",
+                index + 1,
+                len(window_directories),
+                window_directory.name,
+                partial_files,
+                extra={
+                    "event": "churn_window_merge_started",
+                    "window": window_directory.name,
+                    "index": index + 1,
+                    "windows": len(window_directories),
+                    "files": partial_files,
+                },
             )
             frame = (
-                pl.scan_parquet(main_paths)
+                pl.scan_parquet(str(window_directory / "*.parquet"))
                 .group_by(["prefix", "window_start"])
                 .agg(
                     updates=pl.col("updates").sum(),
@@ -777,18 +790,10 @@ class ChurnSpikeDetector(Detector):
                 )
                 .collect(engine="streaming")
             )
-            log.info(
-                "churn: fusion des agrégations terminée (%d fenêtres)",
-                frame.height,
-                extra={"event": "churn_partial_merge_finished", "windows": frame.height},
-            )
-            log.info(
-                "churn: fusion des origines démarrée",
-                extra={"event": "churn_origin_merge_started"},
-            )
-            if origin_paths:
+            origin_directory = origin_root / window_directory.name
+            if origin_directory.exists():
                 origins = (
-                    pl.scan_parquet(origin_paths)
+                    pl.scan_parquet(str(origin_directory / "*.parquet"))
                     .group_by(["prefix", "window_start", "origin_asn"])
                     .agg(_origin_count=pl.col("_origin_count").sum())
                     .sort(
@@ -798,6 +803,7 @@ class ChurnSpikeDetector(Detector):
                     .group_by(["prefix", "window_start"], maintain_order=True)
                     .agg(origin_asn=pl.col("origin_asn").first())
                     .collect(engine="streaming")
+                    .with_columns(pl.col("origin_asn").cast(pl.Int64))
                 )
             else:
                 origins = (
@@ -805,22 +811,124 @@ class ChurnSpikeDetector(Detector):
                     .head(0)
                     .with_columns(pl.lit(None, dtype=pl.Int64).alias("origin_asn"))
                 )
-            log.info(
-                "churn: fusion des origines terminée (%d fenêtres)",
-                origins.height,
-                extra={"event": "churn_origin_merge_finished", "windows": origins.height},
-            )
-            log.info(
-                "churn: jointure finale démarrée",
-                extra={"event": "churn_final_join_started"},
-            )
             result = frame.join(origins, on=["prefix", "window_start"], how="left")
+            result.write_parquet(merged_root / f"{window_directory.name}.parquet")
+            merged_windows += result.height
             log.info(
-                "churn: jointure finale terminée (%d fenêtres)",
+                "churn: fusion fenêtre terminée: %d/%d %s (%d fenêtres)",
+                index + 1,
+                len(window_directories),
+                window_directory.name,
                 result.height,
-                extra={"event": "churn_final_join_finished", "windows": result.height},
+                extra={
+                    "event": "churn_window_merge_finished",
+                    "window": window_directory.name,
+                    "index": index + 1,
+                    "windows": len(window_directories),
+                    "rows": result.height,
+                },
             )
-            return result
+            del frame, origins, result
+            # Les agrégats de la fenêtre sont désormais fusionnés : libérer le
+            # disque avant de traiter la fenêtre suivante.
+            shutil.rmtree(window_directory, ignore_errors=True)
+            shutil.rmtree(origin_directory, ignore_errors=True)
+
+        log.info(
+            "churn: fusion des agrégations terminée (%d fenêtres)",
+            merged_windows,
+            extra={"event": "churn_partial_merge_finished", "windows": merged_windows},
+        )
+        if merged_windows == 0:
+            return None
+        return str(merged_root / "*.parquet")
+
+    @staticmethod
+    def _write_window_partitions(frame: pl.DataFrame, root: Path, name: str) -> None:
+        """Écrit chaque fenêtre horaire dans son propre répertoire."""
+        for key, part in frame.partition_by(
+            "window_start", as_dict=True, maintain_order=True
+        ).items():
+            window = key[0]
+            label = "null" if window is None else f"{window:%Y%m%dT%H%M%S}"
+            directory = root / f"window={label}"
+            directory.mkdir(parents=True, exist_ok=True)
+            part.write_parquet(directory / f"{name}.parquet")
+
+    @staticmethod
+    def _score_windows(pattern: str, *, threshold: float, minimum: int) -> pl.DataFrame:
+        """Applique le score z robuste sans matérialiser toutes les fenêtres.
+
+        Deux agrégations par préfixe produisent la médiane, le MAD et l'écart
+        type ; le scan final joint ces statistiques et filtre au fil de l'eau,
+        donc seules les fenêtres retenues sont conservées en mémoire.
+        """
+        windows = pl.scan_parquet(pattern)
+        log.info(
+            "churn: statistiques par préfixe démarrées",
+            extra={"event": "churn_score_stats_started"},
+        )
+        stats = (
+            windows.group_by("prefix")
+            .agg(
+                _median=pl.col("updates").cast(pl.Float64).median(),
+                _std=pl.col("updates").cast(pl.Float64).std(),
+                _windows=pl.len(),
+            )
+            .collect(engine="streaming")
+        )
+        log.info(
+            "churn: statistiques par préfixe terminées (%d préfixes)",
+            stats.height,
+            extra={"event": "churn_score_stats_finished", "prefixes": stats.height},
+        )
+        log.info(
+            "churn: MAD par préfixe démarré",
+            extra={"event": "churn_score_mad_started"},
+        )
+        deviations = (
+            windows.select(["prefix", "updates"])
+            .join(stats.lazy().select(["prefix", "_median"]), on="prefix", how="left")
+            .with_columns(
+                (pl.col("updates").cast(pl.Float64) - pl.col("_median")).abs().alias("_deviation")
+            )
+            .group_by("prefix")
+            .agg(_mad=pl.col("_deviation").median())
+            .collect(engine="streaming")
+        )
+        log.info(
+            "churn: MAD par préfixe terminé",
+            extra={"event": "churn_score_mad_finished"},
+        )
+        stats = stats.join(deviations, on="prefix", how="left")
+        log.info(
+            "churn: filtre des scores démarré",
+            extra={"event": "churn_score_filter_started"},
+        )
+        scored = (
+            windows.join(stats.lazy(), on="prefix", how="left")
+            .with_columns(pl.col("updates").cast(pl.Float64).alias("_updates"))
+            .with_columns(
+                pl.when(pl.col("_mad").is_not_null() & (pl.col("_mad") != 0))
+                .then((pl.col("_updates") - pl.col("_median")) / (1.4826 * pl.col("_mad")))
+                .when(pl.col("_std").is_not_null() & (pl.col("_std") != 0))
+                .then((pl.col("_updates") - pl.col("_median")) / pl.col("_std"))
+                .otherwise(0.0)
+                .alias("_z")
+            )
+            .filter(
+                (pl.col("_windows") >= 6)
+                & (pl.col("_z") >= threshold)
+                & (pl.col("updates") >= minimum)
+            )
+            .collect(engine="streaming")
+        )
+        log.info(
+            "churn: filtre des scores terminé (%d fenêtres retenues)",
+            scored.height,
+            extra={"event": "churn_score_filter_finished", "windows": scored.height},
+        )
+        return scored
 
 
 class VisibilityDropDetector(Detector):

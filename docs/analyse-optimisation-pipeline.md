@@ -873,3 +873,44 @@ au plan monolithique d'origine, y compris le filtre anycast qui consomme les
 chemins. Aucun seuil, filtre ou résultat métier n'est modifié ; budget OOC,
 threads et `subhour_withdrawal` restent inchangés. La validation cloud de ce
 plan reste à faire.
+
+**Run `46866070261` : MOAS terminé, échec déplacé vers `churn_spike`.** Les
+marqueurs MOAS confirment la décomposition (`10 365` préfixes multi-origines,
+`22 336` couples, `7 948` événements), puis `subprefix`, `rpki_invalid` et
+`valley_free` terminent. Le garde-fou Polars arrête ensuite `churn_spike` avec
+un pic cgroup d'environ `15,79 Go`, `oom=0` et `oom_kill=0`.
+
+**Run `46932618064` : agrégation churn par collecteur, blocage sur `rrc00`.**
+Le découpage par collecteur fait terminer `rrc19` et `route-views2`, puis
+`rrc00` franchit le seuil pendant son agrégation principale. L'état du group-by
+d'un seul collecteur reste trop volumineux pour la journée complète.
+
+**Run `46935103116` : agrégation par lots réussie, fusion globale en échec.**
+Le découpage des entrées par lots bornés (`_CHURN_INPUT_BATCH_ROWS = 500 000`)
+fait terminer les quatre collecteurs : `rrc19` `39 175 626` fenêtres,
+`route-views2` `14 629 508`, `rrc00` `45 468 874` et `route-views.napafrica`
+`22 597 151` (811 lots). L'échec survient après `churn: fusion des agrégations
+démarrée`, donc dans la fusion globale des `~121,9 M` lignes intermédiaires :
+Polars écrit `memory usage exceeded POLARS_OOMKILL_THRESHOLD_MB or
+POLARS_OOMKILL_THRESHOLD_FRACTION, aborting`, puis le sous-processus sort en
+`SIGABRT: 6` à environ 10 min 1 s. Le pic cgroup atteint `15 949 283 328`
+octets (~14,85 Gio), le RSS observé `7,43 Go`, avec `oom=0`, `oom_kill=0` et
+`oom_group_kill=0`. L'espace disque libre passe d'environ `80,3 Go` à
+`64,5 Go` pendant les agrégations.
+
+La fusion globale tenait simultanément l'état de group-by de dizaines de
+millions de couples `(préfixe, heure)` et les listes de pairs à dédoublonner.
+La nouvelle fusion est bornée par fenêtre horaire : chaque agrégat de lot est
+écrit dans un répertoire `window=...`, puis chaque fenêtre est fusionnée
+indépendamment. Une fenêtre ne contient qu'une fraction de la journée
+(environ `2 M` couples) et les fichiers intermédiaires de la fenêtre sont
+supprimés après fusion. Le score z robuste est ensuite calculé en deux
+agrégations par préfixe (médiane, MAD, écart-type, nombre de fenêtres), suivies
+d'un scan filtré qui ne matérialise que les rares fenêtres au-dessus du seuil.
+Les formules, seuils, preuves, scores et identifiants restent inchangés ;
+`tests/test_optimisations_equivalence.py` compare les événements complets au
+calcul monolithique avec trois collecteurs et des lots plus petits qu'une
+fenêtre. Une validation d'échelle locale sur `864 480` lignes synthétiques
+(`72 000` fenêtres, `24` heures, `4` collecteurs) produit une agrégation
+identique au calcul monolithique et les événements attendus. La validation
+cloud de ce plan reste à faire.
