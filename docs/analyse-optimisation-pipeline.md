@@ -530,7 +530,295 @@ existe toujours et régénère le manifeste depuis la liste distante. Le cron
 récupère désormais une valeur de phases par défaut (auparavant
 `inputs.stages` vide aurait tout désactivé).
 
-**Vérification.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
+**Premier retour d'exécution.** Les cinq jobs de curation du run
+[`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220)
+ont réussi en 2 h 03 de temps écoulé (jinx 11 s, rrc19 18 min 33, route-views2
+1 h 23, rrc00 1 h 25, napafrica 2 h 04) : la limite de 6 h n'est plus un
+problème pour la curation. L'étape analytics de l'agrégation a en revanche été
+tuée avec le code 137 (OOM) : le job d'agrégation n'héritait pas de
+`POLARS_OOC_MEMORY_BUDGET_MB`, alors que le moteur streaming de Polars avait déjà
+montré un pic de 12,5 Go sur une seule journée sans budget. Le correctif ajoute
+`POLARS_OOC_MEMORY_BUDGET_MB=1024` et `POLARS_MAX_THREADS=4` à l'environnement du
+job d'agrégation (variables lues au moment de l'import de Polars). Le
+téléchargement du curé complet est désormais le chemin critique ; les pistes
+d'accélération (`hf_transfer`, plus de workers HF, cache des références) sont
+à mesurer après ce correctif.
+
+**Vérification et second essai.** `tests/test_deploiement_cloud.py` valide la matrice croisée,
 l'enchaînement des jobs, le téléchargement d'agrégation et la tolérance RIB ;
 `tests/test_telecharger_agregation.py` vérifie les motifs et le nettoyage de
-`.cache`. Reste à valider le premier run complet avec ce découpage.
+`.cache`. Le run de confirmation
+[`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888)
+a bien téléchargé 4 234 fichiers en 7 min 52 s. Analytics a ensuite tourné 16 min 02 s,
+puis le runner a terminé la commande avec le code 143 (SIGTERM). Les logs ne donnent
+ni motif d'annulation ni diagnostic OOM ; contrairement au code 137 du run précédent,
+143 seul ne prouve donc pas une pression mémoire. Le correctif OOC et le run de
+référence restent non confirmés ; examiner les limites ou événements runner et
+instrumenter mémoire/durée avant un nouvel essai complet.
+
+## 17. Lot 25 — instrumentation du run et téléchargement HF (préparation)
+
+Le code 143 du run `46533146888` reste inexpliqué : le job n'a pas atteint son
+timeout de 360 min, le téléchargement avait réussi, et les seuls logs de
+l'étape analytics sont son démarrage puis son arrêt. Aucune annotation de
+runner ne documente une annulation, un OOM ou un timeout. La conclusion
+honnête est donc qu'il manque des mesures, pas que la cause est connue.
+
+**Instrumentation.** `scripts/deploy/monitorer_ressources.py` encadre désormais
+le téléchargement et les phases `analytics`, `detect`, `precompute` et
+`publish`. Il journalise en JSON :
+
+- le RSS cumulé de l'arbre de processus via `/proc/<pid>/stat` ;
+- la mémoire totale/disponible de l'hôte via `/proc/meminfo` ;
+- les compteurs cgroup v2 (`memory.current`, `memory.peak`, `memory.max`,
+  `memory.events`) ou v1 en repli, ce qui doit exposer `oom`, `high` ou une
+  limite atteinte ;
+- l'espace disque total, utilisé et libre au démarrage, à chaque relevé
+  (15 s pour le téléchargement, 30 s pour les phases) et à la fin ;
+- les événements `command_started`, `signal_received`, `resource_sample` et
+  `command_finished`, avec `elapsed_seconds` et le code de sortie.
+
+Si le moniteur reçoit un SIGTERM, il le journalise, le transmet au groupe de
+processus enfant puis attend jusqu'à 30 s avant un SIGKILL. Les mesures restent
+sur la sortie standard : aucun fichier de données ni artefact n'est ajouté au
+dépôt HF. `tests/test_monitorer_ressources.py` couvre la lecture cgroup v2/v1,
+`/proc/meminfo`, le RSS Linux, les événements de début/fin et la validation de
+l'intervalle ; Windows exécute les tests sauf celui qui dépend de `/proc`.
+
+**Téléchargement HF.** Le script d'agrégation émet maintenant
+`duration_seconds`, `downloaded_bytes`, `downloaded_curated_bytes` et
+`curated_bytes` après nettoyage du cache HF. Le run de référence
+`46533146888` a téléchargé 4 234 fichiers en 7 min 52 s, mais n'a enregistré ni
+octets ni nombre de workers : il ne permet donc pas de calculer un débit de
+référence. Le prochain run fournira cette base.
+
+Deux leviers sont activés, séparément de l'agrégation analytique :
+
+| Levier | Réglage | Portée |
+|---|---|---|
+| Transport | `HF_XET_HIGH_PERFORMANCE=1` | uniquement l'étape de téléchargement du job `aggreger` |
+| Concurrence de fichiers | `--max-workers 16` (`ABRIP_HF_DOWNLOAD_WORKERS`) | `snapshot_download`, via le script |
+
+`hf_transfer` a été écarté : la documentation HF actuelle le déclare déprécié,
+car Hub utilise Xet. Les versions sont épinglées dans les commandes du job :
+`huggingface_hub==2.5.0` et `hf-xet==1.8.0` (compatibilité vérifiée localement).
+Xet est utilisé automatiquement par `huggingface_hub` ; si le paquet `hf-xet`
+manque, le client standard reste le repli. Le petit téléchargement
+`stable_pairs` n'est pas modifié avant d'avoir une mesure dédiée.
+
+**Premier run instrumenté (`46543581481`, 2026-12-01).** Le téléchargement
+avec Xet haute performance et 16 workers a traité 4 234 fichiers en 133,851 s,
+soit environ 10,18 Go (10 180 173 774 octets sous `curated/**`, 10 181 447 455
+octets au total) : environ 76,1 Mo/s décimaux et **3,5× plus rapide** que les
+7 min 52 s du run de référence, malgré des runners différents. C'est un signal
+encourageant, pas encore une comparaison contrôlée : les blobs peuvent être en
+cache côté HF ou runner ; il faut un autre run représentatif avant de retenir
+le réglage comme gain établi. Pendant ce transfert, le RSS échantillonné a
+atteint environ 4,56 Go au premier relevé, puis est redescendu près de 143 Mo ;
+Xet haute performance mérite donc surveillance mémoire accrue.
+
+Analytics a fonctionné 15 min 24 s avant que le moniteur voie son enfant sortir
+avec `-15` (SIGTERM), puis Actions a annoté explicitement « The operation was
+canceled ». Les ressources aux relevés précédant l'arrêt montrent un pic RSS
+d'arbre de 8,71 Go, puis 6,8–7,4 Go ; la mémoire disponible hôte est tombée de
+14,5 Go à 3,75 Go au dernier relevé. Le cgroup était jusque-là mal lu à la
+racine, ce qui explique les compteurs `null` : le correctif lit maintenant le
+chemin courant de `/proc/self/cgroup` et les compteurs de son sous-groupe.
+
+**Compteurs cgroup corrigés (`46550425508`, commit `4735793`).** Le run du
+2026-12-01 a fourni pour la première fois des compteurs cgroup lisibles. Avant
+analytics, `oom_kill` valait 0. À 01:44:45, après environ 1 021 s, le RSS de
+l'arbre atteignait 15,38 Go, `memory.current` 15,76 Go et
+`memory.peak` 15,88 Go, tandis que la mémoire disponible de l'hôte tombait à
+369 Mo. Au relevé de fin, à 01:44:51, `oom_kill` valait **1** avec un
+`memory.peak` de 16,22 Go ; le moniteur a vu l'enfant sortir avec `-15`.
+Actions a ensuite annoté l'étape « The operation was canceled ».
+
+Cela établit qu'**un processus du cgroup a été tué par l'OOM killer pendant
+analytics**, dans un contexte de pression mémoire extrême. Le compteur ne dit
+pas quel processus a été tué et `-15` est un SIGTERM, pas la preuve que
+l'OOM killer a directement terminé le processus Python. La chaîne exacte qui a
+produit l'annulation reste donc inconnue.
+
+**Attribution du pic.** Les logs précédents ne distinguaient pas les
+sous-étapes : le pic survenait après 990 s, sans savoir quel calcul était en
+cours. `compute_all` émet désormais un événement `analytics_step_started` puis
+`analytics_step_finished` avec `analytics_step`, `analytics_step_status` et
+`duration_s` pour `churn`, `aspath`, `upstream`, `coverage`, `visibility`,
+`country`, `rpki_coverage` et `daily_summaries`. Le même changement libère
+`churn` et `aspath` après leur écriture, calcule `coverage` et `visibility` avant
+`upstream` pour ne pas faire coexister le group-by de visibilité avec le
+DataFrame upstream volumineux, et libère `upstream`, `visibility`, `coverage`,
+`country`, puis les références RPKI dès leur dernier usage. Les calculs et les
+sorties ne changent pas ; ce changement doit être validé par un run instrumenté
+et `tests/test_analytics_compute.py`.
+
+**Run instrumenté `46616894543` et perte des logs.** Sur la branche
+`fix/aggregation-ooc-budget`, analytics seule pour `2026-11-20` a de nouveau
+échoué : à 630 s le RSS de l'arbre valait 9,97 Go, puis à 660 s `oom_kill`
+passait à 1, le RSS tombait à 0 et `memory.peak` atteignait 15,87 Go avant un
+SIGTERM. Le processus analytics disparaît donc au moment du compteur OOM, mais
+la sous-étape active reste inconnue : après annulation manuelle du job bloqué,
+GitHub a perdu l'archive de ses logs (`log not found`, absent du zip du run).
+`logs/abrip.log`, écrit par la CLI, n'était pas non plus exporté.
+
+**Logs durables.** La sortie console d'analytics est désormais capturée par
+`tee` dans `$RUNNER_TEMP/analytics-logs/analytics-console.log`, et un artefact
+`analytics-logs-<jour>` publie ce fichier avec `logs/abrip.log` sous
+`if: always()`. L'étape analytics est bornée à 45 minutes pour qu'un moniteur
+bloqué après OOM laisse les étapes de sauvegarde s'exécuter.
+
+**Run `46629427950` : la VM meurt avant les étapes de sauvegarde.** Le
+2026-12-01, sur le commit `f9ba123`, analytics a atteint 10,87 Go de RSS et
+15,71 Go de cgroup à 990 s ; le dernier relevé du moniteur date de `11:01:52Z`.
+Le job a ensuite été déclaré en échec à `11:47:00Z` alors que l'étape
+« 1/4 Indicateurs » restait `in_progress` et que l'étape `if: always()` n'avait
+jamais démarré : ni l'artefact `analytics-logs-2026-11-20` ni le log du job
+n'existent, et le `timeout-minutes: 45` de l'étape n'a pas été appliqué. C'est
+donc la VM du runner elle-même qui disparaît : aucune écriture locale ni étape
+`always()` ne peut survivre à ce mode de panne. Un artefact ne devient utile
+que si le processus analytics s'arrête avant le noyau.
+
+**Arrêt par Polars avant le noyau.** Polars 2.1 a introduit
+`POLARS_OOMKILL_THRESHOLD_MB` et `POLARS_OOMKILL_THRESHOLD_FRACTION` : quand les
+allocations de Polars franchissent le seuil, la requête est interrompue et le
+processus se termine sur `polars: memory usage exceeded ... aborting`. Le seuil
+compare ces allocations à la RAM totale vue par Polars — le minimum de la RAM
+système et des limites cgroup, soit ≈15,6 Gio ici — et non au cgroup courant,
+qui inclut le cache de pages. Le job `aggreger` fixe désormais
+`POLARS_OOMKILL_THRESHOLD_FRACTION=0.6`, soit ≈10 Go, et
+`POLARS_OOC_LOG_METRICS=1` pour journaliser les statistiques de spill par
+requête. Le mécanisme a été vérifié localement sur Polars 2.2.0 : avec un seuil
+volontairement bas, la requête est abandonnée au lieu de saturer la machine. Le
+runner survit donc à l'échec, l'étape `always()` publie l'artefact, et le dernier
+`analytics_step_started` sans `analytics_step_finished` nomme la sous-étape
+fautive. Le budget `POLARS_OOC_MEMORY_BUDGET_MB=1024` reste le réglage documenté
+par Polars 2.1 pour le group-by hors mémoire : il ne borne que les opérations
+capables de spiller, donc un pic de 10 Go n'implique pas qu'il soit ignoré.
+
+**Run `46643837889` : attribution à `churn`.** Avec le seuil à 0,6, le runner a
+survécu et l'artefact `analytics-logs-2026-11-20` a été publié — première fois
+depuis le début de l'incident. Le journal ne contient qu'un marqueur
+`sous-étape analytics démarrée: churn`, sans `finished` correspondant : c'est
+donc la première agrégation de `churn` (`metric_churn_prefix`) qui a consommé
+toute la mémoire, pendant 640 s, jusqu'à l'abandon
+`polars: memory usage exceeded` (SIGABRT). Les métriques de spill le
+confirment : 368 162 spills, 6,74 Go écrits puis relus, 2 008 s cumulées
+d'écriture de spill. Le RSS est resté vers 1,5 Go les six premières minutes
+(lecture des partitions), puis est monté à 8-10 Go dès l'agrégation ; aucune
+sous-étape suivante n'a démarré.
+
+**Découpage de `churn` par collecteur.** La clé de `metric_churn_prefix` et de
+`metric_churn_asn` contient déjà `collector` : agréger chaque collecteur
+séparément puis concaténer produit exactement les mêmes lignes, mais borne
+l'état du group-by — deux `n_unique` par groupe — au cinquième. La liste des
+collecteurs est lue dans les partitions (`_collecteurs_avec_donnees`) pour ne
+jamais inventer un collecteur absent ni en oublier un présent ; un
+`--collectors` explicite reste filtré dessus. Vérification :
+`tests/test_optimisations_equivalence.py::test_churn_decoupe_par_collecteur_equivaut_au_passage_unique`
+compare le résultat découpé à la référence `group_by_dynamic` en passage
+unique, et `test_churn_equivaut_group_by_dynamic` reste vert.
+
+**Run `46649665692` : le découpage seul ne suffit pas.** Le garde-fou a de
+nouveau laissé le runner en vie et l'artefact a été publié, mais `churn` n'a
+toujours pas terminé : 7 agrégats complets (3,5 collecteurs) puis
+`polars: memory usage exceeded` à 480 s. Le détail est instructif — chaque
+agrégat pris isolément aboutit (premier collecteur : 137 791 spills au lieu de
+368 162 pour le passage unique), et le RSS se stabilise à 10,3-10,4 Go pendant
+que les agrégats s'enchaînent. Le compteur d'allocations de Polars, lui, monte
+à chaque agrégat : ce n'est pas un pic de calcul, c'est l'accumulation des
+trames de résultat. `compute_churn` concaténait les cinq collecteurs, puis
+`_persist` recopiait la trame entière deux fois (`with_columns` puis
+`partition_by`) avant d'écrire.
+
+**Run `46662468552` : persister DataFrames séparément ne suffit toujours pas.**
+Polars a atteint son garde-fou pendant le calcul du collecteur `rrc00`, avant
+qu'un DataFrame ne soit rendu à l'écriture. Les marqueurs existants ne
+permettaient pas d'identifier si le pic venait de l'agrégat préfixe ou ASN ; ils
+ne permettent pas non plus de conclure à un OOM-kill système (les compteurs OOM
+sont restés nuls).
+
+**Prochaine expérimentation : sink lazy direct.** `_churn_par_collecteur` livre
+maintenant chaque agrégation sous forme de `LazyFrame`, avec marqueurs début/fin
+par métrique et collecteur. `_EcritureParLots.ajouter_lazy` enchaîne une
+partition par jour et appelle `sink_parquet(engine="streaming")` directement
+vers des fichiers de staging, sans matérialiser le résultat complet en mémoire.
+Les partitions existantes ne sont remplacées qu'après le calcul des métriques ;
+les fragments précédents sont sauvegardés temporairement pendant publication et
+restaurés en cas d'erreur. Les résultats vides ne créent pas de partition. Les lignes et tailles de fichiers restent
+répertoriées au catalogue. `compute_churn` garde son chemin DataFrame pour les
+tests et petits volumes. Ajout de tests sur le partitionnement lazy, le
+remplacement idempotent, les lignes cataloguées et la conservation des données
+publiées en cas d'échec du sink.
+
+**Run `46690194417` : le sink lazy permet de terminer `churn`.** Les dix
+agrégations churn se terminent en 348,8 s, avec les fragments Parquet écrits.
+L'échec survient ensuite dans `aspath`, après son marqueur de démarrage et avant
+son marqueur de fin. Polars atteint son seuil à 480 s ; le pic cgroup observé
+est de 15,81 Gio, mais les compteurs `oom_kill` et `oom_group_kill` restent à
+zéro. Le processus analytics se termine par `SIGABRT` propagé par Polars, pas
+par un OOM-kill noyau.
+
+**Run `46693763119` : le sink ne réduit pas l'état du group-by `aspath`.**
+`aspath` démarre bien son sink lazy, mais Polars atteint immédiatement son
+seuil pendant le group-by, avant le premier fragment. Le calcul est donc
+volumineux dans son état d'agrégation, et non seulement dans la matérialisation
+de son résultat.
+
+**Run `46709554974` : la suppression de la clé texte ne suffit pas.** Le schéma
+curé stocke bien `as_path_dedup` en `List[UInt32]`, et `n_unique` évite
+l'allocation de `path_str`, mais `aspath` dépasse encore le seuil Polars pendant
+son group-by global. Le pic cgroup est de 15,72 Gio, avec
+`oom_kill=0` et `oom_group_kill=0`; l'échec reste donc une interruption
+volontaire de la garde Polars.
+
+**Run `46715654330` : le découpage temporel permet à `aspath` de terminer.**
+Chaque
+sink traite désormais un lot d'une heure au maximum, ou une fenêtre complète
+pour les granularités supérieures, avec des bornes alignées sur
+`window_start`. Les collecteurs restent agrégés ensemble dans chaque lot :
+aucun résultat n'est dupliqué et les distincts restent exacts. Le staging
+accumule les fragments et ne remplace les partitions publiées qu'après le
+dernier lot réussi. Le chemin DataFrame de `compute_aspath` reste disponible
+pour les tests et petits volumes. Les budgets OOC et les nombres de threads
+restent inchangés ; `subhour_withdrawal` reste désactivé. `aspath` termine en
+356,16 s et `upstream` en 111,87 s, mais `visibility` atteint ensuite le seuil
+Polars (pic cgroup 15,71 Gio, compteurs OOM nuls) alors que le DataFrame
+`upstream` est encore vivant.
+
+**Run `46764481326` : le réordonnancement ne suffit pas.** `churn` et `aspath`
+terminent, puis `visibility` atteint le seuil Polars pendant son
+`group-by-partition` (pic cgroup 15,69 Gio, compteurs OOM nuls). Le déplacement
+de `visibility` avant `upstream` a bien supprimé leur coexistence, mais le
+group-by de visibilité est encore trop volumineux seul.
+
+**Correction suivante : découper `visibility` par lots horaires.** Chaque lot
+est borné sur `snapshot_ts`, puis écrit dans le même staging rollback-safe. Les
+résultats ne sont pas dupliqués car toutes les agrégations de visibilité sont
+clés par `snapshot_ts`. Pour `country`, le résumé par pays est relu depuis les
+fragments publiés avec une agrégation streaming; le DataFrame détaillé de
+visibilité n'est donc plus conservé en mémoire.
+
+**Run `46772373874` : `visibility` et `upstream` terminent.** Le découpage
+ramène `visibility` à 91,37 s; `upstream` termine en 79,39 s. L'échec est
+ensuite attribué à `daily_summaries` : DuckDB ne peut pas allouer un bloc de
+256 KiB alors que sa limite configurée de 1 Gio est à 953,5 Mio, sans compteur
+OOM noyau. Les requêtes ont déjà un ordre de sortie explicite; désactiver la
+conservation implicite de l'ordre d'insertion réduit cet état DuckDB sans
+modifier les tables produites.
+
+**Run `46776663542` : l'ordre d'insertion ne suffit pas.** Le même échec DuckDB
+se reproduit à 953,5 Mio, toujours sans compteur OOM noyau. L'état consommé
+provient donc de l'agrégation globale d'une journée, pas du tri implicite de
+sortie.
+
+**Run `46782179067` : agrégation collecteur par collecteur, puis fusion.** Le
+traitement produit un partiel par collecteur, fusionne les compteurs de
+`daily_prefix_origin` par somme et les couples de `daily_adjacency` par
+`DISTINCT`; ces deux opérations sont équivalentes à l'agrégation globale. Le
+run analytics-only réussit de bout en bout : `daily_summaries` termine en
+352,69 s, `daily_adjacency` produit 9 043 191 lignes et `daily_prefix_origin`
+31 750 174 lignes. Le pic cgroup observé est de 15 754 694 656 octets
+(~14,67 Gio) avec `oom_kill=0` et `oom_group_kill=0`; le processus sort avec le
+code 0. Le budget OOC de 1 024 Mo, `POLARS_MAX_THREADS`, le nombre de threads de
+blocage et `subhour_withdrawal` restent inchangés.

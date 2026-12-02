@@ -186,6 +186,22 @@ jobs:
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
+      ABRIP_HF_DOWNLOAD_WORKERS: "16"
+      # Sans budget, le moteur streaming de Polars a déjà montré un pic de
+      # 12,5 Go sur une seule journée : avec cinq collecteurs, l'OOM killer
+      # termine l'étape avec le code 137. Le budget est lu à l'import Polars,
+      # donc positionné au niveau du job, avant toute commande Python.
+      POLARS_OOC_MEMORY_BUDGET_MB: "1024"
+      POLARS_MAX_THREADS: "4"
+      # Polars 2.1+ interrompt lui-même la requête qui franchit ce seuil, au
+      # lieu de laisser le noyau tuer la VM : le run 46629427950 est mort avec
+      # l'étape « 1/4 » encore `in_progress`, sans logs ni artefact. Le seuil
+      # porte sur les allocations de Polars comparées à la RAM totale qu'il
+      # voit (min de sysinfo et des limites cgroup, ~15,6 Gio ici) : 0,6
+      # plafonne Polars vers 10 Go et laisse le reste au runner et au cache.
+      POLARS_OOMKILL_THRESHOLD_FRACTION: "0.6"
+      # Statistiques de spill par requête : nomment l'opération qui sature.
+      POLARS_OOC_LOG_METRICS: "1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
@@ -200,35 +216,68 @@ jobs:
         run: uv sync --locked
 
       - name: "0/4 Télécharger les données curées du jour"
+        env:
+          # hf_transfer est déprécié ; Xet est le transport fourni par HF Hub.
+          HF_XET_HIGH_PERFORMANCE: "1"
         run: |
-          uv run --with huggingface_hub python scripts/deploy/telecharger_agregation.py \
+          uv run --locked --with "huggingface_hub==2.5.0" \
+            --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase download --interval 15 -- \
+            python scripts/deploy/telecharger_agregation.py \
             --repo "$HF_DATASET_REPO" --day "$JOUR" --destination "$ABRIP_DATA_DIR"
 
       - name: "1/4 Indicateurs"
         if: ${{ contains(env.STAGES, 'analytics') }}
+        # Une OOM tue l'enfant mais peut laisser le moniteur bloqué : borner
+        # l'étape permet aux étapes de sauvegarde ci-dessous de s'exécuter.
+        timeout-minutes: 45
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/analytics-logs"
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase analytics --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage analytics --no-manifest
+            --stage analytics --no-manifest 2>&1 \
+            | tee "$RUNNER_TEMP/analytics-logs/analytics-console.log"
+
+      - name: "1/4b Conserver les logs d'analytics"
+        # L'archive du job peut manquer après annulation ou OOM. Cet artefact
+        # garde les marqueurs de sous-étapes et les relevés mémoire du moniteur.
+        if: ${{ always() && contains(env.STAGES, 'analytics') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: analytics-logs-${{ matrix.day }}
+          path: |
+            ${{ runner.temp }}/analytics-logs/analytics-console.log
+            logs/abrip.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: "2/4 Détection"
         if: ${{ contains(env.STAGES, 'detect') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase detect --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage detect --no-manifest
 
       - name: "3/4 Précalcul"
         if: ${{ contains(env.STAGES, 'precompute') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase precompute --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage precompute --no-manifest
 
       - name: "4/4 Publication Hugging Face"
         if: ${{ contains(env.STAGES, 'publish') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+          uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/monitorer_ressources.py --phase publish --interval 30 -- \
+            python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage publish --no-manifest
 

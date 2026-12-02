@@ -3,7 +3,9 @@
 État au **30/11/2026**, après le lot 20 (trois gains mesurés) et le run
 multi-collecteurs [`46302713299`](https://github.com/OrientAbbey/abrip/actions/runs/46302713299).
 Ce document est le registre des pistes restantes : une ligne n'est cochée
-qu'après mesure et équivalence vérifiée.
+qu'après mesure et équivalence vérifiée. Le suivi opérationnel détaillé du lot
+unique en cours (cases à cocher, critères de sortie, résultats et PR) est dans
+[`docs/suivi-lot25-optimisations.md`](suivi-lot25-optimisations.md).
 
 ## 1. Règle de conduite
 
@@ -310,7 +312,7 @@ détection) priment sur les micro-optimisations.
 2. **O1** — partager la base d'agrégation des détecteurs ;
 3. **O4** — parse unique du RIB ;
 4. **O2** — vectoriser `subhour` avant de l'activer ;
-5. **O6, O7, O8, O9** — gains de confort, à faire au fil des touches ;
+5. **O7, O6, O8, O9** — gains de confort, dans l'ordre retenu par le suivi opérationnel du lot 25 ;
 6. **O10** — surveillance continue, sans changement de réglage.
 
 O3 est livré au lot 21 et actif par défaut (lecture du cache). O5 est livré au

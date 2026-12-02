@@ -1,0 +1,269 @@
+# Suivi d'implémentation — lot 25
+
+Ce document est la **check-list opérationnelle** du lot unique couvrant le correctif OOM, le téléchargement d'agrégation et les optimisations de détection/curation. Cocher une case signifie que le point a été fait et vérifié selon son critère ; une modification simplement codée mais non validée ne suffit pas.
+
+- **Branche de travail actuelle :** `fix/aggregation-ooc-budget`
+- **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69), ouverte vers `main` ; ajouter toutes les tranches retenues à cette PR, sans en créer d'autre.
+- **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
+- **Run initial échoué :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20` ; curation réussie, analytics tuée code 137, `finalize` ignoré.
+- **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), téléchargement HF réussi (4 234 fichiers, 7 min 52 s), puis l'étape analytics s'est arrêtée après 16 min 02 s avec le code 143. Aucun motif explicite de timeout, annulation manuelle ou OOM n'est disponible dans les logs ; ce run ne confirme pas le correctif.
+- **CI PR #69 après `b2857d0` :** Python a échoué sur un test fragile du benchmark O5, qui exigeait une durée arrondie supérieure à zéro pour un tri synthétique de 4 lignes ; les autres contrôles visibles ont réussi ou ont été ignorés.
+
+## État d'ensemble
+
+| Phase | Sujet | État |
+|---|---|---|
+| 0 | OOM, instrumentation et run de référence | En cours : `oom_kill=1` observé pendant analytics au run `46550425508` ; sous-étapes instrumentées, correction et run de référence à valider |
+| 1 | Téléchargement HF | En cours : Xet, workers et mesures implémentés et testés localement ; débit et ressources à relever au prochain run |
+| 2 | O1 — base de détection partagée | À faire |
+| 3 | O4 — parsing RIB en un seul parcours | À faire |
+| 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
+| 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
+| 6 | O10, validation finale et livraison | À faire |
+
+## Phase 0 — OOM, mesures et référence
+
+### 0.1 Correctif OOM dans l'agrégation
+
+- [x] Ajouter `POLARS_OOC_MEMORY_BUDGET_MB=1024` à l'environnement du job `aggreger`.
+- [x] Ajouter `POLARS_MAX_THREADS=4` à l'environnement du job `aggreger` ; ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`.
+- [x] Ajouter une assertion de test qui vérifie ces valeurs dans `jobs.aggreger.env`.
+- [x] Documenter le code 137 observé au run `46499240220` et le pic antérieur de 12,5 Go sans budget OOC.
+- [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
+- [x] Pousser la branche et créer la PR unique du lot #69.
+- [x] Faire passer la CI de la PR (Python, frontend, parcours navigateur, image et parseurs : succès).
+- [ ] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Le run [`46550425508`](https://github.com/OrientAbbey/abrip/actions/runs/46550425508), avec le correctif cgroup, a ensuite établi un `oom_kill=1` pendant analytics : le RSS a atteint 15,38 Go et `memory.peak` 16,22 Go, avant une sortie `-15` et l'annulation Actions. La pression mémoire est donc prouvée ; le processus exact et la chaîne d'annulation restent inconnus, et le correctif n'est pas validé.
+
+**Note :** le patch est dans le commit `e8f43c5` sur la branche indiquée ci-dessus, puis complété par l'instrumentation des sous-étapes. La validation locale ne remplace pas la confirmation cloud.
+
+### 0.2 Audit de faisabilité (sans changement de code)
+
+Audit terminé ; ces contraintes guident les PoC et tests d'équivalence. Aucune optimisation ci-dessous n'est encore acceptée ni mesurée en production.
+
+- [x] **HF :** `huggingface_hub` n'est ni épinglé dans `pyproject.toml`/`uv.lock`, ni invoqué avec une version fixe dans les workflows. Épingler et tester une version avant de dépendre de son transport ou de `max_workers`. Ne pas activer `hf_transfer` sur la base d'anciennes recommandations ; mesurer le transport pris en charge par la version retenue. Commencer les workers par benchmark, sans supposer que 16 améliore le débit. Ne pas modifier le petit téléchargement `stable_pairs` sans mesure.
+- [x] **O1 :** les filtres/champs ne sont pas identiques : `BogonDetector` doit conserver les annonces à origine nulle ; MOAS a besoin des chemins et de son échantillon borné ; churn reste agrégé par préfixe et heure. Visibilité/RIB et valley-free restent hors base commune. Mesurer le pic mémoire avant de matérialiser une base partagée.
+- [x] **O2 :** la référence compare les buckets de retrait observés précédents/suivants, pas nécessairement des fenêtres horaires consécutives. La vectorisation devra préserver seuils, récupération, durée et détails d'événement ; détecteur maintenu désactivé.
+- [x] **O4 :** un flux MRT normalisé peut alimenter deux writers, mais `bgp_elements` et `rib_snapshots` ont filtres, schémas et règles d'horodatage distincts. Définir staging, rollback et enregistrement catalogue avant de remplacer le double parcours.
+- [x] **O7 :** `correlate` place dans le premier bucket compatible selon l'ordre d'insertion, avec comparaison inclusive à l'heure du premier événement du bucket. Un index par préfixe doit préserver cette règle ; mesurer aussi le cas concentré sur un seul préfixe.
+- [x] **O6 :** le résultat à mémoriser est la position de violation (ou `None`), pas un booléen. Utiliser une clé de chemin non ambiguë et un cache borné par run ; démontrer d'abord la réutilisation réelle.
+- [x] **O8 :** `daily_prefix_origin` n'a pas de dimension collecteur et `metric_churn_asn` omet les lignes RIB comptées actuellement par la couverture. Garder le scan direct pour les filtres collecteur et les résumés absents, incomplets ou périmés.
+- [x] **O9 :** les plans lazy Polars poussent déjà les projections ; le gain d'un `select` explicite est incertain. Vérifier plans/colonnes lues et mélanges de schémas historiques avant de retenir ces projections.
+
+### 0.3 Ajouter des mesures lisibles au workflow
+
+- [x] Mesurer et afficher séparément la durée du téléchargement des données d'agrégation. `telecharger_agregation.py` émet `hf_download_finished` avec durée et octets ; run `46543581481` : 133,851 s, 10 181 447 455 octets au total, 10 180 173 774 sous `curated/**`.
+- [x] Afficher la taille téléchargée de `curated/**` et l'espace disque disponible avant/après les phases lourdes. Les compteurs cgroup sont désormais lus dans le sous-groupe réel du job : le run `46550425508` fournit `memory.current`, `memory.peak` et `memory.events`, avec `oom_kill` passant de 0 à 1 pendant analytics.
+- [x] Conserver les durées de `analytics`, `detect`, `precompute` et `publish` dans les logs du run. Chaque étape est encadrée par `command_started` / `command_finished` ; analytics a été annulée à 924,9 s par Actions.
+- [x] Vérifier que les mesures n'ajoutent ni artefacts volumineux ni fichiers de données au dépôt HF. Aucun fichier n'est écrit dans `ABRIP_DATA_DIR` par le moniteur ; les sorties sont des lignes JSON sur la sortie standard.
+- [x] Tester les commandes de mesure sur Windows/local si elles sont partagées avec les scripts, et sur le runner Linux GitHub Actions. Tests locaux : `40 passed, 1 skipped` ; CI PR verte. Le run Linux `46550425508` valide la lecture des compteurs cgroup du sous-groupe.
+
+**Note (2026-12-01) :** le run `46533146888` s'est arrêté en code 143 après 16 min 02 s d'analytics, sans motif d'arrêt explicite. Le run instrumenté `46543581481` a ensuite réussi le téléchargement en 133,9 s (4 234 fichiers, 10,18 Go curated, `max_workers=16`), mais Actions a annulé analytics au bout de 15 min 24 s. Le premier relevé cgroup était invalide car il lisait la racine plutôt que le sous-groupe du job. Le run `46550425508`, avec ce correctif, a fourni des compteurs valides et montré `oom_kill=1` pendant analytics, avec un `memory.peak` de 16,22 Go. Le processus tué n'est pas identifié et `-15` n'est pas la preuve d'un OOM direct du processus Python. Ne pas augmenter le budget OOC ni `POLARS_MAX_BLOCKING_THREAD_COUNT` sans nouveau diagnostic.
+
+### 0.4 Run de référence après correctif
+
+- [ ] Relancer un run complet contrôlé pour `2026-11-20`, cinq collecteurs, toutes les phases.
+- [ ] Vérifier la réussite des cinq jobs de curation et de l'agrégation, sans code 137.
+- [ ] Vérifier la génération du manifeste et la présence des partitions de référence attendues.
+- [ ] Vérifier que `analytics/events` et `analytics/incidents` conservent l'historique et ne sont pas écrasés par le traitement journalier.
+- [ ] Enregistrer les durées, octets téléchargés, pic/disponibilité disque et résultat dans ce document et dans `docs/analyse-optimisation-pipeline.md`.
+
+**Critère de sortie :** run complet vert, sans OOM, sous la limite de six heures, sorties et historique vérifiés. Ne pas tirer de conclusion de performance à partir d'un run qui a échoué ou d'un téléchargement non mesuré.
+
+### 0.5 Attribuer et réduire le pic mémoire d'analytics
+
+- [x] Établir la pression mémoire avec des compteurs cgroup corrigés : run `46550425508`, `oom_kill` de 0 à 1, `memory.peak` 16,22 Go, RSS d'arbre 15,38 Go, mémoire hôte disponible 369 Mo au relevé précédent.
+- [x] Ne pas conclure que le processus Python a été directement tué par l'OOM killer : le compteur ne nomme pas le processus, et la sortie observée est `-15` (SIGTERM).
+- [x] Ajouter des marqueurs `analytics_step_started` / `analytics_step_finished` dans `compute_all`, avec durée et statut, pour les huit sous-étapes d'analytics.
+- [x] Libérer `churn` et `aspath` après écriture ; calculer `visibility` après `coverage` ; libérer `upstream`, `visibility`, `coverage`, `country` et les références RPKI à leur dernier usage.
+- [x] Ajouter `tests/test_analytics_compute.py` : ordre des sous-étapes, métriques produites, partition écrite et clôture du run. Validation ciblée : `357 passed` ; suite complète : `1 000 passed, 3 skipped`.
+- [x] Rejouer analytics seule avec les marqueurs : run [`46616894543`](https://github.com/OrientAbbey/abrip/actions/runs/46616894543). À 630 s, RSS d'arbre 9,97 Go ; à 660 s, `oom_kill=1`, RSS 0 et `memory.peak` 15,87 Go, puis SIGTERM. Le processus analytics disparaît au moment du compteur OOM, mais la sous-étape active reste inconnue.
+- [x] Constater la perte des logs du job d'agrégation après annulation : `gh` renvoie `log not found` et le zip du run ne contient que les jobs de curation. Ne pas dépendre de l'archive GitHub pour un job interrompu.
+- [x] Capturer la sortie console d'analytics dans `$RUNNER_TEMP/analytics-logs/analytics-console.log` et publier `analytics-console.log` + `logs/abrip.log` via `actions/upload-artifact@v4` avec `if: always()`.
+- [x] Borner l'étape analytics à 45 minutes pour qu'un moniteur bloqué après OOM laisse les étapes de sauvegarde s'exécuter. Test : `tests/test_deploiement_cloud.py` (`30 passed`).
+- [x] Rejouer analytics seule avec ces sauvegardes : run [`46629427950`](https://github.com/OrientAbbey/abrip/actions/runs/46629427950). Le RSS atteint 10,87 Go à 990 s, puis la VM meurt : le job est déclaré en échec à `11:47:00Z` avec l'étape « 1/4 » toujours `in_progress`, sans artefact ni log. Un `if: always()` ne survit pas à la disparition du runner ; le `timeout-minutes` de l'étape n'a pas été appliqué non plus.
+- [x] Faire arrêter Polars avant le noyau : `POLARS_OOMKILL_THRESHOLD_FRACTION=0.6` et `POLARS_OOC_LOG_METRICS=1` sur le job `aggreger`. Mécanisme 2.1+ vérifié localement sur Polars 2.2.0 (message `polars: memory usage exceeded ... aborting`). Tests : `tests/test_deploiement_cloud.py` (`30 passed`).
+- [x] Rejouer analytics seule et vérifier que l'artefact contient les marqueurs permettant d'attribuer le pic à une sous-étape. Run [`46643837889`](https://github.com/OrientAbbey/abrip/actions/runs/46643837889) : le runner survit, l'artefact est publié, et le seul marqueur est `sous-étape analytics démarrée: churn` sans `finished`. `metric_churn_prefix` n'a jamais terminé (640 s, 368 162 spills, SIGABRT sur le seuil Polars).
+- [x] Découper `compute_churn` par collecteur : la clé contient déjà `collector`, les lignes sont identiques et l'état du group-by est divisé par cinq. Tests : `test_churn_decoupe_par_collecteur_equivaut_au_passage_unique` et `test_churn_equivaut_group_by_dynamic`.
+- [x] Run [`46649665692`](https://github.com/OrientAbbey/abrip/actions/runs/46649665692) : 7 agrégats aboutissent, puis abandon à 480 s. Chaque agrégat tient seul (137 791 spills au lieu de 368 162) mais les trames s'accumulent jusqu'au seuil.
+- [x] Écrire `churn` au fil de l'eau (`_EcritureParLots`) : un fragment par collecteur, trame libérée aussitôt ; `_by_day` rend la trame sans copie quand elle ne couvre qu'une journée ; les collecteurs sont lus dans les répertoires `collector=`.
+- [x] Run [`46662468552`](https://github.com/OrientAbbey/abrip/actions/runs/46662468552) : le garde-fou Polars se déclenche encore pendant churn, après les marqueurs collecteurs `route-views.napafrica`, `route-views2` et `rrc00`. RSS arbre ~10,35 Go et `memory.current` ~13,38 Go à 300 s ; compteurs OOM nuls. Les logs ne permettent pas de distinguer le group-by préfixe de celui ASN pour `rrc00`.
+- [x] Remplacer la matérialisation par `collect()` par un `sink_parquet(engine="streaming")` partitionné par jour, en staging, et ajouter des marqueurs par métrique/collecteur. Tests ciblés : persistance, équivalence churn et orchestration.
+- [x] Suite complète locale : `1012 passed, 3 skipped`.
+- [x] Run [`46690194417`](https://github.com/OrientAbbey/abrip/actions/runs/46690194417) : `churn` termine en 348,8 s ; l'échec est ensuite attribué à `aspath`, avec `SIGABRT` Polars et compteurs noyau `oom_kill=0`.
+- [x] Persister `aspath` directement depuis son `LazyFrame` : run [`46693763119`](https://github.com/OrientAbbey/abrip/actions/runs/46693763119), mais le group-by dépasse le seuil avant le premier fragment.
+- [x] Tester le découpage d'état `aspath` par collecteur : run [`46700081866`](https://github.com/OrientAbbey/abrip/actions/runs/46700081866), mais le premier collecteur dépasse encore le seuil.
+- [x] Compter directement les `List[UInt32]` `as_path_dedup` au lieu de construire `path_str` ; le run [`46709554974`](https://github.com/OrientAbbey/abrip/actions/runs/46709554974) montre que cette réduction ne suffit pas : `aspath` atteint encore la garde Polars (pic cgroup 15,72 Gio, compteurs OOM nuls).
+- [x] Découper le group-by `aspath` par lots temporels alignés sur les fenêtres : le run [`46715654330`](https://github.com/OrientAbbey/abrip/actions/runs/46715654330) termine `aspath` en 356,16 s et `upstream` en 111,87 s ; l'échec est ensuite attribué à `visibility` pendant que `upstream` était conservé en mémoire.
+- [x] Calculer `coverage` et `visibility` avant `upstream` : le run [`46764481326`](https://github.com/OrientAbbey/abrip/actions/runs/46764481326) confirme que `visibility` reste trop volumineuse seule (pic cgroup 15,69 Gio, garde-fou Polars, compteurs OOM nuls).
+- [x] Découper `visibility` par lots horaires et relire uniquement son résumé compact pour `country` : le run [`46772373874`](https://github.com/OrientAbbey/abrip/actions/runs/46772373874) termine `visibility` en 91,37 s et `upstream` en 79,39 s ; l'échec est déplacé à `daily_summaries`.
+- [x] Désactiver la conservation implicite de l'ordre d'insertion DuckDB : le run [`46776663542`](https://github.com/OrientAbbey/abrip/actions/runs/46776663542) échoue encore dans l'agrégation globale à 953,5 Mio (`oom_kill=0`).
+- [x] Agréger les tables journalières collecteur par collecteur puis fusionner les résultats, et rejouer analytics seule : le run [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067) réussit `daily_summaries` en 352,69 s (9 043 191 lignes d'adjacence, 31 750 174 lignes préfixe/origine), pic cgroup 14,67 Gio, `oom_kill=0`, code de sortie 0.
+- [x] Ne pas modifier le budget OOC de 1024 Mo, `POLARS_MAX_THREADS`, `POLARS_MAX_BLOCKING_THREAD_COUNT` ni `subhour_withdrawal` avant ce nouveau diagnostic : le workflow conserve `POLARS_OOC_MEMORY_BUDGET_MB: "1024"` et `POLARS_MAX_THREADS: "4"`, et `configs/detection.yaml` garde `subhour_withdrawal.enabled: false`.
+
+## Phase 1 — Accélérer le téléchargement d'agrégation
+
+Dépend de la phase 0.3. Comparer au run de référence, sur la même journée et le même périmètre.
+
+### 1.1 Vérifier puis activer le transport HF accéléré
+
+- [x] Vérifier la compatibilité avec les versions épinglées de `huggingface_hub`, le mécanisme de transfert actuellement supporté et le runner CI ; ne pas supposer qu'une ancienne extension native est encore recommandée. Versions retenues : `huggingface_hub==2.5.0` et `hf-xet==1.8.0`. `hf_transfer` est déprécié ; `HF_XET_HIGH_PERFORMANCE=1` est le levier documenté.
+- [x] Si compatible, activer le transport accéléré de façon limitée au job `aggreger` et aux commandes de téléchargement nécessaires. La variable est portée par l'étape « 0/4 Télécharger », pas par l'environnement global du job : l'ingestion et la curation ne la reçoivent pas.
+- [x] Prévoir un repli vers le client HF standard si l'extension n'est pas disponible ou échoue. Le script n'importe pas `hf_xet` directement : `huggingface_hub` utilise Xet lorsqu'il est présent et retombe sur son client standard sinon, conformément à sa documentation.
+- [x] Ajouter un test/configuration vérifiant que l'option est limitée au bon job et ne modifie pas l'ingestion/curation. `tests/test_deploiement_cloud.py` contrôle l'emplacement de `HF_XET_HIGH_PERFORMANCE`, les versions épinglées et l'absence de `HF_HUB_ENABLE_HF_TRANSFER`.
+- [ ] Mesurer la durée et les octets téléchargés ; conserver ou retirer l'option selon le résultat. Première mesure : 133,851 s et 10,18 Go, contre 7 min 52 s auparavant ; gain observé ≈3,5×, mais comparaison non contrôlée et à confirmer sur un autre run.
+
+### 1.2 Augmenter le parallélisme de téléchargement
+
+- [x] Ajouter un paramètre `--max-workers` à `scripts/deploy/telecharger_agregation.py`, valeur initiale proposée : `16`. Valeur par défaut 16, surchargeable par `ABRIP_HF_DOWNLOAD_WORKERS`, bornée à 1–64.
+- [x] Transmettre explicitement la valeur à `snapshot_download`.
+- [ ] Appliquer le même contrôle de concurrence au téléchargement distant de `stable_pairs` dans `scripts/deploy/run_pipeline.py`, si ce chemin utilise le même client et si la mesure le justifie. Non modifié : ce petit téléchargement n'a pas encore été mesuré.
+- [x] Tester que le nombre de workers et les motifs HF demandés sont transmis correctement. `tests/test_telecharger_agregation.py` vérifie `max_workers`, les motifs, les bornes et les compteurs d'octets.
+- [ ] Mesurer le débit et surveiller 429/5xx, retries, mémoire et contention disque ; réduire le nombre de workers si le débit n'augmente pas ou si le throttling apparaît. Run `46543581481` : 10,18 Go en 133,851 s, soit ≈76,1 Mo/s ; RSS download observé jusqu'à 4,56 Go sur un relevé, puis ~143 Mo. Le résultat est encourageant mais non contrôlé ; à confirmer.
+
+### 1.3 Comparaison avant/après
+
+- [ ] Rejouer uniquement les phases nécessaires sur le même jour, sans recurer les collecteurs.
+- [ ] Comparer téléchargement seul puis temps total de l'agrégation, pour distinguer le gain réseau du coût analytique.
+- [ ] Reporter les chiffres avant/après, le ratio et les erreurs réseau éventuelles dans `docs/analyse-optimisation-pipeline.md`.
+- [ ] Retenir les changements seulement s'ils sont reproductibles et n'altèrent pas l'intégrité des données.
+
+### 1.4 Nettoyage de configuration devenue inutile
+
+- [ ] Vérifier que le workflow n'utilise plus `ABRIP_ETL__COLLECTOR_WORKERS` ni l'entrée `workflow_dispatch.collector_workers`.
+- [ ] Supprimer la variable de dépôt et l'entrée manuelle si elles sont bien sans effet sur le pipeline cloud.
+- [ ] Garder `collector_workers` dans la configuration applicative pour la curation locale multi-collecteurs, si ce mode reste supporté.
+- [ ] Mettre à jour tests et documentation pour éviter toute ambiguïté entre curation cloud (un collecteur par runner) et locale.
+
+## Phase 2 — O1 : base de détection partagée (P0)
+
+### 2.1 Audit des détecteurs et contrat de données
+
+- [ ] Cartographier les agrégations, filtres, champs, tris et preuves utilisés par `MoasDetector`, `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et `ChurnSpikeDetector`.
+- [ ] Confirmer les détecteurs hors périmètre de la base commune : visibilité/RIB, valley-free/chemins et toute logique nécessitant une granularité différente.
+- [ ] Définir le schéma minimal partagé à partir des usages réels ; ne pas figer la proposition `(prefix, origin_asn, peers, collectors, first_seen, last_seen, announcements, paths)` avant cet audit.
+- [ ] Établir une référence événement-par-événement avec la version actuelle avant de modifier le chemin de production.
+
+### 2.2 Implémentation
+
+- [ ] Construire la base partagée une seule fois dans le contexte de détection, en conservant le pushdown lazy aussi longtemps que possible.
+- [ ] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes.
+- [ ] Garder séparées les agrégations spécialisées, notamment le churn horaire.
+- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif de cinq collecteurs.
+- [ ] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir.
+
+### 2.3 Équivalence et performance
+
+- [ ] Ajouter `tests/test_detection_base_partagee.py` avec MOAS, sous-préfixe, RPKI invalide, bogon et churn.
+- [ ] Comparer anciens/nouveaux événements : ensemble, `event_id`, score, preuves, ordre de persistance et cas limites.
+- [ ] Ajouter un benchmark synthétique reproductible et mesurer la détection réelle dans le run cloud.
+- [ ] Cible indicative : au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de plus de 20 %.
+- [ ] Si l'équivalence exacte ou le budget mémoire ne tient pas, ne pas cocher O1 et conserver le chemin de référence.
+
+## Phase 3 — O4 : parser le RIB une seule fois (P1)
+
+### 3.1 Conception et écriture sûre
+
+- [ ] Confirmer que les deux sorties actuelles (`bgp_elements` et `rib_snapshots`) peuvent être dérivées du même flux normalisé sans perte sémantique.
+- [ ] Faire un seul parcours du MRT RIB et alimenter deux writers distincts en streaming, sans construire de DataFrame global en mémoire.
+- [ ] Écrire les deux sorties dans des emplacements temporaires distincts ; ne publier les partitions qu'après réussite des deux écritures.
+- [ ] Définir le comportement de rollback/nettoyage si une écriture ou le renommage d'une des sorties échoue.
+- [ ] Maintenir l'idempotence d'un rejeu et l'enregistrement du catalogue par le processus parent uniquement.
+
+### 3.2 Équivalence, panne et mesure
+
+- [ ] Étendre `tests/test_curate_rib.py` avec un MRT réel de test : colonnes, lignes, contenu et `snapshot_ts` identiques.
+- [ ] Ajouter un test d'échec simulé du second writer : aucune sortie partielle ne doit être considérée comme publiée.
+- [ ] Comparer des empreintes indépendantes de l'ordre et les nombres de lignes sur un RIB représentatif.
+- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 %.
+- [ ] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu.
+
+## Phase 4 — O2 : vectoriser `subhour_withdrawal` (P1)
+
+### 4.1 Implémentation sans activation
+
+- [ ] Garder `subhour_withdrawal` désactivé dans `configs/detection.yaml` pendant tout le lot.
+- [ ] Remplacer la boucle Python sur les buckets par des expressions Polars, par exemple `shift().over(...)`, uniquement après avoir formalisé la règle exacte des fenêtres.
+- [ ] Conserver une implémentation de référence dans les tests, pas dans le chemin de production.
+
+### 4.2 Équivalence et mesure
+
+- [ ] Étendre `tests/test_detection_subhoraire.py` : retrait simple/multiple, retour dans la fenêtre, frontière de fenêtre, préfixe jamais vu, données vides et égalités temporelles.
+- [ ] Comparer événements, identifiants, scores et preuves avec la boucle de référence.
+- [ ] Benchmarker au moins 10 000 buckets et viser un gain indicatif d'au moins 5×.
+- [ ] Confirmer par revue que le détecteur reste désactivé ; sa calibration et son activation sont hors de ce lot.
+
+## Phase 5 — Optimisations secondaires, dans l'ordre
+
+### 5.1 O7 — index par préfixe dans `correlate`
+
+- [ ] Construire une fois un index `prefix -> buckets` au lieu de filtrer tous les buckets pour chaque événement.
+- [ ] Préserver strictement l'ordre de parcours, les règles de chevauchement/égalité et les identifiants d'incident.
+- [ ] Ajouter des tests d'équivalence couvrant plusieurs préfixes, fenêtres qui se chevauchent, collisions et égalités.
+- [ ] Mesurer sur 10 000 événements ou un volume représentatif ; ne retenir que si le gain est réel.
+
+### 5.2 O6 — cache borné des violations valley-free
+
+- [ ] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel.
+- [ ] Mettre en place un cache borné par taille ou LRU, indexé par séquence normalisée de chemin (ou empreinte non ambiguë).
+- [ ] Définir la durée de vie et l'invalidation du cache ; éviter de conserver des chemins entre runs sans versionnement des règles.
+- [ ] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction.
+- [ ] Mesurer le taux de réutilisation et le pic mémoire ; abandonner si la mémoire coûte plus que le calcul économisé.
+
+### 5.3 O8 — fusion de `compute_coverage`
+
+- [ ] Auditer les tables journalières et `metric_churn_asn` utilisées comme source potentielle.
+- [ ] Garantir la définition actuelle : la couverture compte les AS observés, pas le volume d'annonces.
+- [ ] Garder un repli sur le scan direct si la table source est absente ou incomplète.
+- [ ] Tester l'équivalence des tables `metric_*` et `daily_*`, des journées vides et des données historiques incomplètes.
+- [ ] Vérifier que la partition recalculée et les valeurs publiées sont identiques avant/après.
+
+### 5.4 O9 — projections explicites de colonnes
+
+- [ ] Pour chaque métrique, détecteur et précalcul, lister les colonnes réellement lues en aval.
+- [ ] Ajouter les projections au début des scans sans retirer de colonne encore utilisée (`as_path`, `as_path_dedup`, `communities`, `med`, `local_pref`, `next_hop`, `has_as_set`, etc.).
+- [ ] Couvrir le mélange de partitions anciennes/nouvelles et les schémas incomplets par des tests.
+- [ ] Vérifier les plans Polars et mesurer les colonnes/octet réellement lus ou le temps d'exécution.
+- [ ] Tester chaque consommateur concerné et comparer les sorties au chemin de référence.
+
+## Phase 6 — O10 et acceptation finale
+
+### 6.1 Garde-fous mémoire et ressources
+
+- [ ] Documenter le budget OOC de 1 024 Mio et la limite de threads définie par le workflow.
+- [ ] Ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`, `POLARS_MAX_THREADS` ni le budget OOC sans nouvelle analyse et mesure explicite.
+- [ ] Traiter le warning `POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` comme un signal à surveiller, pas comme une raison d'augmenter les threads.
+- [ ] Conserver les contrôles d'espace disque autour de l'ingestion/curation et ajouter ceux nécessaires à l'agrégation.
+- [ ] Vérifier que les journaux exposent assez d'information pour distinguer lenteur réseau, spill disque, OOM et erreur fonctionnelle.
+
+### 6.2 Validation locale complète
+
+- [ ] `uv run --locked ruff format --check src tests`.
+- [ ] `uv run --locked ruff check src tests`.
+- [ ] `uv run --locked mypy src`.
+- [ ] Suite complète `uv run --locked pytest -q` (référence actuelle : **989 passés, 2 ignorés** ; analyser toute variation).
+- [ ] `abrip demo bootstrap --force` puis `abrip demo verify` : rappel 1,0 et résultat de référence 5/5.
+
+### 6.3 Validation CI et cloud
+
+- [ ] CI verte pour l'unique PR, y compris Python, frontend, parcours navigateur et image.
+- [ ] Run cloud complet contrôlé : 1 jour × 5 collecteurs, toutes les phases.
+- [ ] Aucun code 137 ; agrégation sous le timeout ; mesurer durée/volume de téléchargement et durée de chaque étape.
+- [ ] Confirmer le manifeste complet et les références attendues.
+- [ ] Confirmer que `events`/`incidents` sont cumulés et non écrasés, et que les résultats/partitions restent équivalents.
+- [ ] Consigner les mesures finales et écarts par rapport au run de référence dans `docs/analyse-optimisation-pipeline.md`.
+
+### 6.4 Une seule PR
+
+- [ ] Garder le correctif OOM et toutes les optimisations retenues sur la même branche de travail.
+- [ ] Organiser des commits cohérents et ordonnés dans cette branche ; ne pas ouvrir une PR par phase.
+- [ ] Mettre à jour `docs/plan-optimisations.md`, ce fichier de suivi et `docs/suivi-modifications.md`.
+- [ ] Créer une seule PR vers `main` avec synthèse des mesures, tests, risques et changements explicitement écartés.
+- [ ] Fusion squash uniquement après CI verte, tests locaux complets et run cloud accepté.
+
+## Décisions à consigner si une optimisation n'est pas retenue
+
+Pour chaque piste abandonnée ou reportée, noter ici la date, les mesures, le risque observé et la raison. Ne pas cocher comme « fait » une optimisation retirée faute d'équivalence ou faute de gain.
+
+| Date | Piste | Résultat mesuré / échec | Décision et justification |
+|---|---|---|---|
+| — | — | — | — |

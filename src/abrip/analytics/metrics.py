@@ -7,27 +7,81 @@ millions de lignes pour produire quelques milliers d'agrégats.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
 
 import polars as pl
+from polars.io.partition import FileProviderArgs, SinkedPathsCallbackArgs
 
 from abrip.config import Settings
 from abrip.logging_conf import get_logger
 from abrip.models import METRIC_COVERAGE_SCHEMA, METRIC_RPKI_COVERAGE_SCHEMA
 from abrip.reference.rpki import RpkiValidator
 from abrip.storage.catalog import Catalog, RunContext
-from abrip.storage.parquet import read_partitions, write_frame
+from abrip.storage.parquet import (
+    list_partition_collectors,
+    read_partitions,
+    write_frame,
+)
 
 log = get_logger(__name__)
 
 WINDOW_ALIASES = {"5m": "5m", "15m": "15m", "1h": "1h", "6h": "6h", "24h": "1d", "1d": "1d"}
+WINDOW_DELTAS = {
+    "5m": timedelta(minutes=5),
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "6h": timedelta(hours=6),
+    "24h": timedelta(days=1),
+    "1d": timedelta(days=1),
+}
 
 
 def _window(value: str) -> str:
     if value not in WINDOW_ALIASES:
         raise ValueError(f"Fenêtre inconnue : {value}. Valeurs acceptées : {list(WINDOW_ALIASES)}")
     return WINDOW_ALIASES[value]
+
+
+@contextmanager
+def _chronometrer_sous_etape(nom: str) -> Iterator[None]:
+    """Encadre un calcul pour attribuer les relevés mémoire du runner.
+
+    Le moniteur externe échantillonne la commande entière toutes les 30 s. Sans
+    bornes explicites, un pic ne peut pas être rattaché à une métrique précise.
+    """
+    debut = perf_counter()
+    log.info(
+        "sous-étape analytics démarrée: %s",
+        nom,
+        extra={"event": "analytics_step_started", "analytics_step": nom},
+    )
+    statut = "ok"
+    try:
+        yield
+    except Exception:
+        statut = "failed"
+        raise
+    finally:
+        duree = perf_counter() - debut
+        journal = log.warning if statut == "failed" else log.info
+        journal(
+            "sous-étape analytics %s: %s (durée=%.2fs)",
+            nom,
+            statut,
+            duree,
+            extra={
+                "event": "analytics_step_finished",
+                "analytics_step": nom,
+                "analytics_step_status": statut,
+                "duration_s": round(duree, 3),
+            },
+        )
 
 
 def _elements(
@@ -45,6 +99,110 @@ def _elements(
 # ---------------------------------------------------------------------------
 # F4.1 — churn
 # ---------------------------------------------------------------------------
+def _collecteurs_avec_donnees(
+    settings: Settings, start: date, end: date, collectors: list[str] | None
+) -> list[str]:
+    """Collecteurs réellement présents, dans un ordre stable.
+
+    Sert à découper les agrégats dont la clé contient déjà ``collector`` : le
+    résultat est identique, mais l'état du moteur est borné à un collecteur.
+    Les noms viennent des répertoires de partition, ce qui évite de décoder la
+    colonne ``collector`` de plusieurs milliers de fichiers. Si le
+    partitionnement par collecteur n'existe pas, on retombe sur la lecture de
+    la colonne pour ne jamais inventer ni oublier un collecteur.
+    """
+    presents = list_partition_collectors(
+        settings.curated_dir,
+        "bgp_elements",
+        date_from=start.isoformat(),
+        date_to=end.isoformat(),
+    )
+    if presents is None:
+        presents = (
+            read_partitions(
+                settings.curated_dir,
+                "bgp_elements",
+                date_from=start.isoformat(),
+                date_to=end.isoformat(),
+            )
+            .select("collector")
+            .unique()
+            .collect(engine="streaming")
+            .get_column("collector")
+            .to_list()
+        )
+    wanted = set(collectors) if collectors else None
+    return sorted(name for name in presents if wanted is None or name in wanted)
+
+
+def _churn_par_collecteur(
+    settings: Settings,
+    start: date,
+    end: date,
+    window: str,
+    collectors: list[str] | None,
+) -> Iterator[tuple[str, str, pl.LazyFrame]]:
+    """Produit les deux tables de churn collecteur par collecteur.
+
+    Le découpage temporel se fait par ``dt.truncate`` puis ``group_by`` plutôt
+    que par ``sort`` puis ``group_by_dynamic`` : l'ancrage est le même (fenêtres
+    alignées sur l'époque, donc sur l'heure/minuit UTC), mais on évite le tri
+    préalable obligatoire de ``group_by_dynamic`` et son moteur de fenêtres.
+    Sur une journée de 60 M de lignes, c'est un facteur mesuré d'environ 6x.
+
+    La clé de regroupement contient déjà ``collector`` : chaque collecteur est
+    agrégé séparément. Les lignes sont identiques, mais l'état du group-by
+    (deux ``n_unique`` par groupe) reste borné à un collecteur. Sans ce
+    découpage, une journée à cinq collecteurs dépasse le seuil mémoire de
+    Polars et le group-by passe son temps à spiller — 368 162 spills mesurés
+    sur le run 46643837889 avant l'abandon.
+
+    Chaque agrégation reste lazy et est écrite directement en Parquet par
+    l'appelant : le run 46662468552 a encore franchi le seuil Polars pendant
+    qu'un collecteur était calculé, avant que le résultat ne soit livré en
+    DataFrame à l'écriture.
+    """
+    every = _window(window)
+
+    for collecteur in _collecteurs_avec_donnees(settings, start, end, collectors):
+        log.info(
+            "churn: collecteur %s",
+            collecteur,
+            extra={"event": "analytics_churn_collector", "collector": collecteur},
+        )
+        lazy = (
+            _elements(settings, start, end, [collecteur])
+            .filter(pl.col("elem_type") != "R")
+            .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
+        )
+        yield (
+            collecteur,
+            "metric_churn_prefix",
+            lazy.group_by(["collector", "prefix", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_peers=pl.col("peer_asn").n_unique(),
+                distinct_origins=pl.col("origin_asn").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window")),
+        )
+        yield (
+            collecteur,
+            "metric_churn_asn",
+            lazy.filter(pl.col("origin_asn").is_not_null())
+            .group_by(["collector", "origin_asn", "window_start"])
+            .agg(
+                announcements=(pl.col("elem_type") == "A").sum(),
+                withdrawals=(pl.col("elem_type") == "W").sum(),
+                updates_total=pl.len(),
+                distinct_prefixes=pl.col("prefix").n_unique(),
+            )
+            .with_columns(pl.lit(window).alias("window")),
+        )
+
+
 def compute_churn(
     settings: Settings,
     start: date,
@@ -54,52 +212,30 @@ def compute_churn(
 ) -> dict[str, pl.DataFrame]:
     """Annonces, retraits et total par fenêtre, déclinés par préfixe et par AS d'origine.
 
-    Le découpage temporel se fait par ``dt.truncate`` puis ``group_by`` plutôt
-    que par ``sort`` puis ``group_by_dynamic`` : l'ancrage est le même (fenêtres
-    alignées sur l'époque, donc sur l'heure/minuit UTC), mais on évite le tri
-    préalable obligatoire de ``group_by_dynamic`` et son moteur de fenêtres.
-    Sur une journée de 60 M de lignes, c'est un facteur mesuré d'environ 6x.
+    Version en mémoire, pratique pour les petits volumes (tests, journées de
+    démonstration). La chaîne de production utilise ``_churn_par_collecteur``
+    pour écrire chaque table dès qu'elle est calculée.
     """
-    every = _window(window)
-    lazy = (
-        _elements(settings, start, end, collectors)
-        .filter(pl.col("elem_type") != "R")
-        .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
-    )
-
-    by_prefix = (
-        lazy.group_by(["collector", "prefix", "window_start"])
-        .agg(
-            announcements=(pl.col("elem_type") == "A").sum(),
-            withdrawals=(pl.col("elem_type") == "W").sum(),
-            updates_total=pl.len(),
-            distinct_peers=pl.col("peer_asn").n_unique(),
-            distinct_origins=pl.col("origin_asn").n_unique(),
-        )
-        .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
-    )
-
-    by_asn = (
-        lazy.filter(pl.col("origin_asn").is_not_null())
-        .group_by(["collector", "origin_asn", "window_start"])
-        .agg(
-            announcements=(pl.col("elem_type") == "A").sum(),
-            withdrawals=(pl.col("elem_type") == "W").sum(),
-            updates_total=pl.len(),
-            distinct_prefixes=pl.col("prefix").n_unique(),
-        )
-        .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
-    )
-    return {"metric_churn_prefix": by_prefix, "metric_churn_asn": by_asn}
+    lots: dict[str, list[pl.DataFrame]] = {
+        "metric_churn_prefix": [],
+        "metric_churn_asn": [],
+    }
+    for _, nom, lazy in _churn_par_collecteur(settings, start, end, window, collectors):
+        lots[nom].append(lazy.collect(engine="streaming"))
+    return {nom: pl.concat(frames) if frames else pl.DataFrame() for nom, frames in lots.items()}
 
 
 # ---------------------------------------------------------------------------
 # F4.2 — visibilité
 # ---------------------------------------------------------------------------
 def compute_visibility(
-    settings: Settings, start: date, end: date, collectors: list[str] | None = None
+    settings: Settings,
+    start: date,
+    end: date,
+    collectors: list[str] | None = None,
+    *,
+    ts_from: datetime | None = None,
+    ts_to: datetime | None = None,
 ) -> pl.DataFrame:
     """Proportion de peers voyant chaque préfixe, ventilée local / extérieur.
 
@@ -114,6 +250,10 @@ def compute_visibility(
         date_to=end.isoformat(),
         collectors=collectors,
     )
+    if ts_from is not None:
+        lazy = lazy.filter(pl.col("snapshot_ts") >= ts_from)
+    if ts_to is not None:
+        lazy = lazy.filter(pl.col("snapshot_ts") < ts_to)
     roles = {c.name: c.role for c in settings.collectors}
 
     peers_per_snapshot = lazy.group_by(["snapshot_ts", "collector"]).agg(
@@ -169,17 +309,33 @@ def compute_aspath(
     window: str = "1h",
     collectors: list[str] | None = None,
 ) -> pl.DataFrame:
+    return compute_aspath_lazy(settings, start, end, window, collectors).collect(engine="streaming")
+
+
+def compute_aspath_lazy(
+    settings: Settings,
+    start: date,
+    end: date,
+    window: str = "1h",
+    collectors: list[str] | None = None,
+    *,
+    ts_from: datetime | None = None,
+    ts_to: datetime | None = None,
+) -> pl.LazyFrame:
     every = _window(window)
+    lazy = _elements(settings, start, end, collectors)
+    if ts_from is not None:
+        lazy = lazy.filter(pl.col("ts") >= ts_from)
+    if ts_to is not None:
+        lazy = lazy.filter(pl.col("ts") < ts_to)
     return (
-        _elements(settings, start, end, collectors)
-        .filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        lazy.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
         .with_columns(
-            pl.col("as_path_dedup").cast(pl.List(pl.Utf8)).list.join(" ").alias("path_str"),
             pl.col("ts").dt.truncate(every).alias("window_start"),
         )
         .group_by(["prefix", "window_start"])
         .agg(
-            distinct_paths=pl.col("path_str").n_unique(),
+            distinct_paths=pl.col("as_path_dedup").n_unique(),
             distinct_origins=pl.col("origin_asn").n_unique(),
             origins=pl.col("origin_asn").unique(),
             median_path_len=pl.col("as_path_len").median(),
@@ -189,8 +345,20 @@ def compute_aspath(
             peers=pl.col("peer_asn").n_unique(),
         )
         .with_columns(pl.lit(window).alias("window"))
-        .collect(engine="streaming")
     )
+
+
+def _aspath_slices(start: date, end: date, window: str) -> Iterator[tuple[datetime, datetime]]:
+    """Découpe la période en lots sans jamais couper une fenêtre d'agrégation."""
+    _window(window)
+    delta = WINDOW_DELTAS[window]
+    slice_delta = max(delta, timedelta(hours=1))
+    cursor = datetime.combine(start, datetime.min.time())
+    stop = datetime.combine(end + timedelta(days=1), datetime.min.time())
+    while cursor < stop:
+        next_cursor = min(cursor + slice_delta, stop)
+        yield cursor, next_cursor
+        cursor = next_cursor
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +427,8 @@ def compute_country(
     visibility: pl.DataFrame,
     ref_asn: pl.DataFrame,
     coverage: pl.DataFrame | None = None,
+    *,
+    visibility_by_country: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Agrège par pays : dépendance au transit et concentration.
 
@@ -296,7 +466,9 @@ def compute_country(
             transit_dependency_ratio=1 - pl.col("upstream_is_african").mean(),
         )
         .join(
-            _visibility_by_country(visibility, african),
+            visibility_by_country
+            if visibility_by_country is not None
+            else _visibility_by_country(visibility, african),
             on=["country_iso2"],
             how="left",
         )
@@ -319,9 +491,13 @@ def compute_country(
 def _visibility_by_country(visibility: pl.DataFrame, african: pl.DataFrame) -> pl.DataFrame:
     if visibility.is_empty():
         return pl.DataFrame({"country_iso2": [], "avg_visibility": []})
+    return _visibility_by_country_lazy(visibility.lazy(), african).collect(engine="streaming")
+
+
+def _visibility_by_country_lazy(visibility: pl.LazyFrame, african: pl.DataFrame) -> pl.LazyFrame:
     return (
         visibility.with_columns(pl.col("origin_asn").cast(pl.UInt32))
-        .join(african, left_on="origin_asn", right_on="asn", how="inner")
+        .join(african.lazy(), left_on="origin_asn", right_on="asn", how="inner")
         .group_by("country_iso2")
         .agg(
             avg_visibility=pl.col("visibility_ratio").mean(),
@@ -466,50 +642,162 @@ def compute_all(
     with RunContext(
         catalog, "analytics.compute", start=str(start), end=str(end), window=window
     ) as run:
-        churn = compute_churn(settings, start, end, window, collectors)
-        for name, frame in churn.items():
-            written[name] = _persist(settings, catalog, name, frame, run.run_id)
+        with _chronometrer_sous_etape("churn"):
+            # Garder le résultat lazy jusqu'au sink évite de matérialiser les
+            # agrégats churn en DataFrames avant persistance.
+            ecritures = {
+                name: _EcritureParLots(settings, catalog, name, run.run_id)
+                for name in ("metric_churn_prefix", "metric_churn_asn")
+            }
+            try:
+                for collecteur, name, lazy in _churn_par_collecteur(
+                    settings, start, end, window, collectors
+                ):
+                    log.info(
+                        "churn: métrique %s démarrée pour %s",
+                        name,
+                        collecteur,
+                        extra={
+                            "event": "analytics_churn_metric_started",
+                            "collector": collecteur,
+                            "metric": name,
+                        },
+                    )
+                    ecritures[name].ajouter_lazy(lazy)
+                    log.info(
+                        "churn: métrique %s terminée pour %s",
+                        name,
+                        collecteur,
+                        extra={
+                            "event": "analytics_churn_metric_finished",
+                            "collector": collecteur,
+                            "metric": name,
+                        },
+                    )
+                    del lazy
+                for name, ecriture in ecritures.items():
+                    written[name] = ecriture.fermer()
+            except BaseException:
+                for ecriture in ecritures.values():
+                    ecriture.annuler()
+                raise
+            del ecritures
 
-        visibility = compute_visibility(settings, start, end, collectors)
-        written["metric_visibility"] = _persist(
-            settings, catalog, "metric_visibility", visibility, run.run_id
-        )
-
-        aspath = compute_aspath(settings, start, end, window, collectors)
-        written["metric_aspath"] = _persist(settings, catalog, "metric_aspath", aspath, run.run_id)
-
-        upstream = compute_upstream(settings, start, end, window, collectors)
-        written["metric_upstream"] = _persist(
-            settings, catalog, "metric_upstream", upstream, run.run_id
-        )
+        with _chronometrer_sous_etape("aspath"):
+            ecriture = _EcritureParLots(settings, catalog, "metric_aspath", run.run_id)
+            try:
+                for ts_from, ts_to in _aspath_slices(start, end, window):
+                    ecriture.ajouter_lazy(
+                        compute_aspath_lazy(
+                            settings,
+                            start,
+                            end,
+                            window,
+                            collectors,
+                            ts_from=ts_from,
+                            ts_to=ts_to,
+                        )
+                    )
+                written["metric_aspath"] = ecriture.fermer()
+            except BaseException:
+                ecriture.annuler()
+                raise
 
         ref_asn = _load_reference(settings, "ref_asn")
-        ref_roa = _load_reference(settings, "ref_roa")
 
-        coverage = compute_coverage(settings, start, end, ref_asn, collectors)
-        written["metric_coverage"] = _persist(
-            settings, catalog, "metric_coverage", coverage, run.run_id
-        )
+        with _chronometrer_sous_etape("coverage"):
+            coverage = compute_coverage(settings, start, end, ref_asn, collectors)
+            written["metric_coverage"] = _persist(
+                settings, catalog, "metric_coverage", coverage, run.run_id
+            )
 
-        country = compute_country(settings, upstream, visibility, ref_asn, coverage)
-        written["metric_country"] = _persist(
-            settings, catalog, "metric_country", country, run.run_id
-        )
+        with _chronometrer_sous_etape("visibility"):
+            ecriture = _EcritureParLots(settings, catalog, "metric_visibility", run.run_id)
+            try:
+                for ts_from, ts_to in _aspath_slices(start, end, "1h"):
+                    ecriture.ajouter(
+                        compute_visibility(
+                            settings,
+                            start,
+                            end,
+                            collectors,
+                            ts_from=ts_from,
+                            ts_to=ts_to,
+                        )
+                    )
+                written["metric_visibility"] = ecriture.fermer()
+            except BaseException:
+                ecriture.annuler()
+                raise
 
-        rpki_coverage = compute_rpki_coverage(settings, start, end, ref_roa, ref_asn, collectors)
-        written["metric_rpki_coverage"] = _persist(
-            settings, catalog, "metric_rpki_coverage", rpki_coverage, run.run_id
-        )
+        if ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country(pl.DataFrame(), ref_asn)
+        else:
+            african = ref_asn.filter(pl.col("is_african")).select(
+                pl.col("asn").cast(pl.UInt32), pl.col("country_iso2")
+            )
+        if written["metric_visibility"] and not ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country_lazy(
+                read_partitions(
+                    settings.analytics_dir,
+                    "metric_visibility",
+                    date_from=start.isoformat(),
+                    date_to=end.isoformat(),
+                ),
+                african,
+            ).collect(engine="streaming")
+        elif not ref_asn.is_empty():
+            visibility_by_country = _visibility_by_country(pl.DataFrame(), african)
+
+        with _chronometrer_sous_etape("upstream"):
+            upstream = compute_upstream(settings, start, end, window, collectors)
+            written["metric_upstream"] = _persist(
+                settings, catalog, "metric_upstream", upstream, run.run_id
+            )
+
+        with _chronometrer_sous_etape("country"):
+            country = compute_country(
+                settings,
+                upstream,
+                pl.DataFrame(),
+                ref_asn,
+                coverage,
+                visibility_by_country=visibility_by_country,
+            )
+            del upstream, visibility_by_country, coverage
+            written["metric_country"] = _persist(
+                settings, catalog, "metric_country", country, run.run_id
+            )
+            del country
+
+        with _chronometrer_sous_etape("rpki_coverage"):
+            ref_roa = _load_reference(settings, "ref_roa")
+            rpki_coverage = compute_rpki_coverage(
+                settings, start, end, ref_roa, ref_asn, collectors
+            )
+            written["metric_rpki_coverage"] = _persist(
+                settings, catalog, "metric_rpki_coverage", rpki_coverage, run.run_id
+            )
+            del rpki_coverage, ref_roa, ref_asn
 
         # Tables journalières qui évitent de relire bgp_elements (docs/performances.md).
         from abrip.analytics.daily import compute_daily_summaries
 
-        written.update(compute_daily_summaries(settings, catalog, start, end, run.run_id))
+        with _chronometrer_sous_etape("daily_summaries"):
+            written.update(compute_daily_summaries(settings, catalog, start, end, run.run_id))
 
         run.rows_out = sum(written.values())
 
     log.info("indicateurs calculés", extra=written)
     return written
+
+
+def _timestamp_column(name: str, frame: pl.DataFrame) -> str:
+    if "window_start" in frame.columns:
+        return "window_start"
+    if "snapshot_ts" in frame.columns:
+        return "snapshot_ts"
+    raise ValueError(f"Métrique {name} sans colonne temporelle : partitionnement impossible.")
 
 
 def _persist(
@@ -520,22 +808,8 @@ def _persist(
         return 0
 
     target = settings.analytics_dir / name
-    if "window_start" in frame.columns:
-        timestamp = "window_start"
-    elif "snapshot_ts" in frame.columns:
-        timestamp = "snapshot_ts"
-    else:
-        raise ValueError(f"Métrique {name} sans colonne temporelle : partitionnement impossible.")
-
-    # Migration transparente des anciennes tables plates. On écrit d'abord les
-    # partitions, puis supprime les fichiers historiques seulement si tout a réussi.
-    legacy_files = sorted(target.glob("*.parquet")) if target.exists() else []
-    if legacy_files:
-        legacy = pl.read_parquet(legacy_files)
-        for day, partition in _by_day(legacy, timestamp):
-            _write_metric_partition(target, name, day, partition, catalog, run_id)
-        for path in legacy_files:
-            path.unlink()
+    timestamp = _timestamp_column(name, frame)
+    _migrer_partitions_plates(target, name, catalog, run_id)
 
     rows_written = 0
     for day, partition in _by_day(frame, timestamp):
@@ -544,10 +818,205 @@ def _persist(
     return rows_written
 
 
+def _persist_lazy(
+    settings: Settings,
+    catalog: Catalog,
+    name: str,
+    lazy: pl.LazyFrame,
+    run_id: str,
+) -> int:
+    """Écrit une métrique lazy sans matérialiser son résultat en DataFrame."""
+    ecriture = _EcritureParLots(settings, catalog, name, run_id)
+    try:
+        ecriture.ajouter_lazy(lazy)
+        return ecriture.fermer()
+    except BaseException:
+        ecriture.annuler()
+        raise
+
+
+def _migrer_partitions_plates(target: Path, name: str, catalog: Catalog, run_id: str) -> None:
+    legacy_files = sorted(target.glob("*.parquet")) if target.exists() else []
+    if not legacy_files:
+        return
+    legacy = pl.read_parquet(legacy_files)
+    timestamp = _timestamp_column(name, legacy)
+    for day, partition in _by_day(legacy, timestamp):
+        _write_metric_partition(target, name, day, partition, catalog, run_id)
+    for path in legacy_files:
+        path.unlink()
+
+
+class _EcritureParLots:
+    """Écrit une agrégation en streaming vers des fragments Parquet.
+
+    Les agrégats volumineux peuvent franchir le seuil mémoire de Polars si leur
+    résultat est matérialisé avant persistance. Le sink écrit vers un répertoire
+    de staging, puis les fragments sont publiés une fois le calcul terminé.
+    """
+
+    def __init__(self, settings: Settings, catalog: Catalog, name: str, run_id: str) -> None:
+        self._root = settings.analytics_dir / name
+        self._name = name
+        self._catalog = catalog
+        self._run_id = run_id
+        self._timestamp: str | None = None
+        self._rows: dict[str, int] = {}
+        self._staging = self._root.parent.parent / f".{name}-staging-{uuid4().hex}"
+        self._sink_index = 0
+        _migrer_partitions_plates(self._root, name, catalog, run_id)
+
+    def ajouter(self, frame: pl.DataFrame | None) -> None:
+        """Compatibilité pour les appels de test et les petits volumes."""
+        if frame is None or frame.is_empty():
+            return
+        if self._timestamp is None:
+            self._timestamp = _timestamp_column(self._name, frame)
+        self.ajouter_lazy(frame.lazy())
+
+    def ajouter_lazy(self, lazy: pl.LazyFrame) -> None:
+        """Écrit l'agrégat streaming directement en fragments journaliers."""
+        if self._timestamp is None:
+            schema = lazy.collect_schema()
+            if "window_start" in schema:
+                self._timestamp = "window_start"
+            elif "snapshot_ts" in schema:
+                self._timestamp = "snapshot_ts"
+            else:
+                raise ValueError(
+                    f"Métrique {self._name} sans colonne temporelle : partitionnement impossible."
+                )
+
+        day_key = "_abrip_day"
+        partitioned = lazy.with_columns(
+            pl.col(self._timestamp).dt.date().cast(pl.String).alias(day_key)
+        )
+
+        sink_index = self._sink_index
+        self._sink_index += 1
+
+        def file_path(args: FileProviderArgs) -> Path:
+            day = str(args.partition_keys.item(0, 0))
+            self._rows.setdefault(day, 0)
+            return (
+                self._staging
+                / f"date={day}"
+                / f"part-{sink_index:05d}-{args.index_in_partition:05d}.parquet"
+            )
+
+        def written(args: SinkedPathsCallbackArgs) -> None:
+            for item in args.paths:
+                if item.num_rows <= 0:
+                    continue
+                path = Path(item.path)
+                day = next(part for part in path.parts if part.startswith("date="))[5:]
+                self._rows[day] += item.num_rows
+                log.info(
+                    "métrique: fragment Parquet écrit",
+                    extra={
+                        "event": "analytics_metric_fragment_written",
+                        "metric": self._name,
+                        "date": day,
+                        "rows": item.num_rows,
+                        "bytes": item.num_bytes,
+                    },
+                )
+
+        # Le fragment temporaire reste isolé : si le calcul échoue, les résultats
+        # incomplets ne remplacent pas la partition actuellement publiée.
+        log.info(
+            "métrique: écriture streaming démarrée",
+            extra={
+                "event": "analytics_metric_sink_started",
+                "metric": self._name,
+                "sink_index": sink_index,
+            },
+        )
+        partitioned.sink_parquet(
+            pl.PartitionBy(
+                self._staging,
+                file_path_provider=file_path,
+                key=day_key,
+                include_key=False,
+                max_rows_per_file=1_000_000,
+                approximate_bytes_per_file=None,
+            ),
+            compression="zstd",
+            statistics=True,
+            mkdir=True,
+            sinked_paths_callback=written,
+            engine="streaming",
+        )
+        log.info(
+            "métrique: écriture streaming terminée",
+            extra={
+                "event": "analytics_metric_sink_finished",
+                "metric": self._name,
+                "sink_index": sink_index,
+            },
+        )
+
+    def annuler(self) -> None:
+        """Supprime le staging sans modifier les partitions publiées."""
+        shutil.rmtree(self._staging, ignore_errors=True)
+
+    def fermer(self) -> int:
+        backups: list[tuple[Path, Path, list[Path], list[Path]]] = []
+        try:
+            for day, rows in sorted(self._rows.items()):
+                if rows <= 0:
+                    continue
+                target = self._root / f"date={day}"
+                staged_files = sorted((self._staging / f"date={day}").glob("*.parquet"))
+                target.mkdir(parents=True, exist_ok=True)
+                backup = self._staging / "backup" / f"date={day}"
+                backup.mkdir(parents=True, exist_ok=True)
+                stale_files = list(target.glob("part-*.parquet"))
+                backups.append((target, backup, stale_files, []))
+                for stale in stale_files:
+                    stale.replace(backup / stale.name)
+                for staged in staged_files:
+                    published = target / staged.name
+                    staged.replace(published)
+                    backups[-1][3].append(published)
+                _register_metric_partition(
+                    self._root, self._name, day, rows, self._catalog, self._run_id
+                )
+            return sum(self._rows.values())
+        except BaseException:
+            for _target, backup, stale_files, published_files in reversed(backups):
+                for published in published_files:
+                    if published.exists():
+                        published.unlink()
+                for previous in stale_files:
+                    saved = backup / previous.name
+                    if saved.exists():
+                        saved.replace(previous)
+            raise
+        finally:
+            shutil.rmtree(self._staging, ignore_errors=True)
+
+
 def _by_day(frame: pl.DataFrame, timestamp: str) -> list[tuple[str, pl.DataFrame]]:
-    """Regroupe une métrique temporelle par date UTC, sans garder la colonne auxiliaire."""
+    """Regroupe une métrique temporelle par date UTC, sans garder la colonne auxiliaire.
+
+    Cas courant (une seule journée, aucune valeur nulle) : la trame est rendue
+    telle quelle. L'ancien chemin la recopiait deux fois — ``with_columns`` puis
+    ``partition_by`` — ce qui doublait le pic mémoire juste au moment d'écrire
+    une métrique volumineuse.
+    """
     if frame.is_empty():
         return []
+    colonne = frame.get_column(timestamp)
+    minimum = colonne.min()
+    maximum = colonne.max()
+    if (
+        minimum is not None
+        and maximum is not None
+        and colonne.null_count() == 0
+        and str(minimum)[:10] == str(maximum)[:10]
+    ):
+        return [(str(minimum)[:10], frame)]
     grouped = frame.filter(pl.col(timestamp).is_not_null()).with_columns(
         pl.col(timestamp).dt.date().cast(pl.String).alias("_day")
     )
@@ -563,8 +1032,15 @@ def _write_metric_partition(
 ) -> None:
     target = root / f"date={day}"
     write_frame(frame, target)
+    _register_metric_partition(root, name, day, frame.height, catalog, run_id)
+
+
+def _register_metric_partition(
+    root: Path, name: str, day: str, rows: int, catalog: Catalog, run_id: str
+) -> None:
+    target = root / f"date={day}"
     size = sum(path.stat().st_size for path in target.glob("*.parquet"))
-    catalog.register_partition(name, str(target), frame.height, size, run_id)
+    catalog.register_partition(name, str(target), rows, size, run_id)
 
 
 def _load_reference(settings: Settings, name: str) -> pl.DataFrame:

@@ -121,6 +121,32 @@ class TestCalculDesTables:
         paires = {(r["asn"], r["neighbour"]) for r in _lire(settings, ADJACENCY).to_dicts()}
         assert paires == {(174, 3320), (3320, 174), (3320, 37100), (37100, 3320)}
 
+    def test_fusionne_les_collecteurs_sans_changer_les_compteurs(self, tmp_path):
+        rows = [
+            {
+                "ts": "2026-08-24 01:00:00",
+                "elem_type": "A",
+                "prefix": "10.0.0.0/22",
+                "origin_asn": 37100,
+                "as_path_dedup": [174, 37100],
+            }
+        ]
+        settings = _curated(tmp_path, rows)
+        second = settings.curated_dir / "bgp_elements" / "date=2026-08-24" / "collector=rrc00"
+        second.mkdir(parents=True)
+        _frame(rows).with_columns(pl.lit("rrc00").alias("collector")).write_parquet(
+            second / "part-00000.parquet"
+        )
+
+        compute_daily_summaries(settings, None, date(2026, 8, 24), date(2026, 8, 24))
+
+        prefix_origin = _lire(settings, PREFIX_ORIGIN).to_dicts()
+        assert len(prefix_origin) == 1
+        assert prefix_origin[0]["announcements"] == 2
+        assert {
+            (row["asn"], row["neighbour"]) for row in _lire(settings, ADJACENCY).to_dicts()
+        } == {(174, 37100), (37100, 174)}
+
     def test_seule_la_premiere_occurrence_compte(self, tmp_path):
         """Comme `list_position` du calcul direct : un AS qui revient plus loin sur le
         chemin (174 3320 36800 174 36700) n'a que les voisins de sa première position."""

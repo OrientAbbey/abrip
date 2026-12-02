@@ -112,6 +112,14 @@ def test_pipeline_par_jour_et_collecteur():
     assert "ABRIP_ETL__SORT_ENGINE: polars" in pipeline
     assert 'POLARS_OOC_MEMORY_BUDGET_MB: "1024"' in pipeline
     assert 'ABRIP_ETL__COLLECTOR_WORKERS: "1"' in pipeline
+    # L'agrégation doit elle aussi borner Polars : sans budget, 12,5 Go de pic
+    # RAM mesurés sur une journée suffisent à l'OOM killer avec 5 collecteurs.
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOC_MEMORY_BUDGET_MB"] == "1024"
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_MAX_THREADS"] == "4"
+    # La VM est morte avant l'OOM killer applicatif (run 46629427950) : Polars
+    # doit s'arrêter lui-même pour que l'étape puisse publier ses logs.
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOMKILL_THRESHOLD_FRACTION"] == "0.6"
+    assert valeur["jobs"]["aggreger"]["env"]["POLARS_OOC_LOG_METRICS"] == "1"
     assert "timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}" in pipeline
     assert "0/3 Vérifier la place disque" in pipeline
     assert "2,5/3 Vérifier la place disque après curation" in pipeline
@@ -123,6 +131,47 @@ def test_chaque_phase_est_une_etape_visible():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):
         assert f"--stage {phase}" in pipeline, phase
+
+
+def test_xet_et_mesures_sont_limites_au_job_d_agregation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(contenu)
+    aggreger = valeur["jobs"]["aggreger"]
+    telechargement = next(
+        etape for etape in aggreger["steps"] if etape.get("name", "").startswith("0/4")
+    )
+
+    assert telechargement["env"]["HF_XET_HIGH_PERFORMANCE"] == "1"
+    assert "HF_XET_HIGH_PERFORMANCE" not in aggreger["env"]
+    assert aggreger["env"]["ABRIP_HF_DOWNLOAD_WORKERS"] == "16"
+    assert "HF_HUB_ENABLE_HF_TRANSFER" not in contenu
+    assert "--with hf_transfer" not in contenu
+    for phase in ("analytics", "detect", "precompute", "publish"):
+        assert f"--phase {phase}" in contenu, phase
+    assert contenu.count("huggingface_hub==2.5.0") >= 5
+    assert contenu.count("hf-xet==1.8.0") >= 5
+
+
+def test_logs_analytics_sont_conserves_meme_en_cas_d_annulation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    aggreger = yaml.safe_load(contenu)["jobs"]["aggreger"]
+    indicateurs = next(
+        etape for etape in aggreger["steps"] if etape.get("name") == "1/4 Indicateurs"
+    )
+    sauvegarde = next(
+        etape
+        for etape in aggreger["steps"]
+        if etape.get("name") == "1/4b Conserver les logs d'analytics"
+    )
+
+    # L'archive du job a déjà été perdue après annulation : la sortie console
+    # doit être capturée sur disque puis publiée en artefact inconditionnel.
+    assert indicateurs["timeout-minutes"] == 45
+    assert 'tee "$RUNNER_TEMP/analytics-logs/analytics-console.log"' in contenu
+    assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'analytics') }}"
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert "analytics-console.log" in sauvegarde["with"]["path"]
+    assert "logs/abrip.log" in sauvegarde["with"]["path"]
 
 
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
