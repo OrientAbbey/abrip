@@ -798,3 +798,11 @@ résultats ne sont pas dupliqués car toutes les agrégations de visibilité son
 clés par `snapshot_ts`. Pour `country`, le résumé par pays est relu depuis les
 fragments publiés avec une agrégation streaming; le DataFrame détaillé de
 visibilité n'est donc plus conservé en mémoire.
+
+**Run `46772373874` : `visibility` et `upstream` terminent.** Le découpage
+ramène `visibility` à 91,37 s; `upstream` termine en 79,39 s. L'échec est
+ensuite attribué à `daily_summaries` : DuckDB ne peut pas allouer un bloc de
+256 KiB alors que sa limite configurée de 1 Gio est à 953,5 Mio, sans compteur
+OOM noyau. Les requêtes ont déjà un ordre de sortie explicite; désactiver la
+conservation implicite de l'ordre d'insertion réduit cet état DuckDB sans
+modifier les tables produites.

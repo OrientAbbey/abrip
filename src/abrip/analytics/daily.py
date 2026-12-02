@@ -115,6 +115,9 @@ def _write_day(settings: Settings, name: str, sql: str, day: str, files: list[Pa
         con.execute("SET memory_limit = ?", [settings.etl.sort_memory_limit])
         con.execute("SET temp_directory = ?", [str(spill)])
         con.execute("SET threads = 1")
+        # Les requêtes imposent leur propre ORDER BY ; conserver l'ordre
+        # d'insertion de toutes les lignes est inutile et coûteux en mémoire.
+        con.execute("SET preserve_insertion_order = false")
         listing = ", ".join(f"'{f.as_posix()}'" for f in files)
         con.execute(
             f"COPY ({sql.format(files=listing)}) TO '{tmp.as_posix()}' "
