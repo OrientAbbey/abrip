@@ -223,9 +223,7 @@ def compute_daily_summaries(
                 (
                     ADJACENCY,
                     (
-                        adjacency_sql(
-                            "read_parquet([{files}], union_by_name = true)", order=False
-                        ),
+                        adjacency_sql("read_parquet([{files}], union_by_name = true)", order=False),
                         _ADJACENCY_MERGE_SQL,
                     ),
                 ),

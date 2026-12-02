@@ -146,6 +146,4 @@ def test_visibility_decoupee_par_heure_reste_equivalente(tmp_path):
     ]
     sliced = pl.concat([chunk for chunk in chunks if not chunk.is_empty()])
 
-    assert sliced.sort(["snapshot_ts", "prefix"]).equals(
-        full.sort(["snapshot_ts", "prefix"])
-    )
+    assert sliced.sort(["snapshot_ts", "prefix"]).equals(full.sort(["snapshot_ts", "prefix"]))

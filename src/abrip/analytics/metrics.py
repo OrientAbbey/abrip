@@ -329,8 +329,7 @@ def compute_aspath_lazy(
     if ts_to is not None:
         lazy = lazy.filter(pl.col("ts") < ts_to)
     return (
-        lazy
-        .filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        lazy.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
         .with_columns(
             pl.col("ts").dt.truncate(every).alias("window_start"),
         )
@@ -349,9 +348,7 @@ def compute_aspath_lazy(
     )
 
 
-def _aspath_slices(
-    start: date, end: date, window: str
-) -> Iterator[tuple[datetime, datetime]]:
+def _aspath_slices(start: date, end: date, window: str) -> Iterator[tuple[datetime, datetime]]:
     """Découpe la période en lots sans jamais couper une fenêtre d'agrégation."""
     _window(window)
     delta = WINDOW_DELTAS[window]
@@ -497,9 +494,7 @@ def _visibility_by_country(visibility: pl.DataFrame, african: pl.DataFrame) -> p
     return _visibility_by_country_lazy(visibility.lazy(), african).collect(engine="streaming")
 
 
-def _visibility_by_country_lazy(
-    visibility: pl.LazyFrame, african: pl.DataFrame
-) -> pl.LazyFrame:
+def _visibility_by_country_lazy(visibility: pl.LazyFrame, african: pl.DataFrame) -> pl.LazyFrame:
     return (
         visibility.with_columns(pl.col("origin_asn").cast(pl.UInt32))
         .join(african.lazy(), left_on="origin_asn", right_on="asn", how="inner")
