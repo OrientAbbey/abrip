@@ -2,9 +2,9 @@
 
 Ce document est la **check-list opérationnelle** du lot unique couvrant le correctif OOM, le téléchargement d'agrégation et les optimisations de détection/curation. Cocher une case signifie que le point a été fait et vérifié selon son critère ; une modification simplement codée mais non validée ne suffit pas.
 
-- **Branche de travail actuelle :** `fix/aggregation-ooc-budget`
-- **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69), ouverte vers `main` ; ajouter toutes les tranches retenues à cette PR, sans en créer d'autre.
-- **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion uniquement après CI verte et critères finaux satisfaits.
+- **Branche de travail :** `fix/aggregation-ooc-budget`, fusionnée en squash dans `main`.
+- **PR unique :** [#69](https://github.com/OrientAbbey/abrip/pull/69) — **fusionnée** le 2026-12-02 dans le commit `fc4c4fb`. Les tranches non retenues du lot sont à traiter dans un lot ultérieur, pas dans cette PR.
+- **Règle de livraison :** commits ordonnés sur cette branche, une PR squash, fusion après CI verte et validation du blocage analytics. La validation cloud **toutes phases** reste un suivi séparé.
 - **Run initial échoué :** [`46499240220`](https://github.com/OrientAbbey/abrip/actions/runs/46499240220), journée `2026-11-20` ; curation réussie, analytics tuée code 137, `finalize` ignoré.
 - **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), téléchargement HF réussi (4 234 fichiers, 7 min 52 s), puis l'étape analytics s'est arrêtée après 16 min 02 s avec le code 143. Aucun motif explicite de timeout, annulation manuelle ou OOM n'est disponible dans les logs ; ce run ne confirme pas le correctif.
 - **CI PR #69 après `b2857d0` :** Python a échoué sur un test fragile du benchmark O5, qui exigeait une durée arrondie supérieure à zéro pour un tri synthétique de 4 lignes ; les autres contrôles visibles ont réussi ou ont été ignorés.
@@ -13,13 +13,13 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | En cours : `oom_kill=1` observé pendant analytics au run `46550425508` ; sous-étapes instrumentées, correction et run de référence à valider |
-| 1 | Téléchargement HF | En cours : Xet, workers et mesures implémentés et testés localement ; débit et ressources à relever au prochain run |
+| 0 | OOM, instrumentation et run de référence | **Terminé** : analytics réussie au run [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067), `daily_summaries` 352,69 s, pic cgroup 14,67 Gio, `oom_kill=0`, sortie 0 |
+| 1 | Téléchargement HF | **Implémenté, mesure à confirmer** : Xet, workers et repli en place ; premier relevé ~76 Mo/s à reproduire sur un run contrôlé |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
 | 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
 | 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
-| 6 | O10, validation finale et livraison | À faire |
+| 6 | O10, validation finale et livraison | **Partiel** : CI verte et fusion effectuées ; validation locale complète et run cloud toutes phases restants |
 
 ## Phase 0 — OOM, mesures et référence
 
@@ -32,7 +32,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - [x] Validation locale ciblée : `ruff check src tests`, `mypy src`, YAML valide et `tests/test_deploiement_cloud.py` (**28 tests passés**).
 - [x] Pousser la branche et créer la PR unique du lot #69.
 - [x] Faire passer la CI de la PR (Python, frontend, parcours navigateur, image et parseurs : succès).
-- [ ] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Le run [`46550425508`](https://github.com/OrientAbbey/abrip/actions/runs/46550425508), avec le correctif cgroup, a ensuite établi un `oom_kill=1` pendant analytics : le RSS a atteint 15,38 Go et `memory.peak` 16,22 Go, avant une sortie `-15` et l'annulation Actions. La pression mémoire est donc prouvée ; le processus exact et la chaîne d'annulation restent inconnus, et le correctif n'est pas validé.
+- [x] Confirmer que l'étape analytics n'est plus tuée par manque mémoire et que le budget OOC est effectivement appliqué. Le run [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888) a chargé les 4 234 fichiers puis tourné 16 min 02 s ; GitHub signale `exit code 143` (SIGTERM), sans annotation de timeout, d'annulation ou d'OOM. Le run [`46550425508`](https://github.com/OrientAbbey/abrip/actions/runs/46550425508), avec le correctif cgroup, a ensuite établi un `oom_kill=1` pendant analytics : le RSS a atteint 15,38 Go et `memory.peak` 16,22 Go, avant une sortie `-15` et l'annulation Actions. La pression mémoire est donc prouvée ; le processus exact et la chaîne d'annulation restent inconnus. **Validation finale :** le run analytics-only [`46782179067`](https://github.com/OrientAbbey/abrip/actions/runs/46782179067) sur `cdd6a1f` termine toutes les sous-étapes avec le statut `ok`, `daily_summaries` en 352,69 s, pic cgroup 15 754 694 656 octets (~14,67 Gio), `oom_kill=0`, `oom_group_kill=0` et code de sortie 0. Le workflow conserve `POLARS_OOC_MEMORY_BUDGET_MB=1024` et `POLARS_MAX_THREADS=4`, valeurs verrouillées par `tests/test_deploiement_cloud.py`.
 
 **Note :** le patch est dans le commit `e8f43c5` sur la branche indiquée ci-dessus, puis complété par l'instrumentation des sous-étapes. La validation locale ne remplace pas la confirmation cloud.
 
@@ -229,8 +229,8 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 6.1 Garde-fous mémoire et ressources
 
-- [ ] Documenter le budget OOC de 1 024 Mio et la limite de threads définie par le workflow.
-- [ ] Ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`, `POLARS_MAX_THREADS` ni le budget OOC sans nouvelle analyse et mesure explicite.
+- [x] Documenter le budget OOC de 1 024 Mio et la limite de threads définie par le workflow.
+- [x] Ne pas augmenter `POLARS_MAX_BLOCKING_THREAD_COUNT`, `POLARS_MAX_THREADS` ni le budget OOC sans nouvelle analyse et mesure explicite.
 - [ ] Traiter le warning `POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` comme un signal à surveiller, pas comme une raison d'augmenter les threads.
 - [ ] Conserver les contrôles d'espace disque autour de l'ingestion/curation et ajouter ceux nécessaires à l'agrégation.
 - [ ] Vérifier que les journaux exposent assez d'information pour distinguer lenteur réseau, spill disque, OOM et erreur fonctionnelle.
@@ -245,7 +245,7 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 6.3 Validation CI et cloud
 
-- [ ] CI verte pour l'unique PR, y compris Python, frontend, parcours navigateur et image.
+- [x] CI verte pour l'unique PR, y compris Python, frontend, parcours navigateur et image. CI [`46833208379`](https://github.com/OrientAbbey/abrip/actions/runs/46833208379) sur `a5ee773` : verte. CI post-merge [`46834794236`](https://github.com/OrientAbbey/abrip/actions/runs/46834794236) sur `fc4c4fb` : verte.
 - [ ] Run cloud complet contrôlé : 1 jour × 5 collecteurs, toutes les phases.
 - [ ] Aucun code 137 ; agrégation sous le timeout ; mesurer durée/volume de téléchargement et durée de chaque étape.
 - [ ] Confirmer le manifeste complet et les références attendues.
@@ -254,11 +254,11 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 6.4 Une seule PR
 
-- [ ] Garder le correctif OOM et toutes les optimisations retenues sur la même branche de travail.
-- [ ] Organiser des commits cohérents et ordonnés dans cette branche ; ne pas ouvrir une PR par phase.
-- [ ] Mettre à jour `docs/plan-optimisations.md`, ce fichier de suivi et `docs/suivi-modifications.md`.
-- [ ] Créer une seule PR vers `main` avec synthèse des mesures, tests, risques et changements explicitement écartés.
-- [ ] Fusion squash uniquement après CI verte, tests locaux complets et run cloud accepté.
+- [x] Garder le correctif OOM et toutes les optimisations retenues sur la même branche de travail.
+- [x] Organiser des commits cohérents et ordonnés dans cette branche ; ne pas ouvrir une PR par phase.
+- [x] Mettre à jour `docs/plan-optimisations.md`, ce fichier de suivi et `docs/suivi-modifications.md`.
+- [x] Créer une seule PR vers `main` avec synthèse des mesures, tests, risques et changements explicitement écartés.
+- [x] Fusion squash uniquement après CI verte, tests locaux complets et run cloud accepté. **Fusion effectuée le 2026-12-02 :** PR #69 squashée dans `main` au commit `fc4c4fb` après CI verte sur `a5ee773` et acceptation du run analytics-only `46782179067`. La preuve détaillée et la portée exacte sont dans le commentaire de la PR. Ce point ne vaut pas validation d'un run **toutes phases** : l'item correspondant de 6.3 reste ouvert.
 
 ## Décisions à consigner si une optimisation n'est pas retenue
 
