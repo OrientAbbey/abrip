@@ -91,6 +91,10 @@ jobs:
 
   curer_collecteur:
     needs: dates
+    # Reprise sur des partitions déjà publiées : si aucune phase locale de
+    # curation n'est demandée, la matrice ne doit pas démarrer. Sinon son
+    # étape « 3/3 Publier » enverrait un dossier de travail vide.
+    if: ${{ contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'ingest') || contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'curate') }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}
     strategy:
@@ -176,6 +180,9 @@ jobs:
 
   aggreger:
     needs: [dates, curer_collecteur]
+    # Une curation volontairement ignorée ne doit pas bloquer la reprise des
+    # phases suivantes ; un échec ou une annulation de curation, si.
+    if: ${{ !cancelled() && needs.dates.result == 'success' && needs.curer_collecteur.result != 'failure' && needs.curer_collecteur.result != 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}
     strategy:

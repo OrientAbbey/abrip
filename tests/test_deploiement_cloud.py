@@ -252,6 +252,25 @@ def test_workflow_accepte_des_collecteurs_cibles():
     )
 
 
+def test_curation_peut_etre_ignoree_sans_bloquer_les_etapes_suivantes():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(pipeline)
+    curation = valeur["jobs"]["curer_collecteur"]
+    agregation = valeur["jobs"]["aggreger"]
+
+    # Sans ingest ni curate, aucun job par collecteur ne doit démarrer : son
+    # étape de publication enverrait un dossier local vide.
+    assert "inputs.stages" in curation["if"]
+    assert "'ingest'" in curation["if"] and "'curate'" in curation["if"]
+    # L'agrégation reprend sur les partitions déjà publiées quand la curation
+    # est ignorée, mais reste bloquée si elle a échoué ou été annulée.
+    assert agregation["needs"] == ["dates", "curer_collecteur"]
+    assert "!cancelled()" in agregation["if"]
+    assert "needs.dates.result == 'success'" in agregation["if"]
+    assert "needs.curer_collecteur.result != 'failure'" in agregation["if"]
+    assert "needs.curer_collecteur.result != 'cancelled'" in agregation["if"]
+
+
 def test_phases_du_script(module):
     assert set(module.PHASES) == {
         "ingest",
