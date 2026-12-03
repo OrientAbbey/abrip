@@ -39,6 +39,9 @@ def motifs(jour: str) -> list[str]:
         f"curated/bgp_elements/date={jour}/collector=*/**",
         f"curated/rib_snapshots/date={jour}/collector=*/**",
         "reference/**",
+        # La détection seule (``stages=detect``) doit conserver le plafond de
+        # confiance L2 sans relancer toute l'étape analytics.
+        "analytics/metric_coverage/**",
         "analytics/events/*.parquet",
         "analytics/incidents/*.parquet",
     ]

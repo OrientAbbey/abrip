@@ -250,6 +250,18 @@ EVENTS_SCHEMA: dict[str, Any] = {
     "dataplane_evidence": pl.Utf8,  # JSON sérialisé
 }
 
+INCIDENTS_SCHEMA: dict[str, Any] = {
+    "incident_id": pl.Utf8,
+    "prefix": pl.Utf8,
+    "severity": pl.Utf8,
+    "score": pl.Float64,
+    "first_seen": pl.Datetime("us"),
+    "last_seen": pl.Datetime("us"),
+    "event_ids": pl.List(pl.Utf8),
+    "detectors": pl.List(pl.Utf8),
+    "summary": pl.Utf8,
+}
+
 # L2 — couverture observationnelle : quelle part des AS alloués à un pays sont
 # effectivement vus depuis les collecteurs. Une métrique publiée plutôt qu'une
 # limite subie.

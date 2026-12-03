@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import time
-from collections.abc import Sequence
+import uuid
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import polars as pl
 
@@ -34,12 +36,12 @@ from abrip.anomaly.detectors import (
 from abrip.anomaly.subhour import SubHourWithdrawalDetector
 from abrip.config import Settings
 from abrip.logging_conf import get_logger, log_http_error
-from abrip.models import EVENTS_SCHEMA, Event, Incident
+from abrip.models import EVENTS_SCHEMA, INCIDENTS_SCHEMA, Event, Incident, Severity
 from abrip.reference.irr import IrrValidator
 from abrip.reference.relationships import RelationshipIndex
 from abrip.reference.rpki import RpkiValidator
 from abrip.storage.catalog import Catalog, RunContext
-from abrip.storage.parquet import read_partitions, write_frame
+from abrip.storage.parquet import ParquetBatchWriter, read_partitions, write_frame
 
 log = get_logger(__name__)
 
@@ -331,6 +333,95 @@ def _correlation_event(event: Event) -> _CorrelationEvent:
     )
 
 
+class _EnrichmentSelector:
+    """Garde seulement les événements que ``enrich_events`` traiterait.
+
+    Avec deux millions d'événements, conserver la liste complète pour ensuite
+    n'en confirmer que ``dataplane_max_events`` gaspille plusieurs gigaoctets.
+    La sélection reproduit exactement la règle de ``enrich_events`` : gravité
+    décroissante, puis ordre d'origine à gravité égale.
+    """
+
+    _ORDER: ClassVar[dict[Severity, int]] = {
+        Severity.INFO: 0,
+        Severity.WATCH: 1,
+        Severity.CRITICAL: 2,
+    }
+
+    def __init__(self, min_severity: str, max_events: int) -> None:
+        try:
+            self._floor = self._ORDER[Severity(min_severity)]
+        except ValueError as exc:
+            raise ValueError(f"gravité minimale inconnue : {min_severity}") from exc
+        self._max_events = max_events
+        self._sequence = 0
+        self._eligible = 0
+        self._buckets: dict[int, list[tuple[int, Event]]] = {}
+
+    def add(self, events: Iterable[Event]) -> None:
+        for event in events:
+            rank = self._ORDER[event.severity]
+            if rank < self._floor:
+                continue
+            self._eligible += 1
+            if self._max_events <= 0 or len(self._buckets.get(rank, ())) < self._max_events:
+                self._buckets.setdefault(rank, []).append((self._sequence, event))
+            self._sequence += 1
+
+    def selected(self) -> tuple[list[Event], int]:
+        """Rend les événements à enrichir, dans l'ordre d'origine."""
+        chosen: list[tuple[int, Event]] = []
+        if self._max_events <= 0:
+            for rank in sorted(self._buckets):
+                chosen.extend(self._buckets[rank])
+        else:
+            for rank in sorted(self._buckets, reverse=True):
+                room = self._max_events - len(chosen)
+                if room <= 0:
+                    break
+                chosen.extend(self._buckets[rank][:room])
+        chosen.sort(key=lambda item: item[0])
+        return [event for _, event in chosen], self._eligible - len(chosen)
+
+
+def _event_row(event: Event) -> dict[str, Any]:
+    """Convertit un événement en ligne conforme à ``EVENTS_SCHEMA``."""
+    return {
+        "event_id": event.event_id,
+        "detector": event.detector,
+        "severity": event.severity.value,
+        "score": event.score,
+        "confidence": event.confidence.value,
+        "first_seen": event.first_seen,
+        "last_seen": event.last_seen,
+        "prefix": event.prefix,
+        "asns_involved": [int(a) for a in event.asns_involved],
+        "country_iso2": event.country_iso2,
+        "collectors": event.collectors,
+        "evidence": json.dumps(event.evidence, default=str, ensure_ascii=False),
+        "explanation": event.explanation,
+        "run_id": event.run_id,
+        "dataplane_verdict": event.dataplane_verdict.value,
+        "dataplane_evidence": json.dumps(event.dataplane_evidence, default=str, ensure_ascii=False),
+    }
+
+
+def write_event_frames(
+    directory: Path,
+    events: Iterable[Event],
+    *,
+    chunk_rows: int = 100_000,
+) -> Path:
+    """Écrit des événements par fragments, sans liste de dictionnaires géante."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with ParquetBatchWriter(
+        directory, EVENTS_SCHEMA, batch_rows=chunk_rows, prefix="events"
+    ) as writer:
+        for event in events:
+            writer.add(_event_row(event))
+    return directory
+
+
 def run_detection(
     settings: Settings,
     catalog: Catalog,
@@ -354,13 +445,30 @@ def run_detection(
                 "duration_seconds": round(time.monotonic() - debut_contexte, 3),
             },
         )
-        event_frame_paths: list[str] = []
+        event_frame_paths: list[Path] = []
+        overlay_frame_paths: list[Path] = []
         correlation_events: list[_CorrelationEvent] = []
-        all_events: list[Event] = []
         per_detector: dict[str, int] = {}
         total_events = 0
         dataplane_enabled = settings.enrichment.dataplane_enabled
+        enrichment = (
+            _EnrichmentSelector(
+                settings.enrichment.dataplane_min_severity,
+                settings.enrichment.dataplane_max_events,
+            )
+            if dataplane_enabled
+            else None
+        )
         frames_dir = Path(tempfile.mkdtemp(prefix="abrip-detect-frames-"))
+        try:
+            free_bytes = shutil.disk_usage(frames_dir).free
+            log.info(
+                "espace disque disponible pour les trames: %.1f Gio",
+                free_bytes / 1024**3,
+                extra={"event": "detection_disk_space", "free_bytes": free_bytes},
+            )
+        except OSError:
+            pass
 
         for name in names:
             if name not in DETECTORS:
@@ -404,15 +512,14 @@ def run_detection(
 
             per_detector[name] = len(events)
             total_events += len(events)
-            if dataplane_enabled:
-                all_events.extend(events)
-            elif events:
-                correlation_events.extend(_correlation_event(e) for e in events)
-                frame = events_to_frame(events)
-                frame_path = frames_dir / f"{len(event_frame_paths):04d}-{name}.parquet"
-                frame.write_parquet(frame_path)
-                event_frame_paths.append(str(frame_path))
-                del events, frame
+            correlation_events.extend(_correlation_event(e) for e in events)
+            if enrichment is not None:
+                enrichment.add(events)
+            if events:
+                event_frame_paths.append(
+                    write_event_frames(frames_dir / f"{len(event_frame_paths):04d}-{name}", events)
+                )
+            del events
             log.info(
                 "détecteur terminé: %s (status=ok)",
                 name,
@@ -425,43 +532,56 @@ def run_detection(
                 },
             )
 
-        if dataplane_enabled and all_events:
-            debut_enrichissement = time.monotonic()
-            log.info(
-                "enrichissement dataplane démarré",
-                extra={"event": "detection_enrichment_started"},
-            )
-            all_events = _enrich_dataplane(settings, all_events)
-            log.info(
-                "enrichissement dataplane terminé",
-                extra={
-                    "event": "detection_enrichment_finished",
-                    "duration_seconds": round(time.monotonic() - debut_enrichissement, 3),
-                },
-            )
+        if enrichment is not None:
+            candidats, ignores = enrichment.selected()
+            if ignores:
+                log.info(
+                    "enrichissement plan de données: %d événements au-delà du plafond "
+                    "laissés sans verdict",
+                    ignores,
+                    extra={
+                        "skipped": ignores,
+                        "max_events": settings.enrichment.dataplane_max_events,
+                    },
+                )
+            if candidats:
+                debut_enrichissement = time.monotonic()
+                log.info(
+                    "enrichissement dataplane démarré",
+                    extra={"event": "detection_enrichment_started"},
+                )
+                enrichis = _enrich_dataplane(settings, candidats)
+                overlay_frame_paths.append(write_event_frames(frames_dir / "enrichment", enrichis))
+                log.info(
+                    "enrichissement dataplane terminé",
+                    extra={
+                        "event": "detection_enrichment_finished",
+                        "duration_seconds": round(time.monotonic() - debut_enrichissement, 3),
+                    },
+                )
+                del candidats, enrichis
 
         debut_correlation = time.monotonic()
         log.info("corrélation démarrée", extra={"event": "detection_correlation_started"})
-        incidents = correlate(
-            all_events if dataplane_enabled else correlation_events, settings.detection
-        )
+        incidents = correlate_iter(correlation_events, settings.detection)
         log.info(
             "corrélation terminée",
             extra={
                 "event": "detection_correlation_finished",
                 "duration_seconds": round(time.monotonic() - debut_correlation, 3),
-                "incidents": len(incidents),
             },
         )
-        del correlation_events
         debut_persistance = time.monotonic()
         log.info("persistance démarrée", extra={"event": "detection_persistence_started"})
         try:
-            if dataplane_enabled:
-                rows = persist_events(settings, catalog, all_events, run.run_id)
-            else:
-                rows = persist_event_frames(settings, catalog, event_frame_paths, run.run_id)
-            persist_incidents(settings, catalog, incidents, run.run_id)
+            rows = persist_event_frames(
+                settings,
+                catalog,
+                event_frame_paths,
+                run.run_id,
+                overlay_frames=overlay_frame_paths,
+            )
+            incident_count = persist_incidents(settings, catalog, incidents, run.run_id)
             run.rows_out = rows
             log.info(
                 "persistance terminée",
@@ -469,19 +589,20 @@ def run_detection(
                     "event": "detection_persistence_finished",
                     "duration_seconds": round(time.monotonic() - debut_persistance, 3),
                     "event_rows": rows,
-                    "incidents": len(incidents),
+                    "incidents": incident_count,
                 },
             )
         finally:
+            del correlation_events
             shutil.rmtree(frames_dir, ignore_errors=True)
 
     log.info(
         "détection terminée",
-        extra={"events": total_events, "incidents": len(incidents), **per_detector},
+        extra={"events": total_events, "incidents": incident_count, **per_detector},
     )
     return {
         "events": total_events,
-        "incidents": len(incidents),
+        "incidents": incident_count,
         "per_detector": per_detector,
         "run_id": context.run_id,
     }
@@ -534,6 +655,86 @@ def _touches_africa(event: Event, context: DetectionContext) -> bool:
     return any(asn in context.african_asns for asn in event.asns_involved)
 
 
+def _group_correlated(
+    events: Sequence[Event | _CorrelationEvent], config: dict[str, Any]
+) -> list[tuple[str, list[Event | _CorrelationEvent]]]:
+    """Regroupe sans parcourir tous les buckets pour chaque événement.
+
+    L'ancienne boucle testait tous les buckets à chaque événement, ce qui devient
+    quadratique avec les deux millions d'événements de ``churn_spike``. On garde
+    un index par préfixe : seuls les buckets du préfixe courant sont examinés.
+    L'ordre d'insertion global reste celui de l'ancienne implémentation.
+    """
+    minutes = int((config.get("correlation", {}) or {}).get("incident_window_minutes", 60))
+    span = timedelta(minutes=minutes)
+
+    buckets: list[tuple[str, list[Event | _CorrelationEvent]]] = []
+    par_prefixe: dict[str, list[list[Event | _CorrelationEvent]]] = {}
+    for event in sorted(events, key=lambda e: (e.prefix or "", e.first_seen)):
+        prefixe = event.prefix or "-"
+        groupes = par_prefixe.setdefault(prefixe, [])
+        for group in groupes:
+            if abs(group[0].first_seen - event.first_seen) <= span:
+                group.append(event)
+                break
+        else:
+            group = [event]
+            buckets.append((f"{prefixe}|{event.first_seen.isoformat()}", group))
+            groupes.append(group)
+    return buckets
+
+
+def _incident_from_group(
+    key: str,
+    group: Sequence[Event | _CorrelationEvent],
+    config: dict[str, Any],
+) -> Incident:
+    detectors = sorted({e.detector for e in group})
+    base = max(e.score for e in group)
+    bonus = min(0.25, 0.08 * (len(detectors) - 1))
+    score = min(1.0, base + bonus)
+    return Incident(
+        incident_id=hashlib.sha1(key.encode()).hexdigest()[:16],
+        prefix=group[0].prefix,
+        severity=severity_from_score(score, config),
+        score=round(score, 3),
+        first_seen=min(e.first_seen for e in group),
+        last_seen=max(e.last_seen for e in group),
+        event_ids=[e.event_id for e in group],
+        detectors=detectors,
+        summary=_summarise(group, detectors),
+    )
+
+
+def _group_sort_key(
+    group: Sequence[Event | _CorrelationEvent], config: dict[str, Any]
+) -> tuple[float, datetime]:
+    """Tri identique à l'ancienne liste d'incidents, sans les construire."""
+    detectors = {e.detector for e in group}
+    base = max(e.score for e in group)
+    bonus = min(0.25, 0.08 * (len(detectors) - 1))
+    score = round(min(1.0, base + bonus), 3)
+    return (-score, min(e.first_seen for e in group))
+
+
+def correlate_iter(
+    events: Sequence[Event | _CorrelationEvent], config: dict[str, Any]
+) -> Iterator[Incident]:
+    """Prépare le regroupement puis itère les incidents un à un.
+
+    Le regroupement et le tri sont exécutés immédiatement : la journalisation de
+    fin de corrélation mesure donc bien le travail réel, pas le démarrage d'un
+    générateur paresseux.
+    """
+    if not events:
+        return iter(())
+    buckets = sorted(
+        _group_correlated(events, config),
+        key=lambda item: _group_sort_key(item[1], config),
+    )
+    return (_incident_from_group(key, group, config) for key, group in buckets)
+
+
 def correlate(
     events: Sequence[Event | _CorrelationEvent], config: dict[str, Any]
 ) -> list[Incident]:
@@ -543,44 +744,7 @@ def correlate(
     signalé : la concordance de plusieurs signaux indépendants pèse plus lourd
     qu'un signal unique, même fort.
     """
-    if not events:
-        return []
-    minutes = int((config.get("correlation", {}) or {}).get("incident_window_minutes", 60))
-    span = timedelta(minutes=minutes)
-
-    buckets: dict[str, list[Event | _CorrelationEvent]] = {}
-    for event in sorted(events, key=lambda e: (e.prefix or "", e.first_seen)):
-        placed = False
-        for key, group in buckets.items():
-            if not key.startswith(f"{event.prefix or '-'}|"):
-                continue
-            if abs(group[0].first_seen - event.first_seen) <= span:
-                group.append(event)
-                placed = True
-                break
-        if not placed:
-            buckets[f"{event.prefix or '-'}|{event.first_seen.isoformat()}"] = [event]
-
-    incidents: list[Incident] = []
-    for key, group in buckets.items():
-        detectors = sorted({e.detector for e in group})
-        base = max(e.score for e in group)
-        bonus = min(0.25, 0.08 * (len(detectors) - 1))
-        score = min(1.0, base + bonus)
-        incidents.append(
-            Incident(
-                incident_id=hashlib.sha1(key.encode()).hexdigest()[:16],
-                prefix=group[0].prefix,
-                severity=severity_from_score(score, config),
-                score=round(score, 3),
-                first_seen=min(e.first_seen for e in group),
-                last_seen=max(e.last_seen for e in group),
-                event_ids=[e.event_id for e in group],
-                detectors=detectors,
-                summary=_summarise(group, detectors),
-            )
-        )
-    return sorted(incidents, key=lambda i: (-i.score, i.first_seen))
+    return list(correlate_iter(events, config))
 
 
 def _summarise(group: Sequence[Event | _CorrelationEvent], detectors: list[str]) -> str:
@@ -597,32 +761,37 @@ def events_to_frame(events: list[Event]) -> pl.DataFrame:
     if not events:
         return pl.DataFrame(schema=EVENTS_SCHEMA)
     return pl.DataFrame(
-        [
-            {
-                "event_id": e.event_id,
-                "detector": e.detector,
-                "severity": e.severity.value,
-                "score": e.score,
-                "confidence": e.confidence.value,
-                "first_seen": e.first_seen,
-                "last_seen": e.last_seen,
-                "prefix": e.prefix,
-                "asns_involved": [int(a) for a in e.asns_involved],
-                "country_iso2": e.country_iso2,
-                "collectors": e.collectors,
-                "evidence": json.dumps(e.evidence, default=str, ensure_ascii=False),
-                "explanation": e.explanation,
-                "run_id": e.run_id,
-                "dataplane_verdict": e.dataplane_verdict.value,
-                "dataplane_evidence": json.dumps(
-                    e.dataplane_evidence, default=str, ensure_ascii=False
-                ),
-            }
-            for e in events
-        ],
+        [_event_row(event) for event in events],
         schema=EVENTS_SCHEMA,
         strict=False,
     )
+
+
+def _source_paths(sources: Sequence[pl.DataFrame | str | Path]) -> list[Path]:
+    """Développe fichiers, répertoires de fragments et DataFrames déjà chargés."""
+    paths: list[Path] = []
+    for item in sources:
+        if isinstance(item, pl.DataFrame):
+            # Chemin de compatibilité pour les appelants qui fournissent encore
+            # une trame en mémoire : on l'écrit dans un fichier temporaire.
+            fd, name = tempfile.mkstemp(suffix=".parquet")
+            os.close(fd)
+            tmp = Path(name)
+            item.write_parquet(tmp)
+            paths.append(tmp)
+            continue
+        path = Path(item)
+        if path.is_dir():
+            paths.extend(sorted(path.glob("*.parquet")))
+        elif path.exists():
+            paths.append(path)
+    return paths
+
+
+def _scan_paths(paths: Sequence[Path]) -> pl.LazyFrame | None:
+    if not paths:
+        return None
+    return pl.scan_parquet([str(path) for path in paths])
 
 
 def persist_event_frames(
@@ -630,32 +799,68 @@ def persist_event_frames(
     catalog: Catalog,
     frames: Sequence[pl.DataFrame | str | Path],
     run_id: str,
+    *,
+    overlay_frames: Sequence[pl.DataFrame | str | Path] = (),
 ) -> int:
-    """Écrit des événements déjà convertis en trames, en fusionnant par ``event_id``."""
+    """Fusionne les événements par ``event_id`` en flux, sans DataFrame global.
+
+    Priorité : événement enrichi (overlay) > nouvel événement > événement déjà
+    publié. L'écriture passe par ``sink_parquet`` streaming puis remplace
+    atomiquement la partition ``part-00000.parquet``.
+    """
     target = settings.analytics_dir / "events"
     existing = target / "part-00000.parquet"
 
-    merged: list[pl.DataFrame] = [pl.read_parquet(existing)] if existing.exists() else []
-    for item in frames:
-        frame = pl.read_parquet(str(item)) if isinstance(item, (str, Path)) else item
-        if not frame.is_empty():
-            merged.append(frame)
-    if not merged:
+    frame_paths = _source_paths(frames)
+    overlay_paths = _source_paths(overlay_frames)
+    if not frame_paths and not overlay_paths:
+        if existing.exists():
+            return int(pl.scan_parquet(str(existing)).select(pl.len()).collect().item())
         return 0
 
-    frame = pl.concat(merged, how="vertical_relaxed")
-    del merged
-    frame = frame.unique(subset=["event_id"], keep="last")
-    frame = frame.sort("first_seen", descending=True)
-    write_frame(frame, target)
+    base = _scan_paths(frame_paths)
+    overlay = _scan_paths(overlay_paths)
+    new: pl.LazyFrame | None
+    if base is not None and overlay is not None:
+        base = base.join(overlay.select("event_id"), on="event_id", how="anti")
+        new = pl.concat([base, overlay], how="vertical_relaxed")
+    else:
+        new = base if base is not None else overlay
+    assert new is not None
+
+    if existing.exists():
+        old = pl.scan_parquet(str(existing)).join(new.select("event_id"), on="event_id", how="anti")
+        combined = pl.concat([old, new], how="vertical_relaxed")
+    else:
+        combined = new
+    combined = combined.unique(subset=["event_id"], keep="last").sort("first_seen", descending=True)
+
+    target.mkdir(parents=True, exist_ok=True)
+    tmp = target / f".part-00000.{uuid.uuid4().hex}.tmp"
+    try:
+        combined.sink_parquet(
+            tmp,
+            compression="zstd",
+            row_group_size=100_000,
+            engine="streaming",
+        )
+        rows = int(pl.scan_parquet(tmp).select(pl.len()).collect().item())
+        destination = target / "part-00000.parquet"
+        tmp.replace(destination)
+        for stale in target.glob("*.parquet"):
+            if stale != destination:
+                stale.unlink()
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     catalog.register_partition(
         "events",
         str(target),
-        frame.height,
+        rows,
         sum(f.stat().st_size for f in target.glob("*.parquet")),
         run_id,
     )
-    return frame.height
+    return rows
 
 
 def persist_events(settings: Settings, catalog: Catalog, events: list[Event], run_id: str) -> int:
@@ -664,24 +869,72 @@ def persist_events(settings: Settings, catalog: Catalog, events: list[Event], ru
     L'identifiant étant déterministe, rejouer une fenêtre met à jour les
     événements au lieu de les dupliquer.
     """
-    return persist_event_frames(settings, catalog, [events_to_frame(events)], run_id)
+    directory = Path(tempfile.mkdtemp(prefix="abrip-persist-events-"))
+    try:
+        write_event_frames(directory, events)
+        return persist_event_frames(settings, catalog, [directory], run_id)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _incident_row(incident: Incident) -> dict[str, Any]:
+    return {
+        "incident_id": incident.incident_id,
+        "prefix": incident.prefix,
+        "severity": incident.severity.value,
+        "score": incident.score,
+        "first_seen": incident.first_seen,
+        "last_seen": incident.last_seen,
+        "event_ids": list(incident.event_ids),
+        "detectors": list(incident.detectors),
+        "summary": incident.summary,
+    }
 
 
 def persist_incidents(
-    settings: Settings, catalog: Catalog, incidents: list[Incident], run_id: str
+    settings: Settings,
+    catalog: Catalog,
+    incidents: Iterable[Incident],
+    run_id: str,
+    *,
+    chunk_rows: int = 50_000,
 ) -> int:
-    if not incidents:
-        return 0
-    frame = pl.DataFrame([i.model_dump() for i in incidents], strict=False).with_columns(
-        pl.col("severity").cast(pl.Utf8)
-    )
+    """Écrit les incidents par lots, sans liste de dictionnaires globale."""
     target = settings.analytics_dir / "incidents"
-    write_frame(frame, target)
+    target.mkdir(parents=True, exist_ok=True)
+    rows = 0
+    tmp_dir = target / f".batch-{uuid.uuid4().hex}"
+    try:
+        with ParquetBatchWriter(
+            tmp_dir, INCIDENTS_SCHEMA, batch_rows=chunk_rows, prefix="incidents"
+        ) as writer:
+            for incident in incidents:
+                writer.add(_incident_row(incident))
+                rows += 1
+        if rows == 0:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return 0
+        token = uuid.uuid4().hex
+        moved: list[Path] = []
+        try:
+            for fragment in sorted(tmp_dir.glob("*.parquet")):
+                destination = target / f"incidents-{token}-{fragment.name}"
+                fragment.replace(destination)
+                moved.append(destination)
+            for stale in target.glob("*.parquet"):
+                if stale not in moved:
+                    stale.unlink()
+        except Exception:
+            for destination in moved:
+                destination.unlink(missing_ok=True)
+            raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     catalog.register_partition(
         "incidents",
         str(target),
-        frame.height,
+        rows,
         sum(f.stat().st_size for f in target.glob("*.parquet")),
         run_id,
     )
-    return frame.height
+    return rows

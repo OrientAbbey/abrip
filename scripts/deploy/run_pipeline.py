@@ -169,6 +169,14 @@ def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> 
     finally:
         # Métadonnées de téléchargement : ne pas les publier dans le dataset.
         shutil.rmtree(data_dir / ".cache", ignore_errors=True)
+        cache_root = data_dir / "analytics" / "stable_pairs"
+        if not any(cache_root.glob("date=*")):
+            # Un cache absent n'arrête pas la détection, mais le filtre de
+            # stabilité MOAS serait silencieusement inactif : le dire fort.
+            print(
+                "attention: cache stable_pairs absent, filtre MOAS non alimenté",
+                flush=True,
+            )
 
 
 def etape_detect(

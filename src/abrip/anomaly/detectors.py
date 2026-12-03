@@ -948,16 +948,16 @@ class VisibilityDropDetector(Detector):
         min_collectors = int(self.config.get("min_collectors", 2))
         min_baseline = float(self.config.get("min_baseline_ratio", 0.30))
 
-        # L7 ? un collecteur qui cesse de rapporter (panne de collecte, ?cart
-        # d'ingestion) ne doit pas ?tre confondu avec une vraie perte de
-        # visibilit? du pr?fixe : on l'exclut du d?nominateur plut?t que de
+        # L7 — un collecteur qui cesse de rapporter (panne de collecte, écart
+        # d'ingestion) ne doit pas être confondu avec une vraie perte de
+        # visibilité du préfixe : on l'exclut du dénominateur plutôt que de
         # laisser son absence faire chuter artificiellement le ratio.
         rib = self._active_rib(context)
 
         totals = rib.group_by(["snapshot_ts", "collector"]).agg(
             peers_total=pl.col("peer_asn").n_unique()
         )
-        # Un meme ASN peut alimenter plusieurs collecteurs : l'unite de comptage
+        # Un même ASN peut alimenter plusieurs collecteurs : l'unité de comptage
         # est le couple (collecteur, peer), sinon le ratio est structurellement faux.
         seen = (
             rib.with_columns(
@@ -983,9 +983,9 @@ class VisibilityDropDetector(Detector):
 
         if per_snapshot_total.is_empty():
             return []
-        # Nombre de collecteurs attendus : le maximum observ? sur la fen?tre.
-        # Un instantan? qui en r?unit moins a un d?nominateur structurellement
-        # r?duit ? il ne doit ni fonder la r?f?rence, ni ?tre jug? en baisse.
+        # Nombre de collecteurs attendus : le maximum observé sur la fenêtre.
+        # Un instantané qui en réunit moins a un dénominateur structurellement
+        # réduit — il ne doit ni fonder la référence, ni être jugé en baisse.
         expected_collectors = int(cast(Any, per_snapshot_total["collectors_active"].max()) or 0)
         gap_snapshots = set(
             per_snapshot_total.filter(pl.col("collectors_active") < expected_collectors)
@@ -993,69 +993,62 @@ class VisibilityDropDetector(Detector):
             .to_list()
         )
 
-        frame = (
-            seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left")
-            .with_columns((pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio"))
+        base = seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left").with_columns(
+            (pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio")
+        )
+        total_rows = base.group_by("prefix").agg(total_rows=pl.len())
+        usable = base.filter(~pl.col("snapshot_ts").is_in(gap_snapshots))
+        stats = (
+            usable.group_by("prefix")
+            .agg(
+                usable_rows=pl.len(),
+                baseline=pl.col("ratio").median(),
+            )
+            .join(total_rows, on="prefix", how="inner")
+            .filter((pl.col("usable_rows") >= 3) & (pl.col("baseline") >= min_baseline))
+        )
+
+        # Seules les lignes candidates sont matérialisées : la trame complète
+        # (snapshot, préfixe) reste dans le plan Polars, qui peut déborder sur
+        # disque au lieu de gonfler la mémoire du processus.
+        candidates = (
+            usable.join(stats, on="prefix", how="inner")
+            .with_columns(pl.col("ratio").fill_null(0.0).alias("ratio_effective"))
+            .filter(
+                (pl.col("ratio_effective") < pl.col("baseline") * (1 - relative_drop))
+                & (
+                    (pl.col("collectors_seeing") == 0)
+                    | (pl.col("collectors_seeing") >= min_collectors)
+                )
+            )
+            .with_columns(
+                (1 - (pl.col("ratio_effective") / pl.col("baseline"))).alias("drop"),
+                (pl.col("total_rows") - pl.col("usable_rows"))
+                .cast(pl.Int64)
+                .alias("excluded_gap_snapshots"),
+            )
             .select(
-                "snapshot_ts",
                 "prefix",
+                "snapshot_ts",
                 "peers_seeing",
                 "collectors_seeing",
                 "origin_asn",
-                "ratio",
+                "ratio_effective",
+                "baseline",
+                "drop",
+                "excluded_gap_snapshots",
             )
+            .sort(["prefix", "snapshot_ts"])
             .collect(engine="streaming")
         )
-        if frame.is_empty():
+        if candidates.is_empty():
             return []
 
-        candidates: list[dict[str, Any]] = []
-        for prefix, group in frame.group_by("prefix"):
-            prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
-            rows = group.sort("snapshot_ts").to_dicts()
-            # Les instantan?s incomplets ne participent ni ? la r?f?rence ni ?
-            # la d?tection d'une baisse : ils ne racontent rien sur le pr?fixe,
-            # seulement sur l'?tat de la collecte ? cet instant.
-            usable = [r for r in rows if r["snapshot_ts"] not in gap_snapshots]
-            if len(usable) < 3:
-                continue
-            ratios = [r["ratio"] for r in usable if r["ratio"] is not None]
-            baseline = float(cast(Any, pl.Series(ratios).median()) or 0.0)
-            if baseline < min_baseline:
-                continue
-
-            for row in usable:
-                ratio = row["ratio"] or 0.0
-                if ratio >= baseline * (1 - relative_drop):
-                    continue
-                if (
-                    int(row["collectors_seeing"]) > 0
-                    and int(row["collectors_seeing"]) < min_collectors
-                ):
-                    continue
-                drop = 1 - (ratio / baseline if baseline else 1)
-                candidates.append(
-                    {
-                        "prefix": prefix_str,
-                        "snapshot_ts": row["snapshot_ts"],
-                        "peers_seeing": int(row["peers_seeing"]),
-                        "collectors_seeing": int(row["collectors_seeing"]),
-                        "origin_asn": row["origin_asn"],
-                        "ratio": ratio,
-                        "baseline": baseline,
-                        "drop": drop,
-                        "excluded_gap_snapshots": len(rows) - len(usable),
-                    }
-                )
-
-        if not candidates:
-            return []
-
+        # Récupérer les collecteurs seulement pour les clés candidates : une
+        # jointure semi évite de construire des listes ``is_in`` gigantesques.
+        keys = candidates.select("snapshot_ts", "prefix").unique()
         collector_rows = (
-            rib.filter(
-                pl.col("prefix").is_in([c["prefix"] for c in candidates])
-                & pl.col("snapshot_ts").is_in([c["snapshot_ts"] for c in candidates])
-            )
+            rib.join(keys.lazy(), on=["snapshot_ts", "prefix"], how="semi")
             .group_by(["snapshot_ts", "prefix"])
             .agg(collectors=pl.col("collector").unique())
             .collect(engine="streaming")
@@ -1066,23 +1059,23 @@ class VisibilityDropDetector(Detector):
         }
 
         events: list[Event] = []
-        for candidate in candidates:
-            origin = int(candidate["origin_asn"]) if candidate["origin_asn"] is not None else None
-            collectors = collectors_by_key.get((candidate["snapshot_ts"], candidate["prefix"]), [])
-            ratio = float(candidate["ratio"])
-            baseline = float(candidate["baseline"])
-            drop = float(candidate["drop"])
+        for row in candidates.iter_rows(named=True):
+            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+            collectors = collectors_by_key.get((row["snapshot_ts"], row["prefix"]), [])
+            ratio = float(row["ratio_effective"] or 0.0)
+            baseline = float(row["baseline"])
+            drop = float(row["drop"])
             events.append(
                 self.build_event(
                     context=context,
-                    prefix=candidate["prefix"],
+                    prefix=row["prefix"],
                     asns=[origin] if origin else [],
-                    first_seen=candidate["snapshot_ts"],
-                    last_seen=candidate["snapshot_ts"] + timedelta(hours=8),
+                    first_seen=row["snapshot_ts"],
+                    last_seen=row["snapshot_ts"] + timedelta(hours=8),
                     score=min(0.7, 0.3 + drop * 0.5),
                     confidence=(
                         Confidence.MEDIUM
-                        if int(candidate["collectors_seeing"]) >= min_collectors
+                        if int(row["collectors_seeing"]) >= min_collectors
                         else Confidence.LOW
                     ),
                     collectors=collectors,
@@ -1090,14 +1083,14 @@ class VisibilityDropDetector(Detector):
                         "visibility_ratio": round(ratio, 3),
                         "baseline_ratio": round(baseline, 3),
                         "relative_drop": round(drop, 3),
-                        "collectors_seeing": int(candidate["collectors_seeing"]),
+                        "collectors_seeing": int(row["collectors_seeing"]),
                         "collectors_expected": expected_collectors,
-                        "excluded_gap_snapshots": int(candidate["excluded_gap_snapshots"]),
+                        "excluded_gap_snapshots": int(row["excluded_gap_snapshots"]),
                     },
                     explanation=(
-                        f"{candidate['prefix']} n'est plus vu que par {ratio:.0%} des peers contre "
-                        f"{baseline:.0%} habituellement (calcul? sur les seuls instantan?s o? "
-                        f"tous les collecteurs attendus ont rapport?). Perte de visibilit? "
+                        f"{row['prefix']} n'est plus vu que par {ratio:.0%} des peers contre "
+                        f"{baseline:.0%} habituellement (calculé sur les seuls instantanés où "
+                        f"tous les collecteurs attendus ont rapporté). Perte de visibilité "
                         f"possible : retrait volontaire, panne, ou simple changement de "
                         f"politique."
                     ),
@@ -1139,14 +1132,13 @@ class BogonDetector(Detector):
             .group_by(["prefix", "origin_asn"])
             .agg(
                 peers=pl.col("peer_asn").n_unique(),
-                collectors=pl.col("collector").unique(),
                 first_seen=pl.col("ts").min(),
                 last_seen=pl.col("ts").max(),
             )
             .collect(engine="streaming")
         )
 
-        events: list[Event] = []
+        candidates: list[dict[str, Any]] = []
         for row in frame.iter_rows(named=True):
             origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
             reasons: list[str] = []
@@ -1156,23 +1148,67 @@ class BogonDetector(Detector):
                 reasons.append(f"AS d'origine réservé ou privé (AS{origin})")
             if not reasons:
                 continue
+            candidates.append(
+                {
+                    "prefix": row["prefix"],
+                    "origin": origin,
+                    "peers": int(row["peers"]),
+                    "first_seen": row["first_seen"],
+                    "last_seen": row["last_seen"],
+                    "reasons": reasons,
+                }
+            )
+        if not candidates:
+            return []
 
-            collectors = sorted(set(row["collectors"]))
+        # Les collecteurs ne sont récupérés que pour les candidats : les
+        # agrégats de tous les préfixes n'ont plus à porter une liste de
+        # collecteurs, qui gonflait inutilement la trame.
+        origin_key = pl.col("origin_asn").cast(pl.Utf8).fill_null("__null__")
+        keys = pl.DataFrame(
+            {
+                "prefix": [candidate["prefix"] for candidate in candidates],
+                "origin_key": [
+                    str(candidate["origin"]) if candidate["origin"] is not None else "__null__"
+                    for candidate in candidates
+                ],
+            }
+        )
+        collector_rows = (
+            context.elements.filter(pl.col("elem_type") == "A")
+            .with_columns(origin_key.alias("origin_key"))
+            .join(keys.lazy(), on=["prefix", "origin_key"], how="semi")
+            .group_by(["prefix", "origin_key"])
+            .agg(collectors=pl.col("collector").unique())
+            .collect(engine="streaming")
+        )
+        collectors_by_key = {
+            (row["prefix"], row["origin_key"]): sorted(set(row["collectors"]))
+            for row in collector_rows.iter_rows(named=True)
+        }
+
+        events: list[Event] = []
+        for candidate in candidates:
+            key = (
+                candidate["prefix"],
+                str(candidate["origin"]) if candidate["origin"] is not None else "__null__",
+            )
+            collectors = collectors_by_key.get(key, [])
             events.append(
                 self.build_event(
                     context=context,
-                    prefix=row["prefix"],
-                    asns=[origin] if origin else [],
-                    first_seen=row["first_seen"],
-                    last_seen=row["last_seen"],
+                    prefix=candidate["prefix"],
+                    asns=[candidate["origin"]] if candidate["origin"] else [],
+                    first_seen=candidate["first_seen"],
+                    last_seen=candidate["last_seen"],
                     score=0.5,
-                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                    confidence=confidence_from_peers(candidate["peers"], len(collectors)),
                     collectors=collectors,
-                    evidence={"reasons": reasons, "peers": int(row["peers"])},
+                    evidence={"reasons": candidate["reasons"], "peers": candidate["peers"]},
                     explanation=(
-                        f"{row['prefix']} apparaît dans la table de routage publique alors que "
-                        f"{' et '.join(reasons)}. Signale généralement une erreur de filtrage "
-                        f"chez un opérateur."
+                        f"{candidate['prefix']} apparaît dans la table de routage publique alors que "
+                        f"{' et '.join(candidate['reasons'])}. Signale généralement une erreur de "
+                        f"filtrage chez un opérateur."
                     ),
                 )
             )
