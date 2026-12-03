@@ -1,0 +1,38 @@
+# Plan — vérification d’équivalence de la détection sur GitHub
+
+## Objectif et garde-fous
+
+Fournir un contrôle manuel, reproductible et sans publication qui compare la
+branche de base à une version candidate sur les mêmes données et le même état
+initial. Les sorties comparées sont les Parquet complets d’événements et
+d’incidents, pas seulement leurs compteurs.
+
+Ce contrôle vérifie l’équivalence entre deux versions exécutées sur le snapshot
+choisi. Il ne reconstitue pas les Parquet historiques des runs `47048512741` et
+`47073105780`, qui ne sont pas disponibles.
+
+## Suivi
+
+- [x] Comparateur exact des tables `events` et `incidents` (schéma et multiensemble
+  des lignes, doublons inclus), exemples de différences lisibles.
+- [x] Workflow manuel avec références Git et jour configurables.
+- [x] Figer une révision Hugging Face unique pour les entrées et caches.
+- [x] Exécuter les deux versions dans des répertoires séparés, sans étape
+  `publish`, `finalize`, notification ni écriture distante.
+- [x] Faire échouer le contrôle si le schéma ou une ligne diffère.
+- [x] Conserver les journaux et le rapport comme artefacts GitHub, y compris en
+  cas d’échec.
+- [ ] Exécuter le workflow sur GitHub avec un jeu de données accessible et
+  confirmer ses permissions, sa durée et son rapport avant d’en faire un
+  contrôle obligatoire de PR.
+
+## Utilisation
+
+Lancer **Vérification équivalence détection** depuis Actions. Indiquer le jour,
+la branche de base (par défaut `main`) et le commit candidat (par défaut le
+commit courant). Le secret `HF_TOKEN` et la variable `HF_DATASET_REPO` doivent
+être configurés comme pour le pipeline.
+
+Une différence est un résultat à examiner, pas une autorisation à mettre à jour
+automatiquement la référence. Le workflow est volontairement manuel, coûte deux
+exécutions de détection, et ne publie jamais les sorties.
