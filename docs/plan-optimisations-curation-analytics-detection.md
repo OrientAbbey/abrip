@@ -128,41 +128,79 @@ MRT de production n’est disponible dans le workspace. Les données synthétiqu
 valident l’orchestration et la parité, mais ne représentent pas un pire cas
 réel en volume ; aucune durée locale n’est présentée comme référence.
 
-**Premier run de profilage (2026-12-03, [run `47173339063`](https://github.com/OrientAbbey/abrip/actions/runs/47173339063)) :** succès pour
-ingestion et curation ; publication des partitions, analytics, détection et
-précalcul ignorés. Volumes et durées globales `etl.curate` visibles dans les
-logs :
+**Premier run (`47173339063`) :** les logs donnaient les volumes, mais pas les
+durées par sous-phase, et le job curation ne fixait pas `POLARS_MAX_THREADS=4`.
+Il est conservé comme mesure historique non comparable.
 
-| Charge | Fichiers MRT updates + RIB | Éléments | Lignes RIB | Durée `etl.curate` |
+**Run de profilage sous configuration contrôlée (2026-12-03, [run `47198223457`](https://github.com/OrientAbbey/abrip/actions/runs/47198223457)) :** succès. Les logs effectifs confirment `POLARS_OOC_MEMORY_BUDGET_MB=1024`, `POLARS_MAX_THREADS=4` et `STAGES=ingest,curate`. Publication ignorée ; dans le job agrégé, analytics, détection, précalcul et publication sont aussi ignorés. Les durées globales ci-dessous sont le temps de l’étape GitHub « Curation » ; les durées de phases viennent des logs de l’application.
+
+| Charge | Fichiers inventoriés | Octets bruts | Éléments | Lignes RIB | Curation |
+|---|---:|---:|---:|---:|---:|
+| Vide (`route-views.jinx`) | 0 | 0 | 0 | 0 | < 1 s |
+| Légère (`rrc19`) | 291 | 472 382 266 | 59 650 291 | 35 291 997 | 18 min 11 s |
+| Intermédiaire (`route-views2`) | 108 | 1 099 494 655 | 248 110 920 | 223 131 697 | 1 h 40 min 10 s |
+| Lourde (`rrc00`) | 291 | 2 850 045 147 | 321 424 822 | 168 127 862 | 1 h 22 min 21 s |
+| Lourde (`route-views.napafrica`) | 108 | 2 006 366 080 | 405 493 519 | 320 884 406 | 2 h 20 min 15 s |
+
+Durées mesurées par sous-phase (secondes) :
+
+| Collecteur | Parsing + normalisation + écriture | Tri | RIB | Catalogue |
 |---|---:|---:|---:|---:|
-| Vide (`route-views.jinx`) | 0 | 0 | 0 | 0 s |
-| Légère (`rrc19`) | 291 + 3 | 59 650 291 | 35 291 997 | 951,25 s |
-| Intermédiaire (`route-views2`) | 108 + RIB | 248 110 920 | 223 131 697 | 3 745,47 s |
-| Lourde (`rrc00`) | 288 + 3 | 321 424 822 | 168 127 862 | 6 801,90 s |
-| Lourde (`route-views.napafrica`) | 96 + 12 | 405 493 519 | 320 884 406 | 7 484,83 s |
+| `rrc19` | 711,879 | 90,333 | 287,756 | 0,037 |
+| `route-views2` | 3 648,426 | 346,693 | 2 014,605 | 0,031 |
+| `rrc00` | 3 313,470 | 444,666 | 1 182,753 | 0,072 |
+| `route-views.napafrica` | 5 072,523 | 852,729 | 2 488,446 | 0,116 |
 
-Les messages de fin de parsing/normalisation/écriture situent cette phase à
-environ 4 670 s pour `rrc00`, 4 511 s pour `route-views.napafrica`,
-2 262 s pour `route-views2` et 622 s pour `rrc19`. Le formatter console texte
-masqueait les champs ajoutés uniquement via `extra` : les durées de tri, RIB,
-catalogue, inventaire et nettoyage ne sont donc pas récupérables pour ce run.
-Le code a été ajusté pour inclure les mesures dans les messages lisibles et
-garder les champs structurés.
+**Lecture et limites :** parsing/normalisation/écriture est le plus gros bloc
+pour trois collecteurs sur quatre ; pour `rrc00`, le RIB est également
+substantiel. Les durées des sous-phases s’additionnent presque au temps de
+l’étape GitHub ; inventaire et catalogue sont négligeables à cette échelle.
+Les deux jobs les plus lourds ont encore émis
+`POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` malgré la configuration
+contrôlée : à investiguer avant de conclure sur le parallélisme. Ce run donne
+un profil de référence descriptif avec la configuration attendue, mais pas
+encore une mesure répétée ni une preuve de gain par rapport à l’historique.
+La parité ligne par ligne n’est pas démontrée : les Parquet complets n’ont pas
+été conservés comme référence. Aucune optimisation n’est choisie à ce stade ;
+garder ce relevé comme référence détaillée avant toute comparaison.
 
-**Limites et décision :** le job de curation du workflow n’avait pas
-`POLARS_MAX_THREADS=4` dans son environnement (contrairement au job agrégé).
-Le budget OOC était bien à 1 024 Mo. Les durées de ce run sont des mesures
-descriptives, mais ne constituent pas une référence comparable sous les
-garde-fous ; aucun gain ni régression ne peut être conclu. Les logs `rrc00` et
-`route-views.napafrica` signalent aussi
-`POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` ; à investiguer sans changer
-les règles métier. Le workflow de curation fixe maintenant `POLARS_MAX_THREADS=4`.
-Relancer le profil avant de choisir une optimisation.
+**Validation de l’instrumentation :** suite ciblée curation parallèle/RIB/
+déploiement **39 réussis**, Ruff et mypy ciblés réussis. La suite complète
+antérieure avait **1 037 réussis, 3 ignorés**.
 
-**Validation locale de l’instrumentation précédente :** suite complète
-**1 037 réussis, 3 ignorés**, Ruff et mypy ciblés réussis ; tests de curation
-parallèle/RIB/déploiement **39 réussis**. Après rendre les durées visibles dans
-les logs console, relancer les tests ciblés avant le prochain profil.
+### Exécution du plan après profilage
+
+- [x] Vérifier les artefacts du run `47198223457` : aucun artefact n’a été
+  conservé. Les partitions écrites par la curation étaient éphémères ; la
+  comparaison détaillée avant/après n’est donc pas possible avec ce run.
+- [x] Vérifier l’environnement réel et les étapes : OOC 1 024 Mo, 4 threads
+  Polars, ingestion/curation seules ; aucune publication, analytics ou
+  détection.
+- [x] Examiner le warning de threads : `docs/plan-optimisations.md` § O10 le
+  documente déjà comme symptôme connu du tri out-of-core ; ne pas augmenter
+  `POLARS_MAX_BLOCKING_THREAD_COUNT` ni modifier les garde-fous. Son émission
+  après le log parsing/écriture et avant la fin des phases est compatible avec
+  le tri, sans établir à elle seule l’opération exacte.
+- [x] Ajouter un mécanisme opt-in de conservation temporaire des partitions
+  curées, distinct de la publication métier : option manuelle désactivée par
+  défaut, refus explicite d’analytics/détection/précalcul/publication, manifeste
+  par collecteur, artefacts de trois jours. Tests du workflow et de curation :
+  **40 réussis**.
+- [ ] Avant de déclencher ce mode, vérifier la taille réelle par collecteur et
+  le quota/coût de stockage du dépôt. Le run d’agrégation `47198223457` a
+  téléchargé environ **10,18 Go** de partitions curées pour toute la journée ;
+  l’accès disponible ne permet pas de confirmer le quota de stockage Actions.
+  Ne pas envoyer ces données dans un artefact sans cette vérification.
+- [ ] Capturer sous le même commit les sorties brutes de référence des cas
+  vide, léger, intermédiaire et lourds, puis vérifier qu’elles sont
+  téléchargeables et complètes avant tout changement d’algorithme.
+- [ ] Décomposer le bloc parsing/normalisation/écriture avec une mesure bornée
+  (sans chronométrage par enregistrement), puis choisir la seule sous-phase à
+  optimiser sur la base des mesures.
+- [ ] Pour chaque changement candidat, comparer exactement les Parquet de
+  référence et de test (schéma, types, multiplicité et valeurs), et mesurer
+  mémoire, disque temporaire et durée sur la matrice complète. Ne passer à
+  analytics qu’après ces critères.
 
 ### Phase 2 — Analytics (priorité P1)
 

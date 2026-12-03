@@ -33,6 +33,11 @@ on:
         description: "Durée maximale par job (borne courte pour une mesure, 360 en production)"
         required: false
         default: "360"
+      preserve_curation_reference:
+        description: "Conserver temporairement les Parquet curés comme artefact (mesure sans publication)"
+        required: false
+        type: boolean
+        default: false
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -121,6 +126,7 @@ jobs:
       JOUR: ${{ matrix.day }}
       COLLECTEUR: ${{ matrix.collector }}
       STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
+      PRESERVE_CURATION_REFERENCE: ${{ inputs.preserve_curation_reference }}
     steps:
       - uses: actions/checkout@v7
 
@@ -138,6 +144,17 @@ jobs:
               *) echo "Phase inconnue : $phase"; exit 1 ;;
             esac
           done
+          if [[ "$PRESERVE_CURATION_REFERENCE" == "true" ]]; then
+            case ",$STAGES," in
+              *,curate,*) ;;
+              *) echo "La conservation de référence exige la phase curate."; exit 1 ;;
+            esac
+            for phase in analytics detect precompute publish; do
+              case ",$STAGES," in
+                *,"$phase",*) echo "La conservation de référence interdit la phase $phase."; exit 1 ;;
+              esac
+            done
+          fi
 
       - name: "0/3 Vérifier la place disque"
         run: |
@@ -161,6 +178,52 @@ jobs:
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage curate --collectors "$COLLECTEUR" --no-manifest
+
+      - name: Préparer le manifeste de référence curation
+        if: ${{ inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}
+        env:
+          REFERENCE_DIR: ${{ runner.temp }}/curation-reference
+        run: |
+          mkdir -p "$REFERENCE_DIR"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["ABRIP_DATA_DIR"]) / "curated"
+          files = []
+          for table in ("bgp_elements", "rib_snapshots"):
+              partition = root / table / f"date={os.environ['JOUR']}" / f"collector={os.environ['COLLECTEUR']}"
+              for path in sorted(partition.rglob("*.parquet")) if partition.exists() else ():
+                  files.append({
+                      "path": path.relative_to(root).as_posix(),
+                      "size_bytes": path.stat().st_size,
+                  })
+          manifest = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+              "date": os.environ["JOUR"],
+              "collector": os.environ["COLLECTEUR"],
+              "tables": ["bgp_elements", "rib_snapshots"],
+              "files": files,
+          }
+          target = Path(os.environ["REFERENCE_DIR"]) / "manifest.json"
+          target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Manifeste de référence : {len(files)} fichiers Parquet")
+          PY
+
+      - name: Conserver les partitions curées de référence
+        if: ${{ success() && inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: curation-reference-${{ env.JOUR }}-${{ env.COLLECTEUR }}
+          path: |
+            ${{ runner.temp }}/curation-reference/manifest.json
+            ${{ env.ABRIP_DATA_DIR }}/curated/bgp_elements/date=${{ env.JOUR }}/collector=${{ env.COLLECTEUR }}
+            ${{ env.ABRIP_DATA_DIR }}/curated/rib_snapshots/date=${{ env.JOUR }}/collector=${{ env.COLLECTEUR }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
       - name: "2,5/3 Vérifier la place disque après curation"
         if: ${{ contains(env.STAGES, 'curate') }}

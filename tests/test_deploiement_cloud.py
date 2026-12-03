@@ -127,6 +127,36 @@ def test_pipeline_par_jour_et_collecteur():
     assert "ABRIP_TEST_MRT_PATH" in parsers
 
 
+def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(pipeline)
+    workflow_dispatch = valeur.get("on", valeur.get(True))["workflow_dispatch"]
+    saisie = workflow_dispatch["inputs"]["preserve_curation_reference"]
+    collecteur = valeur["jobs"]["curer_collecteur"]
+    validation = next(
+        step for step in collecteur["steps"] if step.get("name") == "Valider les phases demandées"
+    )
+    sauvegarde = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Conserver les partitions curées de référence"
+    )
+
+    assert saisie["type"] == "boolean" and saisie["default"] is False
+    assert "PRESERVE_CURATION_REFERENCE" in collecteur["env"]
+    assert "La conservation de référence exige la phase curate." in validation["run"]
+    assert "La conservation de référence interdit la phase $phase." in validation["run"]
+    assert sauvegarde["if"] == (
+        "${{ success() && inputs.preserve_curation_reference && "
+        "contains(env.STAGES, 'curate') }}"
+    )
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert sauvegarde["with"]["retention-days"] == 3
+    assert sauvegarde["with"]["compression-level"] == 0
+    assert "manifest.json" in sauvegarde["with"]["path"]
+    assert "rib_snapshots" in sauvegarde["with"]["path"]
+
+
 def test_chaque_phase_est_une_etape_visible():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):
