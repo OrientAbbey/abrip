@@ -328,7 +328,11 @@ def curate_day(
 
     input_bytes = sum(path.stat().st_size for path, _, _ in files if path.is_file())
     log.info(
-        "curation: entrées inventoriées",
+        "curation: entrées inventoriées date=%s discovery_s=%.3f fichiers=%d octets=%d",
+        day.isoformat(),
+        discovery_seconds,
+        len(files),
+        input_bytes,
         extra={
             "event": "curation_inputs_ready",
             "date": day.isoformat(),
@@ -353,7 +357,11 @@ def curate_day(
         counts = _write_elements_parallele(settings, day, grouped)
         parse_seconds = time.perf_counter() - parse_started
         log.info(
-            "curation: parsing, normalisation et écriture terminés",
+            "curation: parsing, normalisation et écriture terminés "
+            "duration_s=%.3f fichiers=%d éléments=%d",
+            parse_seconds,
+            len(files),
+            sum(counts.values()),
             extra={
                 "event": "curation_parse_write_finished",
                 "duration_s": round(parse_seconds, 3),
@@ -368,10 +376,14 @@ def curate_day(
             totals["elements"] += outcome.elements
             totals["rib_rows"] += outcome.rib_rows
             log.info(
-                "collecteur curé: collecteur=%s éléments=%d lignes_rib=%d",
+                "collecteur curé: collecteur=%s éléments=%d lignes_rib=%d "
+                "tri_s=%.3f rib_s=%.3f catalogue_s=%.3f",
                 outcome.collector,
                 outcome.elements,
                 outcome.rib_rows,
+                outcome.sort_seconds,
+                outcome.rib_seconds,
+                register_seconds,
                 extra={
                     "collecteur": outcome.collector,
                     "elements": outcome.elements,
@@ -439,7 +451,12 @@ def curate_day(
             parse_seconds = time.perf_counter() - parse_started
             totals["elements"] += rows_written
             log.info(
-                "curation: parsing, normalisation et écriture terminés",
+                "curation: parsing, normalisation et écriture terminés "
+                "collecteur=%s duration_s=%.3f fichiers=%d éléments=%d",
+                collector,
+                parse_seconds,
+                len(entries),
+                rows_written,
                 extra={
                     "event": "curation_parse_write_finished",
                     "collector": collector,
@@ -476,7 +493,14 @@ def curate_day(
             rib_seconds = time.perf_counter() - rib_started
             totals["rib_rows"] += rib_rows
             log.info(
-                "curation: sous-phases collecteur terminées",
+                "curation: sous-phases collecteur terminées collecteur=%s "
+                "tri_s=%.3f rib_s=%.3f catalogue_s=%.3f éléments=%d lignes_rib=%d",
+                collector,
+                sort_seconds,
+                rib_seconds,
+                catalog_seconds,
+                rows_written,
+                rib_rows,
                 extra={
                     "event": "curation_collector_phases_finished",
                     "collector": collector,
@@ -501,10 +525,12 @@ def curate_day(
     cleanup_seconds = time.perf_counter() - cleanup_started
 
     log.info(
-        "journée curée: date=%s éléments=%d lignes_rib=%d",
+        "journée curée: date=%s éléments=%d lignes_rib=%d duration_s=%.3f nettoyage_s=%.3f",
         day.isoformat(),
         totals["elements"],
         totals["rib_rows"],
+        time.perf_counter() - day_started,
+        cleanup_seconds,
         extra={
             "event": "curation_day_finished",
             "date": day.isoformat(),

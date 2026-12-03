@@ -112,6 +112,7 @@ jobs:
       ABRIP_ETL__SORT_PARTITIONS: "true"
       ABRIP_ETL__SORT_ENGINE: polars
       POLARS_OOC_MEMORY_BUDGET_MB: "1024"
+      POLARS_MAX_THREADS: "4"
       # Un seul collecteur par runner : la phase parallèle de O5 n'est pas
       # utile ici (et le budget OOC reste d'un seul processus).
       ABRIP_ETL__COLLECTOR_WORKERS: "1"

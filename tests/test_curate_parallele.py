@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
@@ -149,7 +150,10 @@ def _curer_et_resumer(tmp_path: Path, workers: int, monkeypatch) -> tuple[dict, 
     return totaux, catalog
 
 
-def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(tmp_path, monkeypatch):
+def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="abrip.etl.curate")
     _ExecuteurSynchrone.appels.clear()
 
     totaux, catalog = _curer_et_resumer(tmp_path / "parallele", 3, monkeypatch)
@@ -159,6 +163,10 @@ def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(tmp_path, mo
     # Un pool de parsing borné par _PARALLELE_MAX, puis un pool de tri borné par
     # collector_workers : les deux phases ne dépassent pas leur budget.
     assert sorted(_ExecuteurSynchrone.appels) == [3, 4]
+    assert "duration_s=" in caplog.text
+    assert "tri_s=" in caplog.text
+    assert "rib_s=" in caplog.text
+    assert "catalogue_s=" in caplog.text
     for collecteur in ("rrc00", "rrc01", "rrc02"):
         target = (
             tmp_path

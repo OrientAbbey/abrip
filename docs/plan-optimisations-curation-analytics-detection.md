@@ -128,12 +128,41 @@ MRT de production n’est disponible dans le workspace. Les données synthétiqu
 valident l’orchestration et la parité, mais ne représentent pas un pire cas
 réel en volume ; aucune durée locale n’est présentée comme référence.
 
-**Validation locale de l’instrumentation (2026-12-03) :** Ruff et mypy ciblés
-réussis ; tests curation parallèle/RIB/déploiement **39 réussis** ; suite
-complète **1 037 réussis, 3 ignorés**. Ces tests valident le code et la parité
-locale du chemin parallèle/séquentiel, mais ne mesurent pas les performances
-sur un snapshot MRT de production. Les mesures détaillées seront exploitables
-au prochain run de curation utilisant ces changements.
+**Premier run de profilage (2026-12-03, [run `47173339063`](https://github.com/OrientAbbey/abrip/actions/runs/47173339063)) :** succès pour
+ingestion et curation ; publication des partitions, analytics, détection et
+précalcul ignorés. Volumes et durées globales `etl.curate` visibles dans les
+logs :
+
+| Charge | Fichiers MRT updates + RIB | Éléments | Lignes RIB | Durée `etl.curate` |
+|---|---:|---:|---:|---:|
+| Vide (`route-views.jinx`) | 0 | 0 | 0 | 0 s |
+| Légère (`rrc19`) | 291 + 3 | 59 650 291 | 35 291 997 | 951,25 s |
+| Intermédiaire (`route-views2`) | 108 + RIB | 248 110 920 | 223 131 697 | 3 745,47 s |
+| Lourde (`rrc00`) | 288 + 3 | 321 424 822 | 168 127 862 | 6 801,90 s |
+| Lourde (`route-views.napafrica`) | 96 + 12 | 405 493 519 | 320 884 406 | 7 484,83 s |
+
+Les messages de fin de parsing/normalisation/écriture situent cette phase à
+environ 4 670 s pour `rrc00`, 4 511 s pour `route-views.napafrica`,
+2 262 s pour `route-views2` et 622 s pour `rrc19`. Le formatter console texte
+masqueait les champs ajoutés uniquement via `extra` : les durées de tri, RIB,
+catalogue, inventaire et nettoyage ne sont donc pas récupérables pour ce run.
+Le code a été ajusté pour inclure les mesures dans les messages lisibles et
+garder les champs structurés.
+
+**Limites et décision :** le job de curation du workflow n’avait pas
+`POLARS_MAX_THREADS=4` dans son environnement (contrairement au job agrégé).
+Le budget OOC était bien à 1 024 Mo. Les durées de ce run sont des mesures
+descriptives, mais ne constituent pas une référence comparable sous les
+garde-fous ; aucun gain ni régression ne peut être conclu. Les logs `rrc00` et
+`route-views.napafrica` signalent aussi
+`POLARS_MAX_BLOCKING_THREAD_COUNT reached (512)` ; à investiguer sans changer
+les règles métier. Le workflow de curation fixe maintenant `POLARS_MAX_THREADS=4`.
+Relancer le profil avant de choisir une optimisation.
+
+**Validation locale de l’instrumentation précédente :** suite complète
+**1 037 réussis, 3 ignorés**, Ruff et mypy ciblés réussis ; tests de curation
+parallèle/RIB/déploiement **39 réussis**. Après rendre les durées visibles dans
+les logs console, relancer les tests ciblés avant le prochain profil.
 
 ### Phase 2 — Analytics (priorité P1)
 
