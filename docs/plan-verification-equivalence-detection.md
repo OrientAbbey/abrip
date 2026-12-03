@@ -22,9 +22,20 @@ choisi. Il ne reconstitue pas les Parquet historiques des runs `47048512741` et
 - [x] Faire échouer le contrôle si le schéma ou une ligne diffère.
 - [x] Conserver les journaux et le rapport comme artefacts GitHub, y compris en
   cas d’échec.
-- [ ] Exécuter le workflow sur GitHub avec un jeu de données accessible et
-  confirmer ses permissions, sa durée et son rapport avant d’en faire un
-  contrôle obligatoire de PR.
+- [ ] Exécuter le workflow sur GitHub avec un jour dont la partition curée est
+  présente et confirmer son rapport avant d’en faire un contrôle obligatoire.
+
+## Premier lancement GitHub
+
+- `47139388480` : le checkout a échoué car la référence candidate était un hash
+  abrégé ; relancé avec le SHA complet.
+- `47140860919` : checkout et installation réussis, mais le run n’a pas pu
+  comparer les sorties. La détection de base s’est arrêtée car la partition
+  `curated/bgp_elements` du jour `2026-12-02` n’était pas présente dans le
+  snapshot Hugging Face téléchargé. Aucun résultat métier n’a été produit et
+  rien n’a été publié.
+- À faire pour la prochaine tentative : choisir un jour effectivement présent
+  dans les données curées, puis relancer avec un SHA candidat complet.
 
 ## Utilisation
 
