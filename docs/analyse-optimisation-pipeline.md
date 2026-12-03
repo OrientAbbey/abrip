@@ -932,15 +932,16 @@ résiduelle dans le moteur de détection : conserver des millions d'objets
 `Event` Python et leurs trames simultanément fait dépasser le budget avant la
 fin de `visibility_drop`. Le correctif `c2c071e` a libéré les objets `Event` par détecteur après
 conversion en trame Polars et n'a conservé que les champs légers nécessaires
-à la corrélation.
+à la corrélation. Le correctif `374e5e8` a ensuite écrit ces trames sur disque
+temporaire par détecteur.
 
-**Run `46974420561` : même échec après `churn_spike`, pendant `visibility_drop`.**
-Avec `c2c071e`, `churn_spike` termine de nouveau `status=ok`
-(`2 042 417` fenêtres retenues), puis `visibility_drop` démarre et Polars
-interrompt le processus avec le même garde-fou mémoire (`SIGABRT: 6`). Le pic
-cgroup observé est `15 878 270 976` octets (~14,79 Gio), le RSS d'arbre a
-atteint `14 568 071 168` octets, avec `oom=0`, `oom_kill=0` et
-`oom_group_kill=0`; l'espace disque libre a chuté jusqu'à ~48,4 Go. La
-trame churn convertie reste en mémoire dans le moteur ; le correctif suivant
-l'écrit sur disque temporaire par détecteur pour supprimer ce pic résiduel.
-La validation cloud reste à faire.
+**Runs `46974420561` et `46990704698` : échec dans `visibility_drop`.** Dans les
+deux runs, `churn_spike` termine `status=ok` (`2 042 417` fenêtres retenues).
+Le run `46990704698` confirme l'effet du spill disque : le RSS retombe à
+~1,3 Gio après churn, mais `visibility_drop` provoque ensuite un `SIGABRT`
+Polars (pic cgroup `15 896 551 424` octets, RSS max `15 160 565 760` octets,
+`oom=0`, `oom_kill=0`, `oom_group_kill=0`). Le goulot se situe dans la
+matérialisation de la grande trame `(snapshot_ts, prefix)` du détecteur de
+visibilité. Le correctif en cours retire la colonne `collectors` de cette
+trame et ne récupère les collecteurs que pour les événements candidats ; la
+validation cloud reste à faire.

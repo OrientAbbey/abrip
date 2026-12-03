@@ -948,9 +948,9 @@ class VisibilityDropDetector(Detector):
         min_collectors = int(self.config.get("min_collectors", 2))
         min_baseline = float(self.config.get("min_baseline_ratio", 0.30))
 
-        # L7 — un collecteur qui cesse de rapporter (panne de collecte, écart
-        # d'ingestion) ne doit pas être confondu avec une vraie perte de
-        # visibilité du préfixe : on l'exclut du dénominateur plutôt que de
+        # L7 ? un collecteur qui cesse de rapporter (panne de collecte, ?cart
+        # d'ingestion) ne doit pas ?tre confondu avec une vraie perte de
+        # visibilit? du pr?fixe : on l'exclut du d?nominateur plut?t que de
         # laisser son absence faire chuter artificiellement le ratio.
         rib = self._active_rib(context)
 
@@ -968,7 +968,6 @@ class VisibilityDropDetector(Detector):
             .group_by(["snapshot_ts", "prefix"])
             .agg(
                 peers_seeing=pl.col("vantage").n_unique(),
-                collectors=pl.col("collector").unique(),
                 collectors_seeing=pl.col("collector").n_unique(),
                 origin_asn=pl.col("origin_asn").mode().first(),
             )
@@ -984,9 +983,9 @@ class VisibilityDropDetector(Detector):
 
         if per_snapshot_total.is_empty():
             return []
-        # Nombre de collecteurs attendus : le maximum observé sur la fenêtre.
-        # Un instantané qui en réunit moins a un dénominateur structurellement
-        # réduit — il ne doit ni fonder la référence, ni être jugé en baisse.
+        # Nombre de collecteurs attendus : le maximum observ? sur la fen?tre.
+        # Un instantan? qui en r?unit moins a un d?nominateur structurellement
+        # r?duit ? il ne doit ni fonder la r?f?rence, ni ?tre jug? en baisse.
         expected_collectors = int(cast(Any, per_snapshot_total["collectors_active"].max()) or 0)
         gap_snapshots = set(
             per_snapshot_total.filter(pl.col("collectors_active") < expected_collectors)
@@ -997,19 +996,26 @@ class VisibilityDropDetector(Detector):
         frame = (
             seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left")
             .with_columns((pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio"))
-            .sort("snapshot_ts")
+            .select(
+                "snapshot_ts",
+                "prefix",
+                "peers_seeing",
+                "collectors_seeing",
+                "origin_asn",
+                "ratio",
+            )
             .collect(engine="streaming")
         )
         if frame.is_empty():
             return []
 
-        events: list[Event] = []
+        candidates: list[dict[str, Any]] = []
         for prefix, group in frame.group_by("prefix"):
             prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
             rows = group.sort("snapshot_ts").to_dicts()
-            # Les instantanés incomplets ne participent ni à la référence ni à
-            # la détection d'une baisse : ils ne racontent rien sur le préfixe,
-            # seulement sur l'état de la collecte à cet instant.
+            # Les instantan?s incomplets ne participent ni ? la r?f?rence ni ?
+            # la d?tection d'une baisse : ils ne racontent rien sur le pr?fixe,
+            # seulement sur l'?tat de la collecte ? cet instant.
             usable = [r for r in rows if r["snapshot_ts"] not in gap_snapshots]
             if len(usable) < 3:
                 continue
@@ -1028,38 +1034,75 @@ class VisibilityDropDetector(Detector):
                 ):
                     continue
                 drop = 1 - (ratio / baseline if baseline else 1)
-                origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
-                events.append(
-                    self.build_event(
-                        context=context,
-                        prefix=prefix_str,
-                        asns=[origin] if origin else [],
-                        first_seen=row["snapshot_ts"],
-                        last_seen=row["snapshot_ts"] + timedelta(hours=8),
-                        score=min(0.7, 0.3 + drop * 0.5),
-                        confidence=(
-                            Confidence.MEDIUM
-                            if int(row["collectors_seeing"]) >= min_collectors
-                            else Confidence.LOW
-                        ),
-                        collectors=sorted(set(row["collectors"])),
-                        evidence={
-                            "visibility_ratio": round(ratio, 3),
-                            "baseline_ratio": round(baseline, 3),
-                            "relative_drop": round(drop, 3),
-                            "collectors_seeing": int(row["collectors_seeing"]),
-                            "collectors_expected": expected_collectors,
-                            "excluded_gap_snapshots": len(rows) - len(usable),
-                        },
-                        explanation=(
-                            f"{prefix_str} n'est plus vu que par {ratio:.0%} des peers contre "
-                            f"{baseline:.0%} habituellement (calculé sur les seuls instantanés où "
-                            f"tous les collecteurs attendus ont rapporté). Perte de visibilité "
-                            f"possible : retrait volontaire, panne, ou simple changement de "
-                            f"politique."
-                        ),
-                    )
+                candidates.append(
+                    {
+                        "prefix": prefix_str,
+                        "snapshot_ts": row["snapshot_ts"],
+                        "peers_seeing": int(row["peers_seeing"]),
+                        "collectors_seeing": int(row["collectors_seeing"]),
+                        "origin_asn": row["origin_asn"],
+                        "ratio": ratio,
+                        "baseline": baseline,
+                        "drop": drop,
+                        "excluded_gap_snapshots": len(rows) - len(usable),
+                    }
                 )
+
+        if not candidates:
+            return []
+
+        collector_rows = (
+            rib.filter(
+                pl.col("prefix").is_in([c["prefix"] for c in candidates])
+                & pl.col("snapshot_ts").is_in([c["snapshot_ts"] for c in candidates])
+            )
+            .group_by(["snapshot_ts", "prefix"])
+            .agg(collectors=pl.col("collector").unique())
+            .collect(engine="streaming")
+        )
+        collectors_by_key = {
+            (row["snapshot_ts"], row["prefix"]): sorted(set(row["collectors"]))
+            for row in collector_rows.iter_rows(named=True)
+        }
+
+        events: list[Event] = []
+        for candidate in candidates:
+            origin = int(candidate["origin_asn"]) if candidate["origin_asn"] is not None else None
+            collectors = collectors_by_key.get((candidate["snapshot_ts"], candidate["prefix"]), [])
+            ratio = float(candidate["ratio"])
+            baseline = float(candidate["baseline"])
+            drop = float(candidate["drop"])
+            events.append(
+                self.build_event(
+                    context=context,
+                    prefix=candidate["prefix"],
+                    asns=[origin] if origin else [],
+                    first_seen=candidate["snapshot_ts"],
+                    last_seen=candidate["snapshot_ts"] + timedelta(hours=8),
+                    score=min(0.7, 0.3 + drop * 0.5),
+                    confidence=(
+                        Confidence.MEDIUM
+                        if int(candidate["collectors_seeing"]) >= min_collectors
+                        else Confidence.LOW
+                    ),
+                    collectors=collectors,
+                    evidence={
+                        "visibility_ratio": round(ratio, 3),
+                        "baseline_ratio": round(baseline, 3),
+                        "relative_drop": round(drop, 3),
+                        "collectors_seeing": int(candidate["collectors_seeing"]),
+                        "collectors_expected": expected_collectors,
+                        "excluded_gap_snapshots": int(candidate["excluded_gap_snapshots"]),
+                    },
+                    explanation=(
+                        f"{candidate['prefix']} n'est plus vu que par {ratio:.0%} des peers contre "
+                        f"{baseline:.0%} habituellement (calcul? sur les seuls instantan?s o? "
+                        f"tous les collecteurs attendus ont rapport?). Perte de visibilit? "
+                        f"possible : retrait volontaire, panne, ou simple changement de "
+                        f"politique."
+                    ),
+                )
+            )
         return events
 
     @staticmethod
