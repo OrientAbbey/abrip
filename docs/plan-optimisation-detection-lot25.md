@@ -45,6 +45,17 @@ sa preuve de validation avant de lancer un nouveau run cloud.
 - [x] Restaurer les accents UTF-8 des commentaires et de `explanation`.
 - [x] Test d'équivalence : événements identiques à l'ancienne implémentation
       avec plusieurs collecteurs, des trous d'instantanés et des ratios nuls.
+- [x] Constat du run `47017809255` : le seul calcul lazy ne suffit pas, le
+      `group_by (snapshot_ts, prefix)` atteint encore le seuil d'abandon mémoire
+      de Polars. Partitionner le calcul par préfixe.
+- [x] Écrire une projection compacte de la RIB sur disque avant les agrégats.
+- [x] Répartir les préfixes en lots avec DuckDB (`PARTITION_BY`), chaque préfixe
+      restant entièrement dans un seul lot : médiane, mode et comptes identiques
+      au calcul global.
+- [x] Matérialiser une seule fois l'ensemble des collecteurs actifs au lieu de
+      relancer l'agrégation sur tout le flux d'éléments.
+- [x] Test d'équivalence sur 160 préfixes, 8 instantanés, 3 collecteurs et un
+      trou de collecteur (plusieurs lots effectifs).
 
 ### P0.3 — Corrélation indexée par préfixe
 
@@ -121,8 +132,8 @@ sa preuve de validation avant de lancer un nouveau run cloud.
 - [x] Ruff format/check sur les fichiers modifiés.
 - [x] mypy sur les fichiers modifiés.
 - [x] Tests ciblés détection/équivalence/persistance.
-- [ ] Suite complète locale verte.
-- [ ] Commit et push sur `fix/trace-detection-memoire`.
+- [x] Suite complète verte (CI Linux, run `47017787550`).
+- [x] Commit `2b6c572` et push sur `fix/trace-detection-memoire`.
 - [ ] Run cloud `analytics,detect` sur `2026-11-20`, suivi jusqu'à conclusion.
 - [ ] Analyse des artefacts : mémoire cgroup/RSS, disque, marqueurs de chaque
       détecteur, corrélation et persistance.
@@ -136,3 +147,7 @@ sa preuve de validation avant de lancer un nouveau run cloud.
 - [x] P0/P1/P2 implémentés localement : dataplane sur disque, `visibility_drop`
       lazy, corrélation indexée, persistance streamée, `bogon` ciblé, accents.
 - [x] Ruff, mypy et 112 tests ciblés verts.
+- [x] CI complète verte : 1038 tests, lint, types, frontend et parcours navigateur
+      (run `47017787550`).
+- [x] Commit `2b6c572` poussé sur `fix/trace-detection-memoire`.
+- [ ] Run cloud `analytics,detect` `47017809255` en cours.

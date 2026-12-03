@@ -31,6 +31,144 @@ log = get_logger(__name__)
 
 _CHURN_INPUT_BATCH_ROWS = 500_000
 
+# Cible de groupes (instantané, préfixe) par lot du détecteur de visibilité.
+# Un lot trop gros fait dépasser le seuil d'abandon mémoire de Polars ; trop de
+# lots multiplient les lectures du fichier projeté. 5 millions de groupes tient
+# largement sous le seuil du runner tout en gardant un nombre de lots raisonnable.
+_VISIBILITY_BUCKET_TARGET_GROUPS = 5_000_000
+_VISIBILITY_MIN_BUCKETS = 4
+_VISIBILITY_MAX_BUCKETS = 256
+
+
+def _sql_path(path: Path) -> str:
+    """Échappe un chemin pour une chaîne SQL DuckDB (les chemins Windows sont normalisés)."""
+    return path.as_posix().replace("'", "''")
+
+
+def _visibility_bucket_count(projected: pl.LazyFrame) -> int:
+    """Dimensionne les lots à partir du nombre approximatif de groupes.
+
+    ``approx_n_unique`` tient dans une mémoire constante : compter exactement les
+    couples (instantané, préfixe) demanderait précisément la mémoire qu'on cherche
+    à éviter.
+    """
+    counts = projected.select(
+        pl.col("prefix").approx_n_unique().alias("prefixes"),
+        pl.col("snapshot_ts").approx_n_unique().alias("snapshots"),
+    ).collect(engine="streaming")
+    prefixes = int(counts["prefixes"][0] or 0)
+    snapshots = int(counts["snapshots"][0] or 0)
+    groups = prefixes * snapshots
+    if groups <= 0:
+        return _VISIBILITY_MIN_BUCKETS
+    buckets = (groups + _VISIBILITY_BUCKET_TARGET_GROUPS - 1) // _VISIBILITY_BUCKET_TARGET_GROUPS
+    n_buckets = max(_VISIBILITY_MIN_BUCKETS, min(_VISIBILITY_MAX_BUCKETS, buckets))
+    log.info(
+        "visibilité: partitionnement par préfixe",
+        extra={
+            "event": "visibility_drop_partition",
+            "prefixes": prefixes,
+            "snapshots": snapshots,
+            "estimated_groups": groups,
+            "buckets": n_buckets,
+        },
+    )
+    return n_buckets
+
+
+def _partition_prefixes(source: Path, dest: Path, buckets: int) -> None:
+    """Répartit la projection RIB en ``buckets`` fichiers par hash de préfixe.
+
+    DuckDB écrit en flux et déborde sur disque : ce passage ne charge jamais la
+    trame complète. Toutes les lignes d'un préfixe atterrissent dans le même lot,
+    ce qui rend le calcul par lot exactement équivalent au calcul global.
+    """
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        temp_dir = dest.parent / "duckdb-tmp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        con.execute("SET memory_limit='2GB'")
+        con.execute("SET threads=4")
+        con.execute(f"SET temp_directory='{_sql_path(temp_dir)}'")
+        con.execute(
+            f"COPY (SELECT *, hash(prefix) % {buckets} AS bucket "
+            f"FROM read_parquet('{_sql_path(source)}')) "
+            f"TO '{_sql_path(dest)}' "
+            "(FORMAT parquet, PARTITION_BY (bucket), OVERWRITE_OR_IGNORE)"
+        )
+    finally:
+        con.close()
+
+
+def _visibility_candidates(
+    rib: pl.LazyFrame,
+    per_snapshot_total: pl.DataFrame,
+    gap_snapshots: set[Any],
+    *,
+    relative_drop: float,
+    min_collectors: int,
+    min_baseline: float,
+) -> pl.DataFrame:
+    """Calcule les candidats d'un lot de préfixes (code identique au calcul global)."""
+    # Un même ASN peut alimenter plusieurs collecteurs : l'unité de comptage est
+    # le couple (collecteur, peer), sinon le ratio est structurellement faux.
+    seen = (
+        rib.with_columns(
+            (pl.col("collector").cast(pl.Utf8) + "/" + pl.col("peer_asn").cast(pl.Utf8)).alias(
+                "vantage"
+            )
+        )
+        .group_by(["snapshot_ts", "prefix"])
+        .agg(
+            peers_seeing=pl.col("vantage").n_unique(),
+            collectors_seeing=pl.col("collector").n_unique(),
+            origin_asn=pl.col("origin_asn").mode().first(),
+        )
+    )
+    base = seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left").with_columns(
+        (pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio")
+    )
+    total_rows = base.group_by("prefix").agg(total_rows=pl.len())
+    usable = base.filter(~pl.col("snapshot_ts").is_in(gap_snapshots))
+    stats = (
+        usable.group_by("prefix")
+        .agg(
+            usable_rows=pl.len(),
+            baseline=pl.col("ratio").median(),
+        )
+        .join(total_rows, on="prefix", how="inner")
+        .filter((pl.col("usable_rows") >= 3) & (pl.col("baseline") >= min_baseline))
+    )
+
+    return (
+        usable.join(stats, on="prefix", how="inner")
+        .with_columns(pl.col("ratio").fill_null(0.0).alias("ratio_effective"))
+        .filter(
+            (pl.col("ratio_effective") < pl.col("baseline") * (1 - relative_drop))
+            & ((pl.col("collectors_seeing") == 0) | (pl.col("collectors_seeing") >= min_collectors))
+        )
+        .with_columns(
+            (1 - (pl.col("ratio_effective") / pl.col("baseline"))).alias("drop"),
+            (pl.col("total_rows") - pl.col("usable_rows"))
+            .cast(pl.Int64)
+            .alias("excluded_gap_snapshots"),
+        )
+        .select(
+            "prefix",
+            "snapshot_ts",
+            "peers_seeing",
+            "collectors_seeing",
+            "origin_asn",
+            "ratio_effective",
+            "baseline",
+            "drop",
+            "excluded_gap_snapshots",
+        )
+        .collect(engine="streaming")
+    )
+
 
 class MoasDetector(Detector):
     """Un même préfixe annoncé avec plusieurs AS d'origine sur la même fenêtre.
@@ -957,21 +1095,6 @@ class VisibilityDropDetector(Detector):
         totals = rib.group_by(["snapshot_ts", "collector"]).agg(
             peers_total=pl.col("peer_asn").n_unique()
         )
-        # Un même ASN peut alimenter plusieurs collecteurs : l'unité de comptage
-        # est le couple (collecteur, peer), sinon le ratio est structurellement faux.
-        seen = (
-            rib.with_columns(
-                (pl.col("collector").cast(pl.Utf8) + "/" + pl.col("peer_asn").cast(pl.Utf8)).alias(
-                    "vantage"
-                )
-            )
-            .group_by(["snapshot_ts", "prefix"])
-            .agg(
-                peers_seeing=pl.col("vantage").n_unique(),
-                collectors_seeing=pl.col("collector").n_unique(),
-                origin_asn=pl.col("origin_asn").mode().first(),
-            )
-        )
         per_snapshot_total = (
             totals.group_by("snapshot_ts")
             .agg(
@@ -993,70 +1116,63 @@ class VisibilityDropDetector(Detector):
             .to_list()
         )
 
-        base = seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left").with_columns(
-            (pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio")
-        )
-        total_rows = base.group_by("prefix").agg(total_rows=pl.len())
-        usable = base.filter(~pl.col("snapshot_ts").is_in(gap_snapshots))
-        stats = (
-            usable.group_by("prefix")
-            .agg(
-                usable_rows=pl.len(),
-                baseline=pl.col("ratio").median(),
+        # Le produit (instantané x préfixe) atteint des centaines de millions de
+        # lignes sur une journée réelle. Un group_by unique de cette taille
+        # dépasse la mémoire du runner même avec le moteur streaming de Polars.
+        # On matérialise donc une projection compacte, puis on la partitionne par
+        # préfixe : chaque préfixe reste entièrement dans un seul lot, donc les
+        # agrégats par préfixe (comptes, médiane, mode) sont identiques au calcul
+        # global. On ne matérialise que les lignes candidates de chaque lot.
+        workdir = Path(tempfile.mkdtemp(prefix="abrip-visibility-"))
+        try:
+            projected_path = workdir / "rib.parquet"
+            rib.select("snapshot_ts", "collector", "peer_asn", "prefix", "origin_asn").sink_parquet(
+                projected_path
             )
-            .join(total_rows, on="prefix", how="inner")
-            .filter((pl.col("usable_rows") >= 3) & (pl.col("baseline") >= min_baseline))
-        )
+            projected = pl.scan_parquet(projected_path)
+            n_buckets = _visibility_bucket_count(projected)
+            buckets_dir = workdir / "buckets"
+            _partition_prefixes(projected_path, buckets_dir, n_buckets)
 
-        # Seules les lignes candidates sont matérialisées : la trame complète
-        # (snapshot, préfixe) reste dans le plan Polars, qui peut déborder sur
-        # disque au lieu de gonfler la mémoire du processus.
-        candidates = (
-            usable.join(stats, on="prefix", how="inner")
-            .with_columns(pl.col("ratio").fill_null(0.0).alias("ratio_effective"))
-            .filter(
-                (pl.col("ratio_effective") < pl.col("baseline") * (1 - relative_drop))
-                & (
-                    (pl.col("collectors_seeing") == 0)
-                    | (pl.col("collectors_seeing") >= min_collectors)
+            candidate_parts: list[pl.DataFrame] = []
+            collectors_by_key: dict[tuple[Any, Any], list[str]] = {}
+            for bucket in range(n_buckets):
+                files = sorted((buckets_dir / f"bucket={bucket}").glob("*.parquet"))
+                if not files:
+                    continue
+                bucket_rib = pl.scan_parquet([str(path) for path in files])
+                part = _visibility_candidates(
+                    bucket_rib,
+                    per_snapshot_total,
+                    gap_snapshots,
+                    relative_drop=relative_drop,
+                    min_collectors=min_collectors,
+                    min_baseline=min_baseline,
                 )
-            )
-            .with_columns(
-                (1 - (pl.col("ratio_effective") / pl.col("baseline"))).alias("drop"),
-                (pl.col("total_rows") - pl.col("usable_rows"))
-                .cast(pl.Int64)
-                .alias("excluded_gap_snapshots"),
-            )
-            .select(
-                "prefix",
-                "snapshot_ts",
-                "peers_seeing",
-                "collectors_seeing",
-                "origin_asn",
-                "ratio_effective",
-                "baseline",
-                "drop",
-                "excluded_gap_snapshots",
-            )
-            .sort(["prefix", "snapshot_ts"])
-            .collect(engine="streaming")
-        )
-        if candidates.is_empty():
-            return []
+                if part.is_empty():
+                    continue
+                candidate_parts.append(part)
 
-        # Récupérer les collecteurs seulement pour les clés candidates : une
-        # jointure semi évite de construire des listes ``is_in`` gigantesques.
-        keys = candidates.select("snapshot_ts", "prefix").unique()
-        collector_rows = (
-            rib.join(keys.lazy(), on=["snapshot_ts", "prefix"], how="semi")
-            .group_by(["snapshot_ts", "prefix"])
-            .agg(collectors=pl.col("collector").unique())
-            .collect(engine="streaming")
-        )
-        collectors_by_key = {
-            (row["snapshot_ts"], row["prefix"]): sorted(set(row["collectors"]))
-            for row in collector_rows.iter_rows(named=True)
-        }
+                # Récupérer les collecteurs seulement pour les clés candidates :
+                # une jointure semi évite de construire des listes ``is_in``
+                # gigantesques.
+                keys = part.select("snapshot_ts", "prefix").unique()
+                collector_rows = (
+                    bucket_rib.join(keys.lazy(), on=["snapshot_ts", "prefix"], how="semi")
+                    .group_by(["snapshot_ts", "prefix"])
+                    .agg(collectors=pl.col("collector").unique())
+                    .collect(engine="streaming")
+                )
+                for row in collector_rows.iter_rows(named=True):
+                    collectors_by_key[(row["snapshot_ts"], row["prefix"])] = sorted(
+                        set(row["collectors"])
+                    )
+
+            if not candidate_parts:
+                return []
+            candidates = pl.concat(candidate_parts).sort(["prefix", "snapshot_ts"])
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
         events: list[Event] = []
         for row in candidates.iter_rows(named=True):
@@ -1110,14 +1226,13 @@ class VisibilityDropDetector(Detector):
         activité réelle.
         """
         active = (
-            context.elements.group_by("collector")
-            .agg(messages=pl.len())
-            .filter(pl.col("messages") > 0)
-            .select("collector")
+            context.elements.select("collector").drop_nulls().unique().collect(engine="streaming")
         )
         rib = context.rib
         assert rib is not None  # ce détecteur n'est exécuté qu'après calcul de context.rib
-        return rib.join(active, on="collector", how="inner")
+        # Matérialiser l'ensemble actif évite de relancer l'agrégation sur tout le
+        # flux d'éléments à chaque lecture de la RIB (totaux puis projection).
+        return rib.filter(pl.col("collector").is_in(active.get_column("collector").to_list()))
 
 
 class BogonDetector(Detector):

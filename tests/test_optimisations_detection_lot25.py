@@ -7,6 +7,7 @@ une optimisation qui change un événement, un incident ou un ordre doit échoue
 from __future__ import annotations
 
 import hashlib
+import random
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import Any, cast
@@ -115,6 +116,10 @@ def _visibility_reference(
                     "excluded_gap_snapshots": len(rows) - len(usable),
                 }
             )
+
+    # L'ancienne implémentation triait les candidats avant de créer les
+    # événements : l'oracle doit conserver cet ordre pour comparer les listes.
+    candidates.sort(key=lambda candidate: (candidate["prefix"], candidate["snapshot_ts"]))
 
     collector_rows = (
         rib.filter(
@@ -230,6 +235,56 @@ def test_visibility_drop_equivalent_a_la_reference_et_accents():
     assert "visibilit?" not in detectes[0].explanation
     assert detectes[0].evidence["collectors_seeing"] == 2
     assert detectes[0].evidence["excluded_gap_snapshots"] == 1
+
+
+def test_visibility_drop_partitionnee_equivalente_sur_plusieurs_lots():
+    """Plusieurs préfixes, collecteurs et trous : le partitionnement ne change rien."""
+    rng = random.Random(20261120)
+    snapshots = [BASE + timedelta(minutes=10 * index) for index in range(8)]
+    collectors = ["c1", "c2", "c3"]
+    prefixes = [f"10.{index}.0.0/16" for index in range(160)]
+    rib_rows: list[dict[str, Any]] = []
+    for snapshot_index, snapshot in enumerate(snapshots):
+        active = [
+            collector for collector in collectors if not (snapshot_index == 3 and collector == "c3")
+        ]
+        for collector in active:
+            for prefix_index, prefix in enumerate(prefixes):
+                if rng.random() < 0.12:
+                    continue
+                base_peer = {"c1": 65000, "c2": 65100, "c3": 65200}[collector]
+                for offset in range(rng.randint(1, 3)):
+                    rib_rows.append(
+                        {
+                            "snapshot_ts": snapshot,
+                            "collector": collector,
+                            "peer_asn": base_peer + offset,
+                            "prefix": prefix,
+                            "origin_asn": 64500 + (prefix_index % 7),
+                        }
+                    )
+    elements_rows = [
+        {"collector": collector, "elem_type": "A", "ts": BASE, "prefix": prefixes[0]}
+        for collector in collectors
+    ]
+    context = DetectionContext(
+        start=date(2026, 11, 20),
+        end=date(2026, 11, 20),
+        elements=pl.DataFrame(elements_rows).lazy(),
+        rib=pl.DataFrame(rib_rows).lazy(),
+        run_id="run-lot25-buckets",
+        config={},
+    )
+    detector = VisibilityDropDetector(
+        {"relative_drop": 0.40, "min_collectors": 2, "min_baseline_ratio": 0.30}
+    )
+
+    reference = _visibility_reference(detector, context)
+    detectes = detector.detect(context)
+
+    assert [e.model_dump() for e in reference] == [e.model_dump() for e in detectes]
+    assert len(detectes) > 1
+    assert [e.prefix for e in detectes] == sorted(e.prefix or "" for e in detectes)
 
 
 def _bogon_reference(detector: BogonDetector, context: DetectionContext) -> list[Event]:
