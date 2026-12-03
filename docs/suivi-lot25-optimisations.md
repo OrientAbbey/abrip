@@ -14,7 +14,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 
 | Phase | Sujet | État |
 |---|---|---|
-| 0 | OOM, instrumentation et run de référence | **Terminé pour la détection et la publication** : `visibility_drop` réussit au run [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741), précalcul et publication aux runs [`47062116933`](https://github.com/OrientAbbey/abrip/actions/runs/47062116933) et [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856). Reste le run complet avec curation des cinq collecteurs |
+| 0 | OOM, instrumentation et run de référence | **Run complet exécuté** au run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780), toutes phases vertes, sans OOM ; contrôle `detect` seul [`47109046647`](https://github.com/OrientAbbey/abrip/actions/runs/47109046647) vert. **Équivalence exacte des sorties non encore démontrée** : le total d’événements diffère d’une unité du run de référence ; voir § 6.3 |
 | 1 | Téléchargement HF | **Implémenté et mesuré** : 283–340 s pour 10,18 Go avec 16 workers ; option conservée. Reste le nettoyage de `collector_workers` |
 | 2 | O1 — base de détection partagée | À faire |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
@@ -284,11 +284,11 @@ Ces cinq contrôles sont exécutés par le job CI « Tests Python » ; il est ve
 ### 6.3 Validation CI et cloud
 
 - [x] CI verte pour l'unique PR, y compris Python, frontend, parcours navigateur et image. CI [`46833208379`](https://github.com/OrientAbbey/abrip/actions/runs/46833208379) sur `a5ee773` : verte. CI post-merge [`46834794236`](https://github.com/OrientAbbey/abrip/actions/runs/46834794236) sur `fc4c4fb` : verte.
-- [ ] Run cloud complet contrôlé : 1 jour × 5 collecteurs, toutes les phases.
-- [ ] Aucun code 137 ; agrégation sous le timeout ; mesurer durée/volume de téléchargement et durée de chaque étape.
-- [x] Confirmer le manifeste complet et les références attendues. Run [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856) : `11 135` fichiers Parquet, dont `events=1`, `incidents=1`, `bgp_elements=497`, `rib_snapshots=10 197` et `metric_*=87` par table.
-- [x] Confirmer que `events`/`incidents` sont cumulés et non écrasés, et que les résultats/partitions restent équivalents. Téléchargement explicite des deux tables, fusion par `event_id` et rejeu `publish` sans fichier modifié (run [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856)).
-- [x] Consigner les mesures finales et écarts par rapport au run de référence dans `docs/analyse-optimisation-pipeline.md`.
+- [x] Run cloud complet : 1 jour × 5 collecteurs, toutes phases, run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780), vert. Jinx n’avait aucun fichier MRT pour ce jour ; les quatre autres collecteurs ont été curés et publiés.
+- [x] Aucun code 137/OOM ; agrégation sous le timeout de 360 min. Durées et volumes de chaque phase consignés dans `docs/analyse-optimisation-pipeline.md`.
+- [x] Confirmer la génération du manifeste après le run complet. `finalize` publie `12 267` Parquet (run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780)).
+- [ ] Comparer exactement les sorties métier (`event_id`, incidents, scores, confiances, preuves et dates) avant/après. Comptages seuls : référence `47048512741` : `2 051 794` événements / `1 922 473` incidents ; run complet `47073105780` : `2 051 794` / `1 922 471` ; contrôle `detect` seul `47109046647` : `2 051 793` / `1 922 471`. Les Parquet historiques de comparaison ne sont pas disponibles dans les artefacts (logs uniquement) ; ne pas conclure à l’équivalence.
+- [x] Consigner les mesures finales, écarts et limites de comparaison dans `docs/analyse-optimisation-pipeline.md`.
 
 ### 6.4 Une seule PR
 
