@@ -150,10 +150,13 @@ sa preuve de validation avant de lancer un nouveau run cloud.
         `1 922 473` incidents ; aucun `SIGABRT`, `ERROR` ni `OOM`.
       - `1 000` avertissements IODA (`404`/`503`) : API externe indisponible
         pour certains ASN, sans incidence sur la détection ni la persistance.
-- [ ] Run cloud complet `analytics,detect,precompute,publish` sur
-      `2026-11-20`, suivi jusqu'à conclusion.
-- [ ] Vérifier les événements/incidents publiés et le manifeste final.
-- [ ] Seulement après publication verte : vérification CI/PR et fusion.
+- [x] Run cloud `precompute,publish` sur `2026-11-20` :
+      run `47062116933` vert, précalcul en `461 s` (`98 666 378` lignes),
+      publication en `28 s`.
+- [x] Run `47064793856` de republication et finalisation vert :
+      publication en `5m05s`, `finalize` en `22 s`, manifeste et carte générés.
+- [x] Vérifier les événements/incidents publiés et le manifeste final.
+- [ ] Vérification CI/PR et fusion.
 
 > Le run `47060156995` (`precompute,publish`) a confirmé un second pic
 > indépendant : DuckDB a atteint sa limite interne de `1 Gio` pendant le
@@ -194,4 +197,7 @@ sa preuve de validation avant de lancer un nouveau run cloud.
       interne à `947,8/953,6 Mio`, sans publication partielle.
 - [x] Précalcul partitionné par hash de préfixe (`128` lots), avec test
       d'équivalence forcé sur `2` lots.
-- [ ] Run `precompute,publish` après le correctif.
+- [x] Run `47062116933` (`precompute,publish`) après le correctif : vert.
+- [x] Correctif `finalize` (`90f068f`) : le manifeste est généré après une
+      publication réussie.
+- [x] Run `47064793856` (`publish`) : publication et `finalize` verts.
