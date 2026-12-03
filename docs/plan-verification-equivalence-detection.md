@@ -34,6 +34,13 @@ choisi. Il ne reconstitue pas les Parquet historiques des runs `47048512741` et
   `curated/bgp_elements` du jour `2026-12-02` n’était pas présente dans le
   snapshot Hugging Face téléchargé. Aucun résultat métier n’a été produit et
   rien n’a été publié.
+- `47141963143` : le snapshot du `2026-11-20` a été téléchargé et la détection
+  de base a démarré, mais le processus s’est terminé avec le code `143` avant
+  la comparaison. La cause précise du signal n’est pas établie. Correctifs
+  prévus avant un nouvel essai : appliquer les garde-fous mémoire du pipeline
+  (`POLARS_OOMKILL_THRESHOLD_FRACTION=0.6`, métriques OOC), imposer les
+  détecteurs attendus sans `subhour_withdrawal`, et faire échouer le shell dès
+  qu’une vérification préalable échoue.
 - À faire pour la prochaine tentative : choisir un jour effectivement présent
   dans les données curées, puis relancer avec un SHA candidat complet.
 

@@ -61,11 +61,15 @@ def main() -> None:
         env["ABRIP_DATA_DIR"] = str(data)
         env["POLARS_OOC_MEMORY_BUDGET_MB"] = "1024"
         env["POLARS_MAX_THREADS"] = "4"
+        env["POLARS_OOMKILL_THRESHOLD_FRACTION"] = "0.6"
+        env["POLARS_OOC_LOG_METRICS"] = "1"
         env.pop("ABRIP_ALERTS__WEBHOOK_URL", None)
         print(f"Détection {label} ({project})", flush=True)
         subprocess.run(
             ["uv", "run", "--project", str(project), "--locked", "abrip", "detect", "run",
-             "--from", args.day, "--to", args.day],
+             "--from", args.day, "--to", args.day,
+             "--detectors",
+             "moas,subprefix,rpki_invalid,valley_free,churn_spike,visibility_drop,bogon"],
             check=True,
             env=env,
         )
