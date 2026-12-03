@@ -495,6 +495,11 @@ L'espace libre est passé de 86 à 82 Gio : ni le budget disque ni la limite de
 reste à confirmer lors du prochain run complet ; s'il dépasse 6 h, la
 répartition sur plusieurs runners deviendra le levier suivant.
 
+> **Mise à jour (2026-12-03) :** l'architecture a depuis retenu un collecteur
+> par runner (matrice `max-parallel: 5`) avec
+> `ABRIP_ETL__COLLECTOR_WORKERS: "1"` ; le réglage `2` décrit ci-dessus n'est
+> plus celui du workflow cloud. Le run complet cinq collecteurs reste à faire.
+
 ## 16. Lot 24 — curation répartie sur plusieurs runners
 
 Le run à cinq collecteurs
@@ -591,6 +596,11 @@ l'intervalle ; Windows exécute les tests sauf celui qui dépend de `/proc`.
 `46533146888` a téléchargé 4 234 fichiers en 7 min 52 s, mais n'a enregistré ni
 octets ni nombre de workers : il ne permet donc pas de calculer un débit de
 référence. Le prochain run fournira cette base.
+
+> **Mise à jour (2026-12-03) :** les runs contrôlés `47062116933` et
+> `47064793856` fournissent cette base : `10 181 447 455` octets en `340,3 s`
+> et `283,5 s`, soit ≈ `30–36 Mo/s` avec `max_workers=16` (voir « Validation
+> finale du lot 25 »).
 
 Deux leviers sont activés, séparément de l'agrégation analytique :
 
@@ -871,8 +881,10 @@ effectivement agrégés ; ils localisent l'étape active si un nouvel arrêt nat
 survient. `tests/test_optimisations_equivalence.py` compare cette décomposition
 au plan monolithique d'origine, y compris le filtre anycast qui consomme les
 chemins. Aucun seuil, filtre ou résultat métier n'est modifié ; budget OOC,
-threads et `subhour_withdrawal` restent inchangés. La validation cloud de ce
-plan reste à faire.
+threads et `subhour_withdrawal` restent inchangés. La décomposition MOAS est
+validée en cloud par le run
+[`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(détection verte, voir « Validation finale du lot 25 »).
 
 **Run `46866070261` : MOAS terminé, échec déplacé vers `churn_spike`.** Les
 marqueurs MOAS confirment la décomposition (`10 365` préfixes multi-origines,
@@ -942,6 +954,48 @@ Le run `46990704698` confirme l'effet du spill disque : le RSS retombe à
 Polars (pic cgroup `15 896 551 424` octets, RSS max `15 160 565 760` octets,
 `oom=0`, `oom_kill=0`, `oom_group_kill=0`). Le goulot se situe dans la
 matérialisation de la grande trame `(snapshot_ts, prefix)` du détecteur de
-visibilité. Le correctif en cours retire la colonne `collectors` de cette
-trame et ne récupère les collecteurs que pour les événements candidats ; la
-validation cloud reste à faire.
+visibilité. Le correctif retire la colonne `collectors` de cette trame et ne
+récupère les collecteurs que pour les événements candidats ; il est validé par
+le run [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(voir la section suivante).
+
+## Validation finale du lot 25 (2026-12-03)
+
+**Détection.** Le run [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(commit `24b732d`, branche `fix/trace-detection-memoire`) exécute
+`analytics,detect` sur `2026-11-20` et termine vert en `1 h 10 min 54 s`.
+`visibility_drop` est partitionné par hash de préfixe en `256` lots, produit
+`4` événements et ne déclenche aucun `POLARS_OOMKILL`. Le journal de détection
+donne `events=2 051 794`, `incidents=1 922 473`, avec une persistance de
+`43,2 s`.
+
+**Précalcul.** Le run [`47062116933`](https://github.com/OrientAbbey/abrip/actions/runs/47062116933)
+(`precompute,publish`) télécharge `10 181 447 455` octets en `340,3 s`
+(`max_workers=16`), calcule `98 666 378` lignes en `461 s`, puis publie en
+`28 s`. Pendant le précalcul, le pic cgroup atteint `15 541 030 912` octets
+(~`14,47 Gio`), le disque libre reste autour de `70 Gio`, et les compteurs
+restent à `oom=0`, `oom_kill=0`.
+
+**Publication et manifeste.** Le run [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856)
+(`publish`) télécharge les mêmes `10,18 Go` en `283,5 s` (≈ `35,9 Mo/s`),
+publie en `12,4 s` sans modifier de fichier (« No files have been modified »),
+puis exécute `finalize` en `22 s`. Le manifeste publié recense `11 135`
+fichiers Parquet : `asn_prefix_stats=2`, `bgp_elements=497`,
+`daily_adjacency=1`, `daily_prefix_origin=1`, `events=1`, `incidents=1`,
+`metric_*=87` par table et `rib_snapshots=10 197`.
+
+**Correction de `finalize`.** Le run `47062116933` avait publié en `28 s` mais
+ignoré `finalize`. Le commit `90f068f` rend la condition explicite avec
+`always()` et exige `needs.aggreger.result == 'success'` ; le run
+`47064793856` confirme que le manifeste et la carte sont désormais générés
+après une publication réussie.
+
+**Téléchargement.** Le premier relevé de `133,9 s` (~`76 Mo/s`) n'est pas
+reproduit : les deux mesures contrôlées donnent `283–340 s`, soit ≈ `30–36
+Mo/s`. Le transport Xet et `max_workers=16` sont conservés pour leur
+robustesse et l'absence d'erreur réseau, pas pour le gain initialement espéré.
+
+**Restant.** Le run complet `1 jour × 5 collecteurs` avec curation reste à
+faire : les runs ci-dessus réutilisent les partitions curées du dataset. La
+fusion de la PR [#75](https://github.com/OrientAbbey/abrip/pull/75) reste
+également à effectuer.
