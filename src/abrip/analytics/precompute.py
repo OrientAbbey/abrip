@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import shutil
 from datetime import date
+from pathlib import Path
+from typing import Any
 
 from abrip.config import Settings
 from abrip.logging_conf import get_logger
@@ -34,6 +36,33 @@ COPY (
     GROUP BY 1, 2, 3
 ) TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD)
 """
+
+_PROJECT_COLUMNS = "elem_type, origin_asn, prefix, peer_asn, ts"
+_PREFIX_BUCKETS = 128
+
+
+def _sql_path(path: Path) -> str:
+    return path.as_posix().replace("'", "''")
+
+
+def _source_sql(paths: list[Path]) -> str:
+    return "[" + ", ".join(f"'{_sql_path(path)}'" for path in paths) + "]"
+
+
+def _write_projected_buckets(con: Any, sources: list[Path], destination: Path) -> list[Path]:
+    """Projette les sources et les répartit par préfixe sans agrégation."""
+    source = _source_sql(sources)
+    con.execute(
+        f"""
+        COPY (
+            SELECT {_PROJECT_COLUMNS},
+                   hash(prefix) % {_PREFIX_BUCKETS} AS prefix_bucket
+            FROM read_parquet({source}, union_by_name = true)
+        ) TO '{_sql_path(destination)}'
+        (FORMAT PARQUET, PARTITION_BY (prefix_bucket), COMPRESSION ZSTD)
+        """
+    )
+    return sorted(destination.glob("prefix_bucket=*/*.parquet"))
 
 
 def _dates_curees(settings: Settings) -> list[date]:
@@ -99,8 +128,6 @@ def build_asn_prefix_stats(
     # Ancienne table globale : la conserver doublerait les compteurs lus par l'API.
     for obsolete in directory.glob("*.parquet"):
         obsolete.unlink()
-    spill = directory / ".tmp-spill"
-    spill.mkdir(exist_ok=True)
     total = 0
 
     with RunContext(catalog, "analytics.asn_prefix_stats", day=str(day or "all")):
@@ -111,27 +138,48 @@ def build_asn_prefix_stats(
                 continue
             target_dir = directory / f"date={current.isoformat()}"
             target_dir.mkdir(parents=True, exist_ok=True)
-            tmp = target_dir / ".part-00000.tmp.parquet"
+            workdir = directory / f".tmp-{current.isoformat()}"
+            shutil.rmtree(workdir, ignore_errors=True)
+            workdir.mkdir(parents=True)
+            projected_dir = workdir / "projected"
+            projected_dir.mkdir()
+            aggregate_dir = workdir / "aggregates"
+            aggregate_dir.mkdir()
+            target_tmp = target_dir / ".part-00000.tmp.parquet"
             con = duckdb.connect()
             try:
                 con.execute("SET memory_limit = ?", [settings.etl.sort_memory_limit])
-                con.execute("SET temp_directory = ?", [str(spill)])
+                con.execute("SET temp_directory = ?", [str(workdir / "spill")])
                 con.execute("SET threads = 1")
-                source = ", ".join(
-                    "'" + path.as_posix().replace("'", "''") + "'" for path in sources
+                con.execute("SET preserve_insertion_order = false")
+                buckets = _write_projected_buckets(con, sources, projected_dir)
+                aggregate_parts: list[Path] = []
+                for index, bucket in enumerate(buckets):
+                    aggregate = aggregate_dir / f"part-{index:05d}.parquet"
+                    source = f"'{_sql_path(bucket)}'"
+                    con.execute(_SQL.format(source=source, target=_sql_path(aggregate)))
+                    aggregate_parts.append(aggregate)
+
+                if not aggregate_parts:
+                    continue
+                con.execute(
+                    f"""
+                    COPY (SELECT * FROM read_parquet({_source_sql(aggregate_parts)}))
+                    TO '{_sql_path(target_tmp)}'
+                    (FORMAT PARQUET, COMPRESSION ZSTD)
+                    """
                 )
-                cible = tmp.as_posix().replace("'", "''")
-                con.execute(_SQL.format(source=source, target=cible))
-                chemin_tmp = tmp.as_posix().replace("'", "''")
-                row = con.execute(f"SELECT count(*) FROM read_parquet('{chemin_tmp}')").fetchone()
+                row = con.execute(
+                    f"SELECT count(*) FROM read_parquet('{_sql_path(target_tmp)}')"
+                ).fetchone()
                 total += int(row[0]) if row else 0
             except Exception:
-                tmp.unlink(missing_ok=True)
+                target_tmp.unlink(missing_ok=True)
                 raise
             finally:
                 con.close()
-            tmp.replace(target_dir / "part-00000.parquet")
+                shutil.rmtree(workdir, ignore_errors=True)
+            target_tmp.replace(target_dir / "part-00000.parquet")
 
-    shutil.rmtree(spill, ignore_errors=True)
     log.info("précalcul des préfixes par AS terminé", extra={"rows": total})
     return {"rows": total}

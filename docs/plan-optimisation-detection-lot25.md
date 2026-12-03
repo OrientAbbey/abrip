@@ -134,11 +134,42 @@ sa preuve de validation avant de lancer un nouveau run cloud.
 - [x] Tests ciblés détection/équivalence/persistance.
 - [x] Suite complète verte (CI Linux, run `47017787550`).
 - [x] Commit `2b6c572` et push sur `fix/trace-detection-memoire`.
-- [ ] Run cloud `analytics,detect` sur `2026-11-20`, suivi jusqu'à conclusion.
-- [ ] Analyse des artefacts : mémoire cgroup/RSS, disque, marqueurs de chaque
-      détecteur, corrélation et persistance.
-- [ ] Seulement après détection verte : précalcul/publication et vérification
-      CI/PR.
+- [x] Run cloud `analytics,detect` sur `2026-11-20`, suivi jusqu'à conclusion :
+      run `47048512741`, commit `24b732d`, job vert en `1h10m54s`.
+- [x] Analyse des artefacts du run vert :
+      - `visibility_drop` : `256` lots, `1 572 952` préfixes estimés,
+        `1 951 330` instantanés estimés, `879 s`, `4` événements.
+      - pic RSS du processus : `7,77 Gio` ; pic cgroup : `14,66 Gio` ;
+        aucun abandon `POLARS_OOMKILL`.
+      - disque libre minimal pendant la détection : `61,56 Gio`.
+      - `churn_spike` : `2 042 417` événements en `1 793 s`.
+      - enrichissement dataplane : `10,2 s`, `500` événements enrichis,
+        `2 051 294` laissés sans verdict par le plafond.
+      - corrélation : `8,4 s`.
+      - persistance : `43,2 s`, `2 061 099` lignes d'événements et
+        `1 922 473` incidents ; aucun `SIGABRT`, `ERROR` ni `OOM`.
+      - `1 000` avertissements IODA (`404`/`503`) : API externe indisponible
+        pour certains ASN, sans incidence sur la détection ni la persistance.
+- [ ] Run cloud complet `analytics,detect,precompute,publish` sur
+      `2026-11-20`, suivi jusqu'à conclusion.
+- [ ] Vérifier les événements/incidents publiés et le manifeste final.
+- [ ] Seulement après publication verte : vérification CI/PR et fusion.
+
+> Le run `47060156995` (`precompute,publish`) a confirmé un second pic
+> indépendant : DuckDB a atteint sa limite interne de `1 Gio` pendant le
+> `GROUP BY` du précalcul (`947,8/953,6 Mio`). La publication a été
+> correctement ignorée. Le précalcul est maintenant partitionné par hash de
+> préfixe, puis fusionné atomiquement.
+
+## Constat non bloquant à instruire séparément
+
+- [ ] La colonne `snapshot_ts` de `rib_snapshots` pour `2026-11-20` porte
+      environ `1,95 M` valeurs distinctes, proche du nombre de lignes RIB et
+      non du nombre de fichiers d'instantanés attendus. Le partitionnement
+      reste **exact** (chaque préfixe dans un seul lot), mais le détecteur
+      raisonne peut-être sur des horodatages par enregistrement plutôt que par
+      photographie. À vérifier après la publication, sans changer la sémantique
+      du détecteur dans ce lot.
 
 ## Journal
 
@@ -150,4 +181,17 @@ sa preuve de validation avant de lancer un nouveau run cloud.
 - [x] CI complète verte : 1038 tests, lint, types, frontend et parcours navigateur
       (run `47017787550`).
 - [x] Commit `2b6c572` poussé sur `fix/trace-detection-memoire`.
-- [ ] Run cloud `analytics,detect` `47017809255` en cours.
+- [x] Run `47017809255` : échec `SIGABRT` Polars dans `visibility_drop` malgré le
+      calcul lazy, pic cgroup ~`16 Gio`. Diagnostic : le `group_by
+      (snapshot_ts, prefix)` matérialise encore trop de groupes d'un coup.
+- [x] Correctif de partitionnement par préfixe (DuckDB + Polars par lot),
+      projection compacte et collecteurs actifs matérialisés une seule fois.
+- [x] Ruff, mypy et 33 tests ciblés verts ; CI du commit `24b732d` verte
+      (run `47048467209`).
+- [x] Commit `24b732d` poussé sur `fix/trace-detection-memoire`.
+- [x] Run `47048512741` (`analytics,detect`, `2026-11-20`) vert en `1h10m54s`.
+- [x] Run `47060156995` arrêté au précalcul avant publication : DuckDB OOM
+      interne à `947,8/953,6 Mio`, sans publication partielle.
+- [x] Précalcul partitionné par hash de préfixe (`128` lots), avec test
+      d'équivalence forcé sur `2` lots.
+- [ ] Run `precompute,publish` après le correctif.
