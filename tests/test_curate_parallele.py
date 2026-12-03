@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from abrip.etl import curate
 from abrip.etl.normalize import to_element_dict
@@ -173,6 +174,20 @@ def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(tmp_path, mo
     sequentiel, catalog_seq = _curer_et_resumer(tmp_path / "sequentiel", 1, monkeypatch)
     assert sequentiel == totaux
     assert sorted(catalog_seq.partitions) == sorted(catalog.partitions)
+    for collecteur in ("rrc00", "rrc01", "rrc02"):
+        colonnes = ["ts", "collector", "peer_asn", "prefix", "elem_type", "source_file"]
+        sorties = []
+        for racine in ("parallele", "sequentiel"):
+            dossier = (
+                tmp_path
+                / racine
+                / "curated"
+                / "bgp_elements"
+                / "date=2026-11-21"
+                / f"collector={collecteur}"
+            )
+            sorties.append(pl.read_parquet(sorted(dossier.glob("*.parquet"))).sort(colonnes))
+        assert_frame_equal(sorties[0], sorties[1])
 
 
 def test_curate_day_un_seul_collecteur_ne_lance_pas_le_pool_borne(tmp_path, monkeypatch):
