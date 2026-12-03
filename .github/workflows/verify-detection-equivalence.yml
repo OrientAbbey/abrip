@@ -56,7 +56,7 @@ jobs:
 
       - name: Vérifier les entrées puis comparer les sorties
         run: |
-          set -o pipefail
+          set -euo pipefail
           if [[ -z "$HF_TOKEN" || -z "$HF_DATASET_REPO" ]]; then
             echo "::error::Configurer le secret HF_TOKEN et la variable HF_DATASET_REPO."
             exit 1
