@@ -44,8 +44,6 @@ def main() -> None:
             "reference/**",
             "analytics/metric_coverage/**",
             "analytics/stable_pairs/**",
-            "analytics/events/*.parquet",
-            "analytics/incidents/*.parquet",
         ],
         token=token,
     )

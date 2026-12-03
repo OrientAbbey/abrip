@@ -41,6 +41,11 @@ choisi. Il ne reconstitue pas les Parquet historiques des runs `47048512741` et
   (`POLARS_OOMKILL_THRESHOLD_FRACTION=0.6`, métriques OOC), imposer les
   détecteurs attendus sans `subhour_withdrawal`, et faire échouer le shell dès
   qu’une vérification préalable échoue.
+- `47145189241` : snapshot disponible, mais la détection de base a atteint le
+  seuil mémoire Polars et s’est arrêtée avant comparaison. Le contrôle chargeait
+  inutilement les Parquet historiques d’événements/incidents. Ils sont exclus
+  du snapshot du test : seules les sorties générées pour le jour demandé seront
+  comparées, sans publier ni altérer les données historiques.
 - À faire pour la prochaine tentative : choisir un jour effectivement présent
   dans les données curées, puis relancer avec un SHA candidat complet.
 
