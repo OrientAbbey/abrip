@@ -306,7 +306,19 @@ jobs:
 
   finalize:
     needs: aggreger
-    if: ${{ contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'publish') }}
+    # `always()` évite que la condition soit court-circuitée par l'évaluation
+    # implicite de `needs` sur un job matrice ; on ne finalise toutefois qu'une
+    # agrégation entièrement réussie qui a effectivement demandé publish.
+    if: >-
+      ${{
+        always() &&
+        needs.aggreger.result == 'success' &&
+        contains(
+          github.event.inputs.stages ||
+          'ingest,curate,analytics,detect,precompute,publish',
+          'publish'
+        )
+      }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
