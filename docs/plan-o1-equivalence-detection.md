@@ -123,7 +123,16 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 
 - [ ] Ajouter un mode de comparaison à `.github/workflows/pipeline.yml` (même logique
       que `compare_curation_reference`, sans publication) ou un workflow manuel dédié.
+- [x] Créer `scripts/deploy/telecharger_reference_detection.py` pour figer une révision
+      et télécharger `analytics/events` + `analytics/incidents` (borné, avec SHA-256).
+- [x] Permettre à `telecharger_agregation.py` de figer la **même** révision
+      (`--revision`) : le run candidat rejoue ainsi la curation, les référentiels et
+      l'historique analytics exactement tels que publiés, sans dépendre de la tête HF.
 - [ ] Télécharger la référence analytics/détection de la révision retenue.
+- [ ] Amorcer le run candidat avec les **événements** de référence (fichier cumulatif)
+      et vider `analytics/incidents` avant détection (fichier réécrit) : sinon la
+      comparaison mesurerait l'historique, ou passerait à tort si la détection
+      produisait zéro incident.
 - [ ] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
 - [ ] Produire et conserver le rapport de comparaison en artefact.
 - [ ] Verdict :
@@ -169,6 +178,10 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 - Les événements sont cumulatifs et fusionnés par `event_id` : comparer le fichier
   complet n'a de sens que si le run candidat part du même instantané initial ; sinon
   il faut isoler les événements du jour par `first_seen`/`run_id`.
+- Les incidents sont réécrits à chaque run : la révision de référence peut contenir
+  les incidents d'une **autre journée** si un run ultérieur a relancé la détection.
+  L'inventaire doit dater la dernière modification de `analytics/incidents` avant de
+  retenir une révision.
 - Un run `analytics,detect` complet reste long (environ 1 h 20 pour l'agrégation) et
   peut dépasser les timeouts si le périmètre est élargi.
 
@@ -178,6 +191,7 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 - `.github/workflows/inventaire-reference.yml` (workflow manuel, livré)
 - `tests/test_inventorier_reference_detection.py` (tests de l'inventaire, livrés)
 - `scripts/deploy/comparer_detection_reference.py` (livré)
+- `scripts/deploy/telecharger_reference_detection.py` (livré)
 - `scripts/deploy/telecharger_reference_curation.py` (réutilisé ou étendu)
 - `.github/workflows/pipeline.yml` (mode de comparaison)
 - `tests/test_comparer_detection_reference.py` (livré)
@@ -193,3 +207,5 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Outil d'inventaire | Script + workflow + 3 tests, lint et tests verts | Dispatch du workflow sur `2026-11-20` |
 | 2026-12-04 | Premier inventaire | Les 40 révisions renvoient `RemoteEntryNotFoundError` : l'outil cherchait `analytics/events/date=…` alors que le stockage est à plat | Corriger l'inventaire et ajouter le comparateur |
 | 2026-12-04 | Comparateur détection | `comparer_detection_reference.py` + 7 tests, `ruff` et `mypy` verts ; stockage à plat confirmé dans le code | Fusionner puis relancer l'inventaire |
+| 2026-12-04 | Téléchargeur de référence | `telecharger_reference_detection.py` + 5 tests ; `telecharger_agregation.py` peut figer la révision | Ajouter le mode CI de comparaison |
+| 2026-12-04 | Mode CI comparaison | Inputs `compare_detection_reference` / `detection_reference_revision`, amorçage des événements, incidents vidés, comparaison sans publication, artefact | Fusionner puis lancer l'inventaire |
