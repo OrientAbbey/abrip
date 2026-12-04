@@ -27,6 +27,7 @@ restent la référence pour les optimisations déjà livrées.
 | Contrôle `detect` seul `47109046647` | `2 051 793` événements / `1 922 471` incidents |
 | Publication des sorties de détection | **seul `47073105780` a publié** ; `47048512741` et `47109046647` ont sauté l'étape « 4/4 Publication Hugging Face » |
 | Comparaison exacte événements/incidents | **non faite** ; les Parquet de la référence n'ont jamais été publiés dans HF |
+| Stockage des sorties | `analytics/events/*.parquet` **cumulatif** fusionné par `event_id` ; `analytics/incidents/*.parquet` **réécrit** à chaque run (pas de partition `date=`) |
 
 Écart à instruire : deux incidents de moins entre la référence et le run complet, et
 un événement de moins entre le run complet et le contrôle `detect` seul. La curation
@@ -67,11 +68,14 @@ porte les sorties de détection de référence (et non une révision déjà post
 - [x] Créer l'outil d'inventaire en lecture seule :
       `scripts/deploy/inventorier_reference_detection.py` et le workflow manuel
       `.github/workflows/inventaire-reference.yml`.
+- [x] Corriger l'inventaire après le premier passage : les tables sont stockées à plat
+      (`analytics/events/*.parquet`, `analytics/incidents/*.parquet`), pas en
+      `date=AAAA-MM-JJ` ; `RemoteEntryNotFoundError` doit être traité comme absent.
 - [ ] Lister l'historique des commits HF et leurs horodatages pour rattacher chaque
-      révision à un run GitHub (workflow d'inventaire à lancer).
+      révision à un run GitHub (relancer le workflow après fusion du correctif).
 - [ ] Pour `c70ff09a` et la révision publiée par `47073105780` : lister
-      `analytics/events/date=2026-11-20/**` et
-      `analytics/incidents/date=2026-11-20/**` (présence, nombre de fichiers, octets).
+      `analytics/events/*.parquet` et `analytics/incidents/*.parquet` (nombre de
+      fichiers, octets, empreinte) pour dater la dernière publication analytics.
 - [ ] Identifier la révision HF utilisée comme entrée par `47048512741` (instantané
       autour du 2026-12-03 06:14 UTC), pour un éventuel rejeu sur données pré-correctif.
 - [ ] Consigner le résultat dans le journal ci-dessous et décider de la révision de
@@ -93,25 +97,42 @@ Ne pas prétendre à l'équivalence complète tant que l'une de ces preuves manq
 Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.py`
 (sans recopier les données, avec un rapport JSON).
 
-- [ ] Créer `scripts/deploy/comparer_detection_reference.py` (ou étendre le comparateur
-      existant) avec les options `--baseline-root`, `--candidate-root`, `--date`,
+- [x] Créer `scripts/deploy/comparer_detection_reference.py` avec les options
+      `--baseline-root`, `--candidate-root`, `--date`, `--manifest`, `--temp-directory`,
       `--report`.
-- [ ] Comparer `analytics/events` et `analytics/incidents` :
-      - ensembles d'`event_id` / `incident_id` ;
+- [x] Comparer `analytics/events` et `analytics/incidents` sur **tous** les fichiers
+      de chaque table :
+      - ensembles complets de lignes (donc `event_id` / `incident_id` inclus) ;
       - tous les champs métier (score, confiance, preuves, dates, collecteurs, type) ;
       - comptages et lignes exclusives de chaque côté ;
-      - empreinte stable des lignes triées, pour un verdict reproductible.
-- [ ] Ne jamais charger les deux jeux complets en mémoire : lecture par lots et
-      agrégation de hachages/ensembles bornés.
-- [ ] Ajouter les tests unitaires correspondants (identique, ligne en trop, champ
-      modifié, partition absente).
-- [ ] Vérifier le formatage, le lint et les types (`ruff`, `mypy`).
+      - `EXCEPT ALL` par lots après dispatch par hash de ligne, avec validation
+        SHA-256 quand les fichiers sont identiques.
+- [x] Ne jamais charger les deux jeux complets en mémoire : lecture par lots et
+      agrégation bornée (mêmes garde-fous mémoire/disque que la curation).
+- [x] Ajouter les tests unitaires correspondants (identique binaire, identique
+      sémantique avec doublons/nulls, ligne manquante, ligne en trop, champ modifié,
+      manifeste d'une autre journée).
+- [x] Vérifier le formatage, le lint et les types (`ruff`, `mypy`).
+
+**Conséquence du stockage à plat :** `events` étant cumulatif, la comparaison n'est
+valide que si le run candidat démarre du **même instantané d'événements** que la
+référence ; sinon la différence refléterait l'historique, pas le code. `incidents`
+étant réécrit à chaque run, sa comparaison est directement celle du run.
 
 ## Étape 2 — Exécution CI et verdict
 
 - [ ] Ajouter un mode de comparaison à `.github/workflows/pipeline.yml` (même logique
       que `compare_curation_reference`, sans publication) ou un workflow manuel dédié.
+- [x] Créer `scripts/deploy/telecharger_reference_detection.py` pour figer une révision
+      et télécharger `analytics/events` + `analytics/incidents` (borné, avec SHA-256).
+- [x] Permettre à `telecharger_agregation.py` de figer la **même** révision
+      (`--revision`) : le run candidat rejoue ainsi la curation, les référentiels et
+      l'historique analytics exactement tels que publiés, sans dépendre de la tête HF.
 - [ ] Télécharger la référence analytics/détection de la révision retenue.
+- [ ] Amorcer le run candidat avec les **événements** de référence (fichier cumulatif)
+      et vider `analytics/incidents` avant détection (fichier réécrit) : sinon la
+      comparaison mesurerait l'historique, ou passerait à tort si la détection
+      produisait zéro incident.
 - [ ] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
 - [ ] Produire et conserver le rapport de comparaison en artefact.
 - [ ] Verdict :
@@ -154,8 +175,13 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
   exacte serait alors impossible sans rejouer l'ancien code.
 - La révision `c70ff09a` est la tête HF au moment de la comparaison de curation, pas une
   référence historique figée : elle peut déjà contenir des sorties post-optimisation.
-- Les événements/incidents sont persistés avec fusion d'historique par `event_id` : il
-  faut comparer la partition du jour, pas le fichier cumulatif complet.
+- Les événements sont cumulatifs et fusionnés par `event_id` : comparer le fichier
+  complet n'a de sens que si le run candidat part du même instantané initial ; sinon
+  il faut isoler les événements du jour par `first_seen`/`run_id`.
+- Les incidents sont réécrits à chaque run : la révision de référence peut contenir
+  les incidents d'une **autre journée** si un run ultérieur a relancé la détection.
+  L'inventaire doit dater la dernière modification de `analytics/incidents` avant de
+  retenir une révision.
 - Un run `analytics,detect` complet reste long (environ 1 h 20 pour l'agrégation) et
   peut dépasser les timeouts si le périmètre est élargi.
 
@@ -164,10 +190,11 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
 - `scripts/deploy/inventorier_reference_detection.py` (inventaire, livré)
 - `.github/workflows/inventaire-reference.yml` (workflow manuel, livré)
 - `tests/test_inventorier_reference_detection.py` (tests de l'inventaire, livrés)
-- `scripts/deploy/comparer_detection_reference.py` (nouveau)
+- `scripts/deploy/comparer_detection_reference.py` (livré)
+- `scripts/deploy/telecharger_reference_detection.py` (livré)
 - `scripts/deploy/telecharger_reference_curation.py` (réutilisé ou étendu)
 - `.github/workflows/pipeline.yml` (mode de comparaison)
-- `tests/test_comparer_detection_reference.py` (nouveau)
+- `tests/test_comparer_detection_reference.py` (livré)
 - `docs/suivi-lot25-optimisations.md` (verdict et case métier)
 - `docs/analyse-optimisation-pipeline.md` (mesures et limites)
 
@@ -178,3 +205,7 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
 | 2026-12-04 | Plan rédigé | Décision : référence exacte avant O1 | Inventaire de la révision |
 | 2026-12-04 | Analyse des runs | `47048512741` et `47109046647` n'ont pas publié ; seul `47073105780` a publié la détection | Lancer l'inventaire CI pour localiser les révisions |
 | 2026-12-04 | Outil d'inventaire | Script + workflow + 3 tests, lint et tests verts | Dispatch du workflow sur `2026-11-20` |
+| 2026-12-04 | Premier inventaire | Les 40 révisions renvoient `RemoteEntryNotFoundError` : l'outil cherchait `analytics/events/date=…` alors que le stockage est à plat | Corriger l'inventaire et ajouter le comparateur |
+| 2026-12-04 | Comparateur détection | `comparer_detection_reference.py` + 7 tests, `ruff` et `mypy` verts ; stockage à plat confirmé dans le code | Fusionner puis relancer l'inventaire |
+| 2026-12-04 | Téléchargeur de référence | `telecharger_reference_detection.py` + 5 tests ; `telecharger_agregation.py` peut figer la révision | Ajouter le mode CI de comparaison |
+| 2026-12-04 | Mode CI comparaison | Inputs `compare_detection_reference` / `detection_reference_revision`, amorçage des événements, incidents vidés, comparaison sans publication, artefact | Fusionner puis lancer l'inventaire |

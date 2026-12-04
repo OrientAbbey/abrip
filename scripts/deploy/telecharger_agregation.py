@@ -68,15 +68,19 @@ def telecharger(
     token: str,
     *,
     max_workers: int = 16,
+    revision: str | None = None,
 ) -> dict[str, int | float]:
     """Télécharge les données d'agrégation puis nettoie les métadonnées HF.
 
     Le transfert des blobs est assuré par ``hf_xet`` (installé avec
     ``huggingface_hub``) ; ``max_workers`` règle la concurrence des fichiers,
-    en complément de la concurrence adaptative interne à Xet.
+    en complément de la concurrence adaptative interne à Xet. ``revision`` fige
+    la révision du dataset (utile pour rejouer exactement une référence).
     """
     if not 1 <= max_workers <= 64:
         raise ValueError("max_workers doit être compris entre 1 et 64")
+    if revision is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", revision):
+        raise ValueError("revision invalide")
 
     from huggingface_hub import snapshot_download
 
@@ -91,6 +95,7 @@ def telecharger(
         allow_patterns=motifs(jour),
         token=token,
         max_workers=max_workers,
+        revision=revision,
     )
     duree_s = time.perf_counter() - debut
     shutil.rmtree(destination / ".cache", ignore_errors=True)
@@ -118,6 +123,11 @@ def main() -> None:
         default=int(os.environ.get("ABRIP_HF_DOWNLOAD_WORKERS", "16")),
         help="nombre de téléchargements de fichiers concurrents (défaut : 16)",
     )
+    parser.add_argument(
+        "--revision",
+        default="",
+        help="révision du dataset à figer (vide = tête du dépôt)",
+    )
     args = parser.parse_args()
 
     try:
@@ -135,7 +145,14 @@ def main() -> None:
 
     destination = Path(args.destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    telecharger(args.repo, args.day, destination, token, max_workers=args.max_workers)
+    telecharger(
+        args.repo,
+        args.day,
+        destination,
+        token,
+        max_workers=args.max_workers,
+        revision=args.revision or None,
+    )
     print(f"Données d'agrégation téléchargées dans {destination}", flush=True)
 
 

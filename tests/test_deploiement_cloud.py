@@ -199,6 +199,71 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
     assert "contains(inputs.stages" in valeur["jobs"]["aggreger"]["if"]
 
 
+def test_reference_detection_est_opt_in_et_sans_publication():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(pipeline)
+    workflow_dispatch = valeur.get("on", valeur.get(True))["workflow_dispatch"]
+    inputs = workflow_dispatch["inputs"]
+    comparaison_saisie = inputs["compare_detection_reference"]
+    revision_saisie = inputs["detection_reference_revision"]
+    aggreger = valeur["jobs"]["aggreger"]
+    etapes = aggreger["steps"]
+    validation = next(
+        step for step in etapes if step.get("name") == "0/4a Valider la comparaison de détection"
+    )
+    telechargement = next(
+        step
+        for step in etapes
+        if step.get("name") == "0/4b Télécharger et figer la référence de détection HF"
+    )
+    amorcage = next(
+        step for step in etapes if step.get("name") == "0/4c Amorcer les événements de référence"
+    )
+    nettoyage = next(
+        step for step in etapes if step.get("name") == "2/4c Libérer la curation avant comparaison"
+    )
+    comparaison = next(
+        step
+        for step in etapes
+        if step.get("name") == "2/4d Comparer exactement les sorties de détection"
+    )
+    rapport = next(
+        step
+        for step in etapes
+        if step.get("name") == "2/4e Conserver le rapport de comparaison détection"
+    )
+
+    assert comparaison_saisie["type"] == "boolean" and comparaison_saisie["default"] is False
+    assert revision_saisie["default"] == ""
+    assert "COMPARE_DETECTION_REFERENCE" in aggreger["env"]
+    assert "DETECTION_REFERENCE_REVISION" in aggreger["env"]
+    assert "detection_reference_revision est obligatoire" in validation["run"]
+    assert "La comparaison de détection exige la phase analytics." in validation["run"]
+    assert "La comparaison de détection exige la phase detect." in validation["run"]
+    assert "La comparaison de détection interdit la phase publish." in validation["run"]
+    assert "telecharger_reference_detection.py" in telechargement["run"]
+    assert "--max-gib 10" in telechargement["run"]
+    assert telechargement["timeout-minutes"] == 30
+    assert 'rm -rf "$DATA/events"' in amorcage["run"]
+    assert 'rm -rf "$DATA/incidents"' in amorcage["run"]
+    assert "comparer_detection_reference.py" in comparaison["run"]
+    assert comparaison["timeout-minutes"] == 45
+    assert "--stage publish" not in comparaison["run"]
+    assert 'rm -rf "$ABRIP_DATA_DIR/curated"' in nettoyage["run"]
+    assert rapport["uses"] == "actions/upload-artifact@v4"
+    assert "detection-comparison-" in rapport["with"]["name"]
+    assert rapport["with"]["retention-days"] == 7
+    noms = [step.get("name", "") for step in etapes]
+    assert noms.index("0/4b Télécharger et figer la référence de détection HF") < noms.index(
+        "0/4c Amorcer les événements de référence"
+    )
+    assert noms.index("0/4c Amorcer les événements de référence") < noms.index("2/4 Détection")
+    assert noms.index("2/4 Détection") < noms.index("2/4c Libérer la curation avant comparaison")
+    assert noms.index("2/4c Libérer la curation avant comparaison") < noms.index(
+        "2/4d Comparer exactement les sorties de détection"
+    )
+
+
 def test_chaque_phase_est_une_etape_visible():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):

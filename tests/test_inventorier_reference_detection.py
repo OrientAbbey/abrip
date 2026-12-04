@@ -21,26 +21,28 @@ def module() -> ModuleType:
 
 def test_resumer_partition_ne_garde_que_les_parquet(module: ModuleType) -> None:
     entries = [
-        SimpleNamespace(path="analytics/events/date=2026-11-20/a.parquet", size=10),
-        SimpleNamespace(path="analytics/events/date=2026-11-20/b.parquet", size=20),
-        SimpleNamespace(path="analytics/events/date=2026-11-20/notes.txt", size=5),
-        SimpleNamespace(path="analytics/events/date=2026-11-20/../secret.parquet", size=5),
+        SimpleNamespace(path="analytics/events/part-00000.parquet", size=10),
+        SimpleNamespace(path="analytics/events/part-00001.parquet", size=20),
+        SimpleNamespace(path="analytics/events/notes.txt", size=5),
+        SimpleNamespace(path="analytics/events/../secret.parquet", size=5),
+        SimpleNamespace(path="analytics/events/.cache/blob.parquet", size=5),
     ]
 
-    result = module.resumer_partition(entries, "analytics/events/date=2026-11-20/")
+    result = module.resumer_partition(entries, "analytics/events/")
 
     assert result["files"] == 2
     assert result["bytes"] == 30
     assert result["sample"] == [
-        "analytics/events/date=2026-11-20/a.parquet",
-        "analytics/events/date=2026-11-20/b.parquet",
+        "analytics/events/part-00000.parquet",
+        "analytics/events/part-00001.parquet",
     ]
 
 
-def test_inventorier_marque_les_partitions_absentes(module: ModuleType) -> None:
+@pytest.mark.parametrize("error_name", ["EntryNotFoundError", "RemoteEntryNotFoundError"])
+def test_inventorier_marque_les_repertoires_absents(module: ModuleType, error_name: str) -> None:
     class ApiAbsente:
         def list_repo_tree(self, **kwargs: object) -> list[object]:
-            raise type("EntryNotFoundError", (Exception,), {})()
+            raise type(error_name, (Exception,), {})()
 
     rapport = module.inventorier(ApiAbsente(), "owner/data", "2026-11-20", ["abc"], "token")
 
@@ -49,6 +51,19 @@ def test_inventorier_marque_les_partitions_absentes(module: ModuleType) -> None:
         "bytes": 0,
         "absent": True,
     }
+
+
+def test_inventorier_liste_les_repertoires_a_plat(module: ModuleType) -> None:
+    appels: list[str] = []
+
+    class Api:
+        def list_repo_tree(self, **kwargs: object) -> list[object]:
+            appels.append(str(kwargs["path_in_repo"]))
+            return []
+
+    module.inventorier(Api(), "owner/data", "2026-11-20", ["abc"], "token")
+
+    assert appels == ["analytics/events", "analytics/incidents"]
 
 
 def test_revisions_dedoublonne_et_borne(module: ModuleType) -> None:

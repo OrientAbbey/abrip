@@ -43,6 +43,15 @@ on:
         required: false
         type: boolean
         default: false
+      compare_detection_reference:
+        description: "Comparer événements/incidents à une révision HF sans publier les sorties"
+        required: false
+        type: boolean
+        default: false
+      detection_reference_revision:
+        description: "Révision HF de référence pour la détection (obligatoire si comparaison)"
+        required: false
+        default: ""
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -417,6 +426,8 @@ jobs:
       ABRIP_ALERTS__WEBHOOK_URL: ${{ secrets.ABRIP_ALERTS__WEBHOOK_URL }}
       JOUR: ${{ matrix.day }}
       STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
+      COMPARE_DETECTION_REFERENCE: ${{ inputs.compare_detection_reference }}
+      DETECTION_REFERENCE_REVISION: ${{ inputs.detection_reference_revision }}
     steps:
       - uses: actions/checkout@v7
 
@@ -430,11 +441,63 @@ jobs:
           # hf_transfer est déprécié ; Xet est le transport fourni par HF Hub.
           HF_XET_HIGH_PERFORMANCE: "1"
         run: |
+          REVISION_ARGS=()
+          if [[ "$COMPARE_DETECTION_REFERENCE" == "true" ]]; then
+            REVISION_ARGS+=(--revision "$DETECTION_REFERENCE_REVISION")
+          fi
           uv run --locked --with "huggingface_hub==2.5.0" \
             --with "hf-xet==1.8.0" \
             python scripts/deploy/monitorer_ressources.py --phase download --interval 15 -- \
             python scripts/deploy/telecharger_agregation.py \
-            --repo "$HF_DATASET_REPO" --day "$JOUR" --destination "$ABRIP_DATA_DIR"
+            --repo "$HF_DATASET_REPO" --day "$JOUR" --destination "$ABRIP_DATA_DIR" \
+            "${REVISION_ARGS[@]}"
+
+      - name: "0/4a Valider la comparaison de détection"
+        if: ${{ inputs.compare_detection_reference }}
+        run: |
+          if [ -z "$DETECTION_REFERENCE_REVISION" ]; then
+            echo "detection_reference_revision est obligatoire pour comparer la détection."
+            exit 1
+          fi
+          case ",$STAGES," in
+            *,analytics,*) ;;
+            *) echo "La comparaison de détection exige la phase analytics."; exit 1 ;;
+          esac
+          case ",$STAGES," in
+            *,detect,*) ;;
+            *) echo "La comparaison de détection exige la phase detect."; exit 1 ;;
+          esac
+          case ",$STAGES," in
+            *,publish,*) echo "La comparaison de détection interdit la phase publish."; exit 1 ;;
+          esac
+
+      - name: "0/4b Télécharger et figer la référence de détection HF"
+        if: ${{ inputs.compare_detection_reference }}
+        timeout-minutes: 30
+        run: |
+          uv run --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
+            python scripts/deploy/telecharger_reference_detection.py \
+            --repo "$HF_DATASET_REPO" --revision "$DETECTION_REFERENCE_REVISION" \
+            --date "$JOUR" --destination "$RUNNER_TEMP/detection-reference" --max-gib 10
+
+      - name: "0/4c Amorcer les événements de référence"
+        if: ${{ inputs.compare_detection_reference }}
+        run: |
+          set -euo pipefail
+          REFERENCE="$RUNNER_TEMP/detection-reference/analytics"
+          DATA="$ABRIP_DATA_DIR/analytics"
+          if [ -z "$(find "$REFERENCE/events" -maxdepth 1 -name '*.parquet' -print -quit)" ]; then
+            echo "Aucun événement de référence téléchargé : comparaison impossible."
+            exit 1
+          fi
+          # Événements : fichier cumulatif, on part exactement de la référence.
+          rm -rf "$DATA/events"
+          mkdir -p "$DATA/events"
+          cp "$REFERENCE/events/"*.parquet "$DATA/events/"
+          # Incidents : réécrits à chaque run, on part d'un répertoire vide.
+          rm -rf "$DATA/incidents"
+          mkdir -p "$DATA/incidents"
+          echo "Événements de référence amorcés : $(find "$DATA/events" -name '*.parquet' | wc -l) fichier(s)."
 
       - name: "1/4 Indicateurs"
         if: ${{ contains(env.STAGES, 'analytics') }}
@@ -486,6 +549,38 @@ jobs:
             ${{ runner.temp }}/detection-logs/detection-console.log
             ${{ env.ABRIP_DATA_DIR }}/logs/abrip.log
           include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: "2/4c Libérer la curation avant comparaison"
+        if: ${{ inputs.compare_detection_reference && contains(env.STAGES, 'detect') }}
+        run: |
+          rm -rf "$ABRIP_DATA_DIR/curated" "$ABRIP_DATA_DIR/raw" "$ABRIP_DATA_DIR/reference"
+          df -h /
+
+      - name: "2/4d Comparer exactement les sorties de détection"
+        if: ${{ inputs.compare_detection_reference && contains(env.STAGES, 'detect') }}
+        timeout-minutes: 45
+        env:
+          REFERENCE_DIR: ${{ runner.temp }}/detection-reference
+          REPORT: ${{ runner.temp }}/detection-reference/comparison.json
+        run: |
+          uv run --locked python scripts/deploy/monitorer_ressources.py \
+            --phase detection_compare --interval 15 -- \
+            uv run --locked python scripts/deploy/comparer_detection_reference.py \
+            --baseline-root "$REFERENCE_DIR" \
+            --candidate-root "$ABRIP_DATA_DIR" \
+            --manifest "$REFERENCE_DIR/reference-manifest.json" \
+            --date "$JOUR" \
+            --temp-directory "$RUNNER_TEMP/detection-compare-temp" \
+            --report "$REPORT"
+
+      - name: "2/4e Conserver le rapport de comparaison détection"
+        if: ${{ always() && inputs.compare_detection_reference }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: detection-comparison-${{ matrix.day }}
+          path: ${{ runner.temp }}/detection-reference/comparison.json
           if-no-files-found: warn
           retention-days: 7
 

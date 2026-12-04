@@ -68,6 +68,29 @@ def test_telechargement_nettoie_les_metadonnées_hf(tmp_path, monkeypatch):
     assert not (tmp_path / ".cache").exists()
 
 
+def test_telechargement_peut_figer_une_revision(tmp_path, monkeypatch):
+    module = _module()
+    appels: list[dict] = []
+
+    def faux_snapshot(**kwargs):
+        appels.append(kwargs)
+
+    faux_module = types.ModuleType("huggingface_hub")
+    faux_module.snapshot_download = faux_snapshot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", faux_module)
+
+    module.telecharger("compte/abrip-data", "2026-11-20", tmp_path, "jeton", revision="a" * 40)
+
+    assert appels[0]["revision"] == "a" * 40
+
+
+def test_revision_invalide_est_refusee(tmp_path):
+    module = _module()
+
+    with pytest.raises(ValueError, match="revision"):
+        module.telecharger("compte/abrip-data", "2026-11-20", tmp_path, "jeton", revision="../bad")
+
+
 def test_telechargement_mesure_les_octets_et_duree(tmp_path, monkeypatch):
     module = _module()
 
