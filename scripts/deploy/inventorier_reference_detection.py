@@ -2,8 +2,13 @@
 
 Outil de diagnostic en lecture seule, exécuté manuellement en CI (le jeton local
 n'a pas accès au dataset privé). Il liste l'historique des commits HF puis, pour
-chaque révision inspectée, les fichiers ``analytics/events`` et
-``analytics/incidents`` de la journée demandée.
+chaque révision inspectée, les fichiers Parquet de ``analytics/events`` et
+``analytics/incidents``.
+
+Ces deux tables sont stockées **à plat** (``analytics/events/*.parquet``) et non
+partitionnées par date : les événements sont fusionnés par ``event_id`` et les
+incidents sont réécrits à chaque exécution. La journée demandée sert donc à
+rattacher l'inventaire à un run, pas à filtrer des chemins.
 
 Usage :
     python scripts/deploy/inventorier_reference_detection.py \
@@ -47,13 +52,13 @@ def _validate_repo(value: str) -> str:
 
 
 def _est_absent(exc: Exception) -> bool:
-    """Une partition absente est un résultat valide, pas une erreur d'accès."""
-    return type(exc).__name__ == "EntryNotFoundError"
+    """Un répertoire absent est un résultat valide, pas une erreur d'accès."""
+    return type(exc).__name__.endswith("EntryNotFoundError")
 
 
 def resumer_partition(entries: list[Any], prefix: str) -> dict[str, Any]:
-    """Résume les Parquet d'une partition sans conserver les chemins sensibles."""
-    fichiers = []
+    """Résume les Parquet d'un répertoire sans conserver les chemins sensibles."""
+    fichiers: list[dict[str, Any]] = []
     for entry in entries:
         path = str(getattr(entry, "path", "") or "")
         relative = PurePosixPath(path)
@@ -91,13 +96,13 @@ def inventorier(
     for revision in revisions:
         entree: dict[str, Any] = {"revision": revision}
         for table in _TABLES:
-            prefix = f"{table}/date={day}/"
+            prefix = f"{table}/"
             try:
                 entries = list(
                     api.list_repo_tree(
                         repo_id=repo,
                         repo_type="dataset",
-                        path_in_repo=prefix.rstrip("/"),
+                        path_in_repo=table,
                         recursive=True,
                         revision=revision,
                         token=token,
