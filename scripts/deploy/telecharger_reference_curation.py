@@ -91,7 +91,7 @@ def download_reference(
             entries = api.list_repo_tree(
                 repo_id=repo,
                 repo_type="dataset",
-                path=prefix.rstrip("/"),
+                path_in_repo=prefix.rstrip("/"),
                 recursive=True,
                 revision=revision,
             )

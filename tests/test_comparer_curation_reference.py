@@ -191,12 +191,12 @@ def _mock_huggingface(monkeypatch, size: int = 3, missing_rib: bool = False):
         def repo_info(self, **_kwargs):
             return SimpleNamespace(sha="b" * 40)
 
-        def list_repo_tree(self, *, path: str, **_kwargs):
-            if "/rib_snapshots/" in path and missing_rib:
-                raise EntryNotFoundError(path)
-            if "/rib_snapshots/" in path:
+        def list_repo_tree(self, *, path_in_repo: str, **_kwargs):
+            if "/rib_snapshots/" in path_in_repo and missing_rib:
+                raise EntryNotFoundError(path_in_repo)
+            if "/rib_snapshots/" in path_in_repo:
                 return []
-            return [SimpleNamespace(path=path + "/part-00000.parquet", size=size)]
+            return [SimpleNamespace(path=path_in_repo + "/part-00000.parquet", size=size)]
 
     telecharges = []
 
