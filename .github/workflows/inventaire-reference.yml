@@ -1,0 +1,53 @@
+name: Inventaire référence détection
+
+# Outil de diagnostic en lecture seule : liste les sorties analytics/events et
+# analytics/incidents publiées dans le dataset HF, par révision. Le jeton local
+# n'ayant pas accès au dataset privé, l'inventaire tourne en CI.
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Journée (AAAA-MM-JJ)"
+        required: false
+        default: "2026-11-20"
+      revision:
+        description: "Révisions explicites, séparées par des virgules (vide = tête + historique)"
+        required: false
+        default: ""
+      scan_commits:
+        description: "Nombre de commits HF à inspecter"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  inventaire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Inventorier les sorties publiées
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python scripts/deploy/inventorier_reference_detection.py \
+            --repo "$HF_DATASET_REPO" \
+            --date "${{ inputs.date }}" \
+            --revision "${{ inputs.revision }}" \
+            --scan-commits "${{ inputs.scan_commits }}" \
+            --report "$RUNNER_TEMP/inventaire-reference.json"
+
+      - name: Conserver l'inventaire
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inventaire-reference-${{ inputs.date }}
+          path: ${{ runner.temp }}/inventaire-reference.json
+          if-no-files-found: warn
+          retention-days: 7
