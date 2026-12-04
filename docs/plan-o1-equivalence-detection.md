@@ -20,13 +20,14 @@ restent la référence pour les optimisations déjà livrées.
 
 | Élément | Valeur |
 |---|---|
-| Branche / commit `main` | `46beb68` |
+| Branche / commit `main` | `9e0fc51` (après #78) |
 | Curation `rrc19` | exacte vs révision `c70ff09a`, 0 ligne exclusive |
 | Détection référence `47048512741` | `2 051 794` événements / `1 922 473` incidents |
 | Run complet `47073105780` | `2 051 794` événements / `1 922 471` incidents |
 | Contrôle `detect` seul `47109046647` | `2 051 793` événements / `1 922 471` incidents |
 | Publication des sorties de détection | **seul `47073105780` a publié** ; `47048512741` et `47109046647` ont sauté l'étape « 4/4 Publication Hugging Face » |
-| Comparaison exacte événements/incidents | **non faite** ; les Parquet de la référence n'ont jamais été publiés dans HF |
+| Comparaison exacte événements/incidents | **non faite** ; les Parquet de la référence `47048512741` n'ont jamais été publiés dans HF |
+| Révision de référence retenue | `ce2c71d21bb7` (fin de publication de `47073105780`, 2026-12-03 12:30:37) |
 | Stockage des sorties | `analytics/events/*.parquet` **cumulatif** fusionné par `event_id` ; `analytics/incidents/*.parquet` **réécrit** à chaque run (pas de partition `date=`) |
 
 Écart à instruire : deux incidents de moins entre la référence et le run complet, et
@@ -71,15 +72,33 @@ porte les sorties de détection de référence (et non une révision déjà post
 - [x] Corriger l'inventaire après le premier passage : les tables sont stockées à plat
       (`analytics/events/*.parquet`, `analytics/incidents/*.parquet`), pas en
       `date=AAAA-MM-JJ` ; `RemoteEntryNotFoundError` doit être traité comme absent.
-- [ ] Lister l'historique des commits HF et leurs horodatages pour rattacher chaque
-      révision à un run GitHub (relancer le workflow après fusion du correctif).
-- [ ] Pour `c70ff09a` et la révision publiée par `47073105780` : lister
+- [x] Lister l'historique des commits HF et leurs horodatages pour rattacher chaque
+      révision à un run GitHub : 118 commits, tête `c70ff09a`.
+- [x] Pour `c70ff09a` et la révision publiée par `47073105780` : lister
       `analytics/events/*.parquet` et `analytics/incidents/*.parquet` (nombre de
-      fichiers, octets, empreinte) pour dater la dernière publication analytics.
-- [ ] Identifier la révision HF utilisée comme entrée par `47048512741` (instantané
+      fichiers, octets) pour dater la dernière publication analytics.
+- [x] Identifier la révision HF utilisée comme entrée par `47048512741` (instantané
       autour du 2026-12-03 06:14 UTC), pour un éventuel rejeu sur données pré-correctif.
-- [ ] Consigner le résultat dans le journal ci-dessous et décider de la révision de
+- [x] Consigner le résultat dans le journal ci-dessous et décider de la révision de
       comparaison.
+
+**Résultat de l'inventaire (run `47448840141`, 118 commits) :** dans la fenêtre
+inspectée, `analytics/events` et `analytics/incidents` ne changent que deux fois :
+
+| Commit HF | Horodatage UTC | Événements | Incidents | Interprétation |
+|---|---|---|---|---|
+| `89450d86f93c` | 2026-11-29 18:23:12 | 1 fichier, 693 039 o | 1 fichier, 580 642 o | petit jeu de démonstration |
+| `cef1e4ee7baf` | 2026-12-03 12:29:45 | 1 fichier, 98 551 088 o | 40 fichiers, 80 161 950 o | **publication de `47073105780`** (étape 4/4 : 12:29:32 → 12:30:19) |
+
+Aucune révision ultérieure ne modifie ces deux tables, y compris la publication du
+2026-12-04 13:29 qui ne remplace que des partitions curées. Les tailles restent
+identiques jusqu'à la tête `c70ff09a`.
+
+**Révision de comparaison retenue : `ce2c71d21bb7`** (commit du manifeste à
+12:30:37, dernier commit de la publication de `47073105780`). Elle contient à la fois
+les sorties de détection publiées par ce run et les données curées exactes qu'il a
+consommées ; elle précède la re-publication `rrc19` du 2026-12-04, qui ne doit pas
+entrer dans la comparaison.
 
 **Décision (mise à jour) :** les sorties de `47048512741` n'ont jamais été publiées.
 La comparaison exacte directe contre la référence est donc impossible. Deux preuves
@@ -121,7 +140,7 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 
 ## Étape 2 — Exécution CI et verdict
 
-- [ ] Ajouter un mode de comparaison à `.github/workflows/pipeline.yml` (même logique
+- [x] Ajouter un mode de comparaison à `.github/workflows/pipeline.yml` (même logique
       que `compare_curation_reference`, sans publication) ou un workflow manuel dédié.
 - [x] Créer `scripts/deploy/telecharger_reference_detection.py` pour figer une révision
       et télécharger `analytics/events` + `analytics/incidents` (borné, avec SHA-256).
@@ -209,3 +228,6 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Comparateur détection | `comparer_detection_reference.py` + 7 tests, `ruff` et `mypy` verts ; stockage à plat confirmé dans le code | Fusionner puis relancer l'inventaire |
 | 2026-12-04 | Téléchargeur de référence | `telecharger_reference_detection.py` + 5 tests ; `telecharger_agregation.py` peut figer la révision | Ajouter le mode CI de comparaison |
 | 2026-12-04 | Mode CI comparaison | Inputs `compare_detection_reference` / `detection_reference_revision`, amorçage des événements, incidents vidés, comparaison sans publication, artefact | Fusionner puis lancer l'inventaire |
+| 2026-12-04 | Fusion #78 | `main` à `9e0fc51` ; CI verte ; outils de comparaison et mode CI disponibles | Inventaire HF sur 118 commits |
+| 2026-12-04 | Inventaire HF | 118 commits ; `analytics/events`/`incidents` changent à `cef1e4ee7baf` (2026-12-03 12:29:45), publication de `47073105780` ; plus aucun changement ensuite | Retenir `ce2c71d21bb7` comme référence |
+| 2026-12-04 | Révision de comparaison | `ce2c71d21bb7` (manifeste du 12:30:37) : sorties de `47073105780` + curation exacte qu'il a consommée | Lancer `analytics,detect` avec `compare_detection_reference=true` |
