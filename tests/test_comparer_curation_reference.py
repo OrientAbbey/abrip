@@ -26,6 +26,7 @@ def scripts() -> dict[str, ModuleType]:
         loaded[name] = module
     return loaded
 
+
 JOUR = "2026-11-20"
 COLLECTEUR = "rrc19"
 
@@ -167,8 +168,7 @@ def test_comparaison_streaming_traite_plusieurs_batches_arrow(tmp_path, scripts)
         {
             "asn": [index % 1300 for index in range(row_count)],
             "prefix": [
-                None if index % 19 == 0 else f"prefix-{index % 37}"
-                for index in range(row_count)
+                None if index % 19 == 0 else f"prefix-{index % 37}" for index in range(row_count)
             ],
         }
     )
@@ -190,9 +190,7 @@ def test_comparaison_streaming_traite_plusieurs_batches_arrow(tmp_path, scripts)
     assert report["tables"]["bgp_elements"]["largest_bucket_rows"] < row_count
 
 
-def test_comparaison_par_lots_detecte_un_doublon_reparti_en_plusieurs_fichiers(
-    tmp_path, scripts
-):
+def test_comparaison_par_lots_detecte_un_doublon_reparti_en_plusieurs_fichiers(tmp_path, scripts):
     baseline = tmp_path / "baseline" / "curated"
     candidate = tmp_path / "candidate" / "curated"
     left = _partition(baseline, "bgp_elements")
@@ -299,6 +297,7 @@ def _mock_huggingface(monkeypatch, size: int = 3, missing_rib: bool = False):
 
         def list_repo_tree(self, *, path_in_repo: str, **_kwargs):
             if "/rib_snapshots/" in path_in_repo and missing_rib:
+
                 def missing_entry():
                     raise RemoteEntryNotFoundError(path_in_repo)
                     yield

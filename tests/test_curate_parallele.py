@@ -150,9 +150,7 @@ def _curer_et_resumer(tmp_path: Path, workers: int, monkeypatch) -> tuple[dict, 
     return totaux, catalog
 
 
-def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(
-    tmp_path, monkeypatch, caplog
-):
+def test_curate_day_parallele_par_collecteur_equivaut_au_sequentiel(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="abrip.etl.curate")
     _ExecuteurSynchrone.appels.clear()
 

@@ -144,13 +144,19 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
         if step.get("name") == "Conserver les partitions curées de référence"
     )
     telechargement = next(
-        step for step in collecteur["steps"] if step.get("name") == "Télécharger et figer la référence curée HF"
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Télécharger et figer la référence curée HF"
     )
     comparaison = next(
-        step for step in collecteur["steps"] if step.get("name") == "Comparer exactement les partitions curées"
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Comparer exactement les partitions curées"
     )
     rapport = next(
-        step for step in collecteur["steps"] if step.get("name") == "Conserver le rapport de comparaison"
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Conserver le rapport de comparaison"
     )
 
     assert saisie["type"] == "boolean" and saisie["default"] is False
@@ -164,8 +170,7 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
     assert "La comparaison de référence interdit la phase $phase." in validation["run"]
     assert "Choisir soit la conservation, soit la comparaison sur le runner." in validation["run"]
     assert sauvegarde["if"] == (
-        "${{ success() && inputs.preserve_curation_reference && "
-        "contains(env.STAGES, 'curate') }}"
+        "${{ success() && inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}"
     )
     assert sauvegarde["uses"] == "actions/upload-artifact@v4"
     assert sauvegarde["with"]["retention-days"] == 3
@@ -409,7 +414,9 @@ def test_publication_sans_manifeste(module, tmp_path, monkeypatch):
     assert not (tmp_path / "manifest.json").exists()
 
 
-def test_publication_curation_cible_exactement_les_partitions_du_collecteur(module, tmp_path, monkeypatch):
+def test_publication_curation_cible_exactement_les_partitions_du_collecteur(
+    module, tmp_path, monkeypatch
+):
     appels = []
     monkeypatch.setattr(module, "publier", lambda *a, **k: appels.append(k))
 
@@ -507,9 +514,7 @@ def test_publication_remplace_les_parquet_obsoletes_dans_un_seul_commit(
     commit = calls["create_commit"]
     assert commit["parent_commit"] == "pinned-parent"
     operations = commit["operations"]
-    assert [
-        (type(operation), operation.path_in_repo) for operation in operations
-    ] == [
+    assert [(type(operation), operation.path_in_repo) for operation in operations] == [
         (DeleteOperation, prefix + "obsolete-fragment.parquet"),
         (AddOperation, prefix + "part-00000.parquet"),
     ]
