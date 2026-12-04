@@ -9,6 +9,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 - **Run de confirmation analytics :** [`46533146888`](https://github.com/OrientAbbey/abrip/actions/runs/46533146888), téléchargement HF réussi (4 234 fichiers, 7 min 52 s), puis l'étape analytics s'est arrêtée après 16 min 02 s avec le code 143. Aucun motif explicite de timeout, annulation manuelle ou OOM n'est disponible dans les logs ; ce run ne confirme pas le correctif.
 - **CI PR #69 après `b2857d0` :** Python a échoué sur un test fragile du benchmark O5, qui exigeait une durée arrondie supérieure à zéro pour un tri synthétique de 4 lignes ; les autres contrôles visibles ont réussi ou ont été ignorés.
 - **Suite du lot (branche `fix/trace-detection-memoire`, PR [#75](https://github.com/OrientAbbey/abrip/pull/75)) :** la réduction mémoire de `visibility_drop`, le précalcul partitionné et la correction de `finalize` ont été validés par les runs [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741), [`47062116933`](https://github.com/OrientAbbey/abrip/actions/runs/47062116933) et [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856). Les cases ci-dessous sont mises à jour à partir de ces preuves.
+- **Fusion de la PR #75 :** la PR a été squashée dans `main` le 2026-12-04 au commit `ece05dc`, après CI verte sur `8538197` (run [`47395907242`](https://github.com/OrientAbbey/abrip/actions/runs/47395907242)) ; la CI post-merge [`47397427445`](https://github.com/OrientAbbey/abrip/actions/runs/47397427445) est verte et la branche a été supprimée. La PR apporte le correctif de publication ciblée et la parité exacte `rrc19` documentés en § 6.5.
 
 ## État d'ensemble
 
@@ -20,7 +21,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
 | 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
 | 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
-| 6 | O10, validation finale et livraison | **Presque terminé** : CI verte, validation locale couverte par la CI, publication et manifeste verts ; restent le run cloud 5 collecteurs toutes phases et la fusion de la PR #75 |
+| 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
 
 ## Phase 0 — OOM, mesures et référence
 
@@ -297,6 +298,19 @@ Ces cinq contrôles sont exécutés par le job CI « Tests Python » ; il est ve
 - [x] Mettre à jour `docs/plan-optimisations.md`, ce fichier de suivi et `docs/suivi-modifications.md`.
 - [x] Créer une seule PR vers `main` avec synthèse des mesures, tests, risques et changements explicitement écartés.
 - [x] Fusion squash uniquement après CI verte, tests locaux complets et run cloud accepté. **Fusion effectuée le 2026-12-02 :** PR #69 squashée dans `main` au commit `fc4c4fb` après CI verte sur `a5ee773` et acceptation du run analytics-only `46782179067`. La preuve détaillée et la portée exacte sont dans le commentaire de la PR. Ce point ne vaut pas validation d'un run **toutes phases** : l'item correspondant de 6.3 reste ouvert.
+- [x] Fusionner la PR #75 après CI verte. **Fusion effectuée le 2026-12-04 :** PR #75 squashée dans `main` au commit `ece05dc`, CI verte sur `8538197` (run [`47395907242`](https://github.com/OrientAbbey/abrip/actions/runs/47395907242)), puis CI post-merge verte [`47397427445`](https://github.com/OrientAbbey/abrip/actions/runs/47397427445). Branche `fix/trace-detection-memoire` supprimée (locale et distante).
+
+### 6.5 Correctif de publication ciblée et parité `rrc19` (2026-12-04)
+
+**Cause du surplus.** La publication `upload_folder` vers Hugging Face laissait en place les anciens fragments Parquet d'une partition déjà publiée. Un rejeu pouvait donc cumuler les lignes de l'ancien et du nouveau fragment, ce qui expliquait le surplus de `bgp_elements` observé lors des comparaisons.
+
+**Correctif.** `scripts/deploy/run_pipeline.py` supprime désormais, avant l'ajout, les fichiers de la partition curée ciblée encore présents dans le dépôt distant ; la suppression et l'ajout sont regroupés dans un commit atomique. `.github/workflows/pipeline.yml` expose les options de comparaison associées et `tests/test_deploiement_cloud.py` couvre le remplacement ciblé et la publication. Commit initial : `d2a53ae` (`fix: replace stale curated HF partition files`).
+
+**Preuves cloud.**
+- Run [`47341651624`](https://github.com/OrientAbbey/abrip/actions/runs/47341651624) : ingestion, curation et publication `rrc19` réussies ; le nettoyage des anciens fragments est effectif.
+- Run [`47345631245`](https://github.com/OrientAbbey/abrip/actions/runs/47345631245) : comparaison exacte `rrc19` au 2026-11-20, rapport `identical`. Révision de référence HF `c70ff09a1362f37baead0b74ab75e85998fc1d7b` ; `baseline_rows = candidate_rows = 59 650 291` pour `bgp_elements` et `35 291 997` pour `rib_snapshots` ; `baseline_only_rows = candidate_only_rows = 0`.
+
+**Périmètre et limites.** Seul `rrc19` au 2026-11-20 est validé. Le run [`47354941593`](https://github.com/OrientAbbey/abrip/actions/runs/47354941593) a produit un rapport `identical` pour `route-views.jinx`, mais avec 0 fichier et 0 ligne des deux côtés : ce n'est pas une validation de données réelles. Les comparaisons de `route-views.napafrica`, `rrc00` et `route-views2` ont été annulées faute de temps et ne prouvent rien. Aucune parité n'est revendiquée pour ces collecteurs.
 
 ## Décisions à consigner si une optimisation n'est pas retenue
 

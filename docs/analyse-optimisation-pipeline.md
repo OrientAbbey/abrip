@@ -1100,5 +1100,34 @@ référence ou un artefact de comparaison, puis comparer par ensembles triés le
 `event_id` et `incident_id` et, pour chaque identifiant, tous les champs métier.
 Si la comparaison exacte n’est pas disponible, conserver explicitement cette
 limite ; ne pas réécrire ni « corriger » les résultats en se basant sur les
-comptages seuls. La fusion de la PR [#75](https://github.com/OrientAbbey/abrip/pull/75)
-reste également à effectuer.
+comptages seuls. La PR [#75](https://github.com/OrientAbbey/abrip/pull/75) a été
+fusionnée dans `main` le 2026-12-04 au commit `ece05dc`.
+
+## 18. Correctif de publication ciblée et parité `rrc19` (2026-12-04)
+
+La publication `upload_folder` vers Hugging Face laissait en place les anciens
+fragments Parquet d’une partition déjà publiée : un rejeu cumulait les lignes de
+l’ancien et du nouveau fragment, d’où le surplus de `bgp_elements`. Le correctif
+supprime d’abord les fichiers de la partition curée ciblée encore présents dans
+le dépôt distant, puis ajoute les nouveaux fichiers dans le même commit
+atomique (`scripts/deploy/run_pipeline.py`, options de comparaison dans
+`.github/workflows/pipeline.yml`, tests dans `tests/test_deploiement_cloud.py`).
+
+Preuves cloud :
+
+| Étape | Run | Résultat |
+|---|---|---|
+| Ingestion, curation et publication `rrc19` | [`47341651624`](https://github.com/OrientAbbey/abrip/actions/runs/47341651624) | Réussies ; le nettoyage des anciens fragments est effectif |
+| Comparaison exacte `rrc19` au 2026-11-20 | [`47345631245`](https://github.com/OrientAbbey/abrip/actions/runs/47345631245) | `identical` |
+
+La révision de référence est `c70ff09a1362f37baead0b74ab75e85998fc1d7b`.
+Les deux côtés comptent `59 650 291` lignes `bgp_elements` et `35 291 997`
+lignes `rib_snapshots`, avec `baseline_only_rows = candidate_only_rows = 0`.
+
+**Limites.** Seul `rrc19` est validé. Le rapport `identical` de
+`route-views.jinx` porte sur 0 fichier et 0 ligne des deux côtés : ce n’est pas
+une validation de données réelles. Les comparaisons de `route-views.napafrica`,
+`rrc00` et `route-views2` ont été annulées et ne prouvent rien. Aucune parité
+n’est revendiquée pour ces collecteurs. La fusion de la PR #75 est effective au
+commit `ece05dc`, avec CI post-merge verte (run
+[`47397427445`](https://github.com/OrientAbbey/abrip/actions/runs/47397427445)).
