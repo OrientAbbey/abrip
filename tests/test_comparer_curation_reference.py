@@ -106,12 +106,82 @@ def test_comparaison_semantique_garde_les_doublons_et_nulls(tmp_path, scripts):
         collector=COLLECTEUR,
         manifest_path=_manifest(tmp_path),
         temp_directory=tmp_path / "duckdb-temp",
+        bucket_target_rows=1,
     )
 
     assert report["result"] == "identical"
-    assert report["tables"]["bgp_elements"]["method"] == "duckdb_except_all"
+    assert report["tables"]["bgp_elements"]["method"] == "bucketed_except_all"
     assert report["tables"]["bgp_elements"]["baseline_only_rows"] == 0
     assert report["tables"]["bgp_elements"]["candidate_only_rows"] == 0
+    assert report["tables"]["bgp_elements"]["bucket_count"] > 1
+
+
+def test_comparaison_par_lots_garde_listes_nulls_et_doublons(tmp_path, scripts):
+    baseline = tmp_path / "baseline" / "curated"
+    candidate = tmp_path / "candidate" / "curated"
+    gauche = _partition(baseline, "bgp_elements") / "part-00000.parquet"
+    droite = _partition(candidate, "bgp_elements") / "part-00000.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "asn": pa.array([1, 1, None, 3], type=pa.int64()),
+                "as_path": pa.array([[1, 2], [1, 2], None, []], type=pa.list_(pa.int64())),
+                "prefix": ["a", "a", None, "d"],
+            }
+        ),
+        gauche,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "asn": pa.array([None, 3, 1, 1], type=pa.int64()),
+                "as_path": pa.array([None, [], [1, 2], [1, 2]], type=pa.list_(pa.int64())),
+                "prefix": [None, "d", "a", "a"],
+            }
+        ),
+        droite,
+    )
+
+    report = scripts["comparer_curation_reference"].compare(
+        baseline,
+        candidate,
+        day=JOUR,
+        collector=COLLECTEUR,
+        manifest_path=_manifest(tmp_path),
+        temp_directory=tmp_path / "duckdb-temp",
+        bucket_target_rows=1,
+    )
+
+    assert report["result"] == "identical"
+    assert report["tables"]["bgp_elements"]["bucket_count"] == 4
+    assert report["tables"]["bgp_elements"]["baseline_only_rows"] == 0
+
+
+def test_comparaison_par_lots_detecte_un_doublon_reparti_en_plusieurs_fichiers(
+    tmp_path, scripts
+):
+    baseline = tmp_path / "baseline" / "curated"
+    candidate = tmp_path / "candidate" / "curated"
+    left = _partition(baseline, "bgp_elements")
+    right = _partition(candidate, "bgp_elements")
+    pq.write_table(pa.table({"asn": [1, 1, 2]}), left / "part-00000.parquet")
+    pq.write_table(pa.table({"asn": [1]}), left / "part-00001.parquet")
+    pq.write_table(pa.table({"asn": [1, 2]}), right / "part-00000.parquet")
+
+    report = scripts["comparer_curation_reference"].compare(
+        baseline,
+        candidate,
+        day=JOUR,
+        collector=COLLECTEUR,
+        manifest_path=_manifest(tmp_path),
+        temp_directory=tmp_path / "duckdb-temp",
+        bucket_target_rows=1,
+    )
+
+    assert report["result"] == "different"
+    assert report["tables"]["bgp_elements"]["baseline_only_rows"] == 2
+    assert report["tables"]["bgp_elements"]["candidate_only_rows"] == 0
+    assert list((tmp_path / "duckdb-temp").iterdir()) == []
 
 
 def test_comparaison_detecte_une_ligne_dupliquee_manquante(tmp_path, scripts):

@@ -245,9 +245,11 @@ jobs:
                   "Référence HF et entrées brutes ne correspondent pas "
                   "(l'une des deux partitions est vide) : arrêt avant curation."
               )
-          # Réserver une sortie candidate, son fichier trié temporaire,
-          # 16 Gio de spill DuckDB et 2 Gio libres après la comparaison.
-          required_bytes = 2 * reference_bytes + 18 * 1024**3
+          # Réserver la sortie candidate, les deux jeux de lots temporaires
+          # (référence + candidate), 4 Gio de spill DuckDB et 2 Gio libres.
+          # Les lots remplacent le tri global, mais nécessitent des copies
+          # temporaires des deux partitions.
+          required_bytes = 3 * reference_bytes + 6 * 1024**3
           print(
               f"Référence={reference_bytes} octets ; brut={raw_bytes} octets ; "
               f"fichiers_bruts={len(raw_files)} ; libre={free_bytes} octets ; "

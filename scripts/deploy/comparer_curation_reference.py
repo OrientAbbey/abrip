@@ -1,10 +1,9 @@
 """Compare exactement les partitions Parquet curées à leur référence HF.
 
-Les fichiers identiques sont validés par SHA-256. Si leur représentation
-physique diffère, DuckDB compare les lignes avec ``EXCEPT ALL`` dans les deux
-sens, ce qui conserve la multiplicité et les nulls. Mémoire et espace temporaire
-sont bornés pour que le comparateur échoue proprement plutôt que de saturer le
-runner.
+Les fichiers identiques sont validés par SHA-256. Sinon, les lignes sont
+dispatchées sur disque par hash de ligne, puis comparées exactement par
+``EXCEPT ALL`` dans chaque lot. Le hash ne décide jamais de l'égalité : les
+doublons et les nulls restent comparés par DuckDB.
 """
 
 from __future__ import annotations
@@ -12,8 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
+import shutil
 import sys
+import tempfile
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,11 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _COLLECTOR = re.compile(r"[A-Za-z0-9._-]+")
 _TABLES = ("bgp_elements", "rib_snapshots")
 _MEMORY_LIMIT = "4GB"
-_TEMP_LIMIT = "16GB"
+_TEMP_LIMIT = "4GB"
+_TEMP_LIMIT_BYTES = 4 * 1024**3
+_DISK_RESERVE_BYTES = 2 * 1024**3
+_BUCKET_TARGET_ROWS = 500_000
+_MAX_BUCKETS = 4096
 _MAX_FILES = 10_000
 
 
@@ -70,6 +76,24 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _quote_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _connection(temp_directory: Path) -> duckdb.DuckDBPyConnection:
+    temp_directory.mkdir(parents=True, exist_ok=True)
+    return duckdb.connect(
+        ":memory:",
+        config={
+            "memory_limit": _MEMORY_LIMIT,
+            "threads": "1",
+            "preserve_insertion_order": "false",
+            "temp_directory": str(temp_directory.resolve()),
+            "max_temp_directory_size": _TEMP_LIMIT,
+        },
+    )
+
+
 def _same_files(base: list[Path], candidate: list[Path], base_root: Path, candidate_root: Path) -> bool:
     if len(base) != len(candidate):
         return False
@@ -82,16 +106,20 @@ def _same_files(base: list[Path], candidate: list[Path], base_root: Path, candid
 
 
 def _differences(
-    connection: duckdb.DuckDBPyConnection, left: list[Path], right: list[Path]
+    connection: duckdb.DuckDBPyConnection,
+    left: list[Path],
+    right: list[Path],
+    columns: list[str],
 ) -> int:
     if not left:
         return _row_count(right)
     if not right:
         return _row_count(left)
-    query = """
+    selected = ", ".join(_quote_identifier(column) for column in columns)
+    query = f"""
         SELECT count(*) FROM (
-            SELECT * FROM read_parquet(?) EXCEPT ALL
-            SELECT * FROM read_parquet(?)
+            SELECT {selected} FROM read_parquet(?) EXCEPT ALL
+            SELECT {selected} FROM read_parquet(?)
         )
     """
     result = connection.execute(
@@ -102,6 +130,104 @@ def _differences(
     return int(result[0])
 
 
+def _bucket_count(rows: int, target_rows: int) -> int:
+    if target_rows < 1:
+        raise ValueError("la taille cible d'un lot doit être positive")
+    return max(1, min(_MAX_BUCKETS, math.ceil(rows / target_rows)))
+
+
+def _bucket_files(root: Path, bucket: int) -> list[Path]:
+    directory = root / f"_compare_bucket={bucket}"
+    return sorted(directory.glob("*.parquet")) if directory.exists() else []
+
+
+def _write_buckets(
+    connection: duckdb.DuckDBPyConnection,
+    files: list[Path],
+    columns: list[str],
+    destination: Path,
+    bucket_count: int,
+) -> None:
+    fields = ", ".join(
+        f"c{index} := {_quote_identifier(column)}" for index, column in enumerate(columns)
+    )
+    selected = ", ".join(_quote_identifier(column) for column in columns)
+    output = str(destination.resolve()).replace("'", "''")
+    query = f"""
+        COPY (
+            SELECT {selected},
+                   (hash(struct_pack({fields})) % {bucket_count}) AS _compare_bucket
+            FROM read_parquet(?, union_by_name = false)
+        )
+        TO '{output}'
+        (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (_compare_bucket))
+    """
+    connection.execute(query, [[str(path) for path in files]])
+
+
+def _bucketed_differences(
+    base_files: list[Path],
+    candidate_files: list[Path],
+    columns: list[str],
+    *,
+    table: str,
+    workspace: Path,
+    target_rows: int,
+) -> tuple[int, int, dict[str, int]]:
+    base_rows = _row_count(base_files)
+    candidate_rows = _row_count(candidate_files)
+    if not base_files:
+        return 0, candidate_rows, {"bucket_count": 0, "largest_bucket_rows": 0}
+    if not candidate_files:
+        return base_rows, 0, {"bucket_count": 0, "largest_bucket_rows": 0}
+
+    bucket_count = _bucket_count(max(base_rows, candidate_rows), target_rows)
+    stage_root = Path(tempfile.mkdtemp(prefix=f"{table}-", dir=workspace))
+    base_stage = stage_root / "baseline"
+    candidate_stage = stage_root / "candidate"
+    try:
+        copy_connection = _connection(stage_root / "copy-temp")
+        try:
+            _write_buckets(copy_connection, base_files, columns, base_stage, bucket_count)
+            _write_buckets(
+                copy_connection, candidate_files, columns, candidate_stage, bucket_count
+            )
+        finally:
+            copy_connection.close()
+
+        baseline_only = 0
+        candidate_only = 0
+        largest_bucket_rows = 0
+        for bucket in range(bucket_count):
+            left = _bucket_files(base_stage, bucket)
+            right = _bucket_files(candidate_stage, bucket)
+            left_rows = _row_count(left)
+            right_rows = _row_count(right)
+            largest_bucket_rows = max(largest_bucket_rows, left_rows, right_rows)
+            if not left:
+                candidate_only += right_rows
+                continue
+            if not right:
+                baseline_only += left_rows
+                continue
+
+            bucket_temp = stage_root / "duckdb-temp" / str(bucket)
+            connection = _connection(bucket_temp)
+            try:
+                baseline_only += _differences(connection, left, right, columns)
+                candidate_only += _differences(connection, right, left, columns)
+            finally:
+                connection.close()
+                shutil.rmtree(bucket_temp, ignore_errors=True)
+
+        return baseline_only, candidate_only, {
+            "bucket_count": bucket_count,
+            "largest_bucket_rows": largest_bucket_rows,
+        }
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
 def compare(
     baseline_root: Path,
     candidate_root: Path,
@@ -110,6 +236,7 @@ def compare(
     collector: str,
     manifest_path: Path,
     temp_directory: Path,
+    bucket_target_rows: int = _BUCKET_TARGET_ROWS,
 ) -> dict[str, Any]:
     """Compare les deux tables et renvoie un rapport sans recopier les données."""
     _validate_partition(day, collector)
@@ -119,53 +246,75 @@ def compare(
 
     baseline_root = baseline_root.resolve()
     candidate_root = candidate_root.resolve()
+    if bucket_target_rows < 1:
+        raise ValueError("bucket_target_rows doit être positif")
     temp_directory.mkdir(parents=True, exist_ok=True)
-    connection = duckdb.connect(
-        ":memory:",
-        config={
-            "memory_limit": _MEMORY_LIMIT,
-            "threads": "4",
-            "temp_directory": str(temp_directory.resolve()),
-            "max_temp_directory_size": _TEMP_LIMIT,
-        },
-    )
     tables: dict[str, Any] = {}
-    try:
-        for table in _TABLES:
-            base_files = _parquet_files(baseline_root, table, day, collector)
-            candidate_files = _parquet_files(candidate_root, table, day, collector)
-            base_schema = _schema(base_files)
-            candidate_schema = _schema(candidate_files)
-            base_rows = _row_count(base_files)
-            candidate_rows = _row_count(candidate_files)
+    partitions = {
+        table: (
+            _parquet_files(baseline_root, table, day, collector),
+            _parquet_files(candidate_root, table, day, collector),
+        )
+        for table in _TABLES
+    }
+    largest_staging_bytes = max(
+        (_size(base) + _size(candidate) for base, candidate in partitions.values()),
+        default=0,
+    )
+    free_bytes = shutil.disk_usage(temp_directory).free
+    required_bytes = 2 * largest_staging_bytes + _TEMP_LIMIT_BYTES + _DISK_RESERVE_BYTES
+    if free_bytes < required_bytes:
+        raise OSError(
+            f"espace temporaire insuffisant avant comparaison : "
+            f"{free_bytes} octets libres, {required_bytes} requis"
+        )
 
-            if base_schema != candidate_schema:
-                base_only = base_rows
-                candidate_only = candidate_rows
-                method = "schema_mismatch"
-            elif _same_files(base_files, candidate_files, baseline_root, candidate_root):
-                base_only = candidate_only = 0
-                method = "sha256_identical"
-            else:
-                base_only = _differences(connection, base_files, candidate_files)
-                candidate_only = _differences(connection, candidate_files, base_files)
-                method = "duckdb_except_all"
+    for table, (base_files, candidate_files) in partitions.items():
+        base_schema = _schema(base_files)
+        candidate_schema = _schema(candidate_files)
+        base_rows = _row_count(base_files)
+        candidate_rows = _row_count(candidate_files)
+        details = {"bucket_count": 0, "largest_bucket_rows": 0}
 
-            tables[table] = {
-                "matches": base_schema == candidate_schema and base_only == candidate_only == 0,
-                "method": method,
-                "baseline_files": len(base_files),
-                "candidate_files": len(candidate_files),
-                "baseline_bytes": _size(base_files),
-                "candidate_bytes": _size(candidate_files),
-                "baseline_rows": base_rows,
-                "candidate_rows": candidate_rows,
-                "baseline_only_rows": base_only,
-                "candidate_only_rows": candidate_only,
-                "schema_matches": base_schema == candidate_schema,
-            }
-    finally:
-        connection.close()
+        if base_schema != candidate_schema:
+            base_only = base_rows
+            candidate_only = candidate_rows
+            method = "schema_mismatch"
+        elif _same_files(base_files, candidate_files, baseline_root, candidate_root):
+            base_only = candidate_only = 0
+            method = "sha256_identical"
+        elif not base_files:
+            base_only, candidate_only = 0, candidate_rows
+            method = "bucketed_except_all"
+        elif not candidate_files:
+            base_only, candidate_only = base_rows, 0
+            method = "bucketed_except_all"
+        else:
+            columns = list(pq.ParquetFile(base_files[0]).schema_arrow.names)
+            base_only, candidate_only, details = _bucketed_differences(
+                base_files,
+                candidate_files,
+                columns,
+                table=table,
+                workspace=temp_directory,
+                target_rows=bucket_target_rows,
+            )
+            method = "bucketed_except_all"
+
+        tables[table] = {
+            "matches": base_schema == candidate_schema and base_only == candidate_only == 0,
+            "method": method,
+            "baseline_files": len(base_files),
+            "candidate_files": len(candidate_files),
+            "baseline_bytes": _size(base_files),
+            "candidate_bytes": _size(candidate_files),
+            "baseline_rows": base_rows,
+            "candidate_rows": candidate_rows,
+            "baseline_only_rows": base_only,
+            "candidate_only_rows": candidate_only,
+            "schema_matches": base_schema == candidate_schema,
+            **details,
+        }
 
     result = all(table["matches"] for table in tables.values())
     return {
@@ -175,7 +324,9 @@ def compare(
         "baseline_repo": manifest.get("repo_id"),
         "baseline_revision": manifest.get("revision"),
         "memory_limit": _MEMORY_LIMIT,
-        "temp_limit": _TEMP_LIMIT,
+        "temp_limit_per_bucket": _TEMP_LIMIT,
+        "bucket_target_rows": bucket_target_rows,
+        "disk_reserve_bytes": _DISK_RESERVE_BYTES,
         "tables": tables,
     }
 
