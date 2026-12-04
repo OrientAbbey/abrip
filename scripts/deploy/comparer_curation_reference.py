@@ -136,18 +136,14 @@ def _bucket_count(rows: int, target_rows: int) -> int:
     return max(1, min(_MAX_BUCKETS, math.ceil(rows / target_rows)))
 
 
-def _bucket_files(root: Path, bucket: int) -> list[Path]:
-    directory = root / f"_compare_bucket={bucket}"
-    return sorted(directory.glob("*.parquet")) if directory.exists() else []
-
-
-def _write_buckets(
+def _write_bucket(
     connection: duckdb.DuckDBPyConnection,
     files: list[Path],
     columns: list[str],
-    destination: Path,
     bucket_count: int,
-) -> None:
+    bucket: int,
+    destination: Path,
+) -> Path:
     fields = ", ".join(
         f"c{index} := {_quote_identifier(column)}" for index, column in enumerate(columns)
     )
@@ -155,14 +151,15 @@ def _write_buckets(
     output = str(destination.resolve()).replace("'", "''")
     query = f"""
         COPY (
-            SELECT {selected},
-                   (hash(struct_pack({fields})) % {bucket_count}) AS _compare_bucket
+            SELECT {selected}
             FROM read_parquet(?, union_by_name = false)
+            WHERE (hash(struct_pack({fields})) % {bucket_count}) = {bucket}
         )
         TO '{output}'
-        (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (_compare_bucket))
+        (FORMAT PARQUET, COMPRESSION ZSTD)
     """
     connection.execute(query, [[str(path) for path in files]])
+    return destination
 
 
 def _bucketed_differences(
@@ -185,40 +182,42 @@ def _bucketed_differences(
     stage_root = Path(tempfile.mkdtemp(prefix=f"{table}-", dir=workspace))
     base_stage = stage_root / "baseline"
     candidate_stage = stage_root / "candidate"
+    base_stage.mkdir()
+    candidate_stage.mkdir()
     try:
-        copy_connection = _connection(stage_root / "copy-temp")
+        connection = _connection(stage_root / "duckdb-temp")
         try:
-            _write_buckets(copy_connection, base_files, columns, base_stage, bucket_count)
-            _write_buckets(
-                copy_connection, candidate_files, columns, candidate_stage, bucket_count
-            )
-        finally:
-            copy_connection.close()
-
-        baseline_only = 0
-        candidate_only = 0
-        largest_bucket_rows = 0
-        for bucket in range(bucket_count):
-            left = _bucket_files(base_stage, bucket)
-            right = _bucket_files(candidate_stage, bucket)
-            left_rows = _row_count(left)
-            right_rows = _row_count(right)
-            largest_bucket_rows = max(largest_bucket_rows, left_rows, right_rows)
-            if not left:
-                candidate_only += right_rows
-                continue
-            if not right:
-                baseline_only += left_rows
-                continue
-
-            bucket_temp = stage_root / "duckdb-temp" / str(bucket)
-            connection = _connection(bucket_temp)
-            try:
+            baseline_only = 0
+            candidate_only = 0
+            largest_bucket_rows = 0
+            for bucket in range(bucket_count):
+                left_path = _write_bucket(
+                    connection,
+                    base_files,
+                    columns,
+                    bucket_count,
+                    bucket,
+                    base_stage / f"bucket-{bucket}.parquet",
+                )
+                right_path = _write_bucket(
+                    connection,
+                    candidate_files,
+                    columns,
+                    bucket_count,
+                    bucket,
+                    candidate_stage / f"bucket-{bucket}.parquet",
+                )
+                left = [left_path]
+                right = [right_path]
+                left_rows = _row_count(left)
+                right_rows = _row_count(right)
+                largest_bucket_rows = max(largest_bucket_rows, left_rows, right_rows)
                 baseline_only += _differences(connection, left, right, columns)
                 candidate_only += _differences(connection, right, left, columns)
-            finally:
-                connection.close()
-                shutil.rmtree(bucket_temp, ignore_errors=True)
+                left_path.unlink()
+                right_path.unlink()
+        finally:
+            connection.close()
 
         return baseline_only, candidate_only, {
             "bucket_count": bucket_count,
