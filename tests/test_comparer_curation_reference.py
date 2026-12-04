@@ -157,6 +157,39 @@ def test_comparaison_par_lots_garde_listes_nulls_et_doublons(tmp_path, scripts):
     assert report["tables"]["bgp_elements"]["baseline_only_rows"] == 0
 
 
+def test_comparaison_streaming_traite_plusieurs_batches_arrow(tmp_path, scripts):
+    baseline = tmp_path / "baseline" / "curated"
+    candidate = tmp_path / "candidate" / "curated"
+    gauche = _partition(baseline, "bgp_elements") / "part-00000.parquet"
+    droite = _partition(candidate, "bgp_elements") / "part-00000.parquet"
+    row_count = 70_000
+    rows = pa.table(
+        {
+            "asn": [index % 1300 for index in range(row_count)],
+            "prefix": [
+                None if index % 19 == 0 else f"prefix-{index % 37}"
+                for index in range(row_count)
+            ],
+        }
+    )
+    pq.write_table(rows, gauche)
+    pq.write_table(rows.take(pa.array(range(row_count - 1, -1, -1))), droite)
+
+    report = scripts["comparer_curation_reference"].compare(
+        baseline,
+        candidate,
+        day=JOUR,
+        collector=COLLECTEUR,
+        manifest_path=_manifest(tmp_path),
+        temp_directory=tmp_path / "duckdb-temp",
+        bucket_target_rows=1000,
+    )
+
+    assert report["result"] == "identical"
+    assert report["tables"]["bgp_elements"]["bucket_count"] == 70
+    assert report["tables"]["bgp_elements"]["largest_bucket_rows"] < row_count
+
+
 def test_comparaison_par_lots_detecte_un_doublon_reparti_en_plusieurs_fichiers(
     tmp_path, scripts
 ):

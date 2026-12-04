@@ -21,6 +21,9 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -31,7 +34,8 @@ _TEMP_LIMIT = "4GB"
 _TEMP_LIMIT_BYTES = 4 * 1024**3
 _DISK_RESERVE_BYTES = 2 * 1024**3
 _BUCKET_TARGET_ROWS = 500_000
-_MAX_BUCKETS = 4096
+_BATCH_ROWS = 65_536
+_MAX_BUCKETS = 512
 _MAX_FILES = 10_000
 
 
@@ -136,30 +140,57 @@ def _bucket_count(rows: int, target_rows: int) -> int:
     return max(1, min(_MAX_BUCKETS, math.ceil(rows / target_rows)))
 
 
-def _write_bucket(
+def _write_buckets(
     connection: duckdb.DuckDBPyConnection,
     files: list[Path],
     columns: list[str],
     bucket_count: int,
-    bucket: int,
     destination: Path,
-) -> Path:
+) -> tuple[dict[int, Path], dict[int, int]]:
     fields = ", ".join(
         f"c{index} := {_quote_identifier(column)}" for index, column in enumerate(columns)
     )
     selected = ", ".join(_quote_identifier(column) for column in columns)
-    output = str(destination.resolve()).replace("'", "''")
     query = f"""
-        COPY (
-            SELECT {selected}
-            FROM read_parquet(?, union_by_name = false)
-            WHERE (hash(struct_pack({fields})) % {bucket_count}) = {bucket}
-        )
-        TO '{output}'
-        (FORMAT PARQUET, COMPRESSION ZSTD)
+        SELECT {selected},
+               (hash(struct_pack({fields})) % {bucket_count}) AS _compare_bucket
+        FROM read_parquet(?, union_by_name = false)
     """
-    connection.execute(query, [[str(path) for path in files]])
-    return destination
+    relation = connection.sql(query, params=[[str(path) for path in files]])
+    reader = relation.to_arrow_reader(batch_size=_BATCH_ROWS)
+    output_schema = pa.schema([reader.schema.field(column) for column in columns])
+    writers: dict[int, pq.ParquetWriter] = {}
+    paths: dict[int, Path] = {}
+    row_counts: dict[int, int] = {}
+    try:
+        for batch in reader:
+            table = pa.Table.from_batches([batch])
+            bucket_values = table.column("_compare_bucket")
+            bucket_numbers = bucket_values.to_numpy(zero_copy_only=False)
+            order = np.argsort(bucket_numbers)
+            sorted_buckets = bucket_numbers[order]
+            boundaries = np.flatnonzero(sorted_buckets[1:] != sorted_buckets[:-1]) + 1
+            starts = np.concatenate(([0], boundaries))
+            ends = np.concatenate((boundaries, [len(order)]))
+            data = table.select(columns)
+            for start, end in zip(starts, ends, strict=True):
+                bucket = int(sorted_buckets[start])
+                if not 0 <= bucket < bucket_count:
+                    raise ValueError(f"hash DuckDB hors plage pour le lot : {bucket}")
+                path = paths.setdefault(bucket, destination / f"bucket-{bucket}.parquet")
+                writer = writers.get(bucket)
+                if writer is None:
+                    writer = pq.ParquetWriter(path, output_schema, compression="zstd")
+                    writers[bucket] = writer
+                indices = pa.array(order[start:end], type=pa.int64())
+                rows = pc.take(data, indices)
+                writer.write_table(rows)
+                row_counts[bucket] = row_counts.get(bucket, 0) + rows.num_rows
+    finally:
+        reader.close()
+        for writer in writers.values():
+            writer.close()
+    return paths, row_counts
 
 
 def _bucketed_differences(
@@ -187,35 +218,29 @@ def _bucketed_differences(
     try:
         connection = _connection(stage_root / "duckdb-temp")
         try:
+            base_buckets, base_bucket_rows = _write_buckets(
+                connection, base_files, columns, bucket_count, base_stage
+            )
+            candidate_buckets, candidate_bucket_rows = _write_buckets(
+                connection, candidate_files, columns, bucket_count, candidate_stage
+            )
             baseline_only = 0
             candidate_only = 0
             largest_bucket_rows = 0
             for bucket in range(bucket_count):
-                left_path = _write_bucket(
-                    connection,
-                    base_files,
-                    columns,
-                    bucket_count,
-                    bucket,
-                    base_stage / f"bucket-{bucket}.parquet",
-                )
-                right_path = _write_bucket(
-                    connection,
-                    candidate_files,
-                    columns,
-                    bucket_count,
-                    bucket,
-                    candidate_stage / f"bucket-{bucket}.parquet",
-                )
-                left = [left_path]
-                right = [right_path]
-                left_rows = _row_count(left)
-                right_rows = _row_count(right)
+                left_path = base_buckets.get(bucket)
+                right_path = candidate_buckets.get(bucket)
+                left = [left_path] if left_path else []
+                right = [right_path] if right_path else []
+                left_rows = base_bucket_rows.get(bucket, 0)
+                right_rows = candidate_bucket_rows.get(bucket, 0)
                 largest_bucket_rows = max(largest_bucket_rows, left_rows, right_rows)
                 baseline_only += _differences(connection, left, right, columns)
                 candidate_only += _differences(connection, right, left, columns)
-                left_path.unlink()
-                right_path.unlink()
+                if left_path:
+                    left_path.unlink()
+                if right_path:
+                    right_path.unlink()
         finally:
             connection.close()
 
