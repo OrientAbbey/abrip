@@ -182,7 +182,7 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
         for step in collecteur["steps"]
         if step.get("name") == "Pré-vérifier le disque avant curation et comparaison"
     )
-    assert "required_bytes = 2 * reference_bytes + 4 * 1024**3" in preflight["run"]
+    assert "required_bytes = 2 * reference_bytes + 18 * 1024**3" in preflight["run"]
     assert "bool(raw_bytes) != bool(reference_bytes)" in preflight["run"]
     assert collecteur["steps"].index(telechargement) < collecteur["steps"].index(preflight)
     assert collecteur["steps"].index(preflight) < collecteur["steps"].index(comparaison)

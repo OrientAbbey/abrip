@@ -25,7 +25,7 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _COLLECTOR = re.compile(r"[A-Za-z0-9._-]+")
 _TABLES = ("bgp_elements", "rib_snapshots")
 _MEMORY_LIMIT = "4GB"
-_TEMP_LIMIT = "2GB"
+_TEMP_LIMIT = "16GB"
 _MAX_FILES = 10_000
 
 

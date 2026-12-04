@@ -246,8 +246,8 @@ jobs:
                   "(l'une des deux partitions est vide) : arrêt avant curation."
               )
           # Réserver une sortie candidate, son fichier trié temporaire,
-          # 2 Gio de spill et 2 Gio libres après la curation.
-          required_bytes = 2 * reference_bytes + 4 * 1024**3
+          # 16 Gio de spill DuckDB et 2 Gio libres après la comparaison.
+          required_bytes = 2 * reference_bytes + 18 * 1024**3
           print(
               f"Référence={reference_bytes} octets ; brut={raw_bytes} octets ; "
               f"fichiers_bruts={len(raw_files)} ; libre={free_bytes} octets ; "

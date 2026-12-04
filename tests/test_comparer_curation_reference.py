@@ -184,6 +184,9 @@ def _mock_huggingface(monkeypatch, size: int = 3, missing_rib: bool = False):
     class EntryNotFoundError(Exception):
         pass
 
+    class RemoteEntryNotFoundError(EntryNotFoundError):
+        pass
+
     class Api:
         def __init__(self, token: str):
             assert token == "test-token"
@@ -193,7 +196,11 @@ def _mock_huggingface(monkeypatch, size: int = 3, missing_rib: bool = False):
 
         def list_repo_tree(self, *, path_in_repo: str, **_kwargs):
             if "/rib_snapshots/" in path_in_repo and missing_rib:
-                raise EntryNotFoundError(path_in_repo)
+                def missing_entry():
+                    raise RemoteEntryNotFoundError(path_in_repo)
+                    yield
+
+                return missing_entry()
             if "/rib_snapshots/" in path_in_repo:
                 return []
             return [SimpleNamespace(path=path_in_repo + "/part-00000.parquet", size=size)]
@@ -208,6 +215,7 @@ def _mock_huggingface(monkeypatch, size: int = 3, missing_rib: bool = False):
         return str(path)
 
     errors.EntryNotFoundError = EntryNotFoundError
+    errors.RemoteEntryNotFoundError = RemoteEntryNotFoundError
     hub.errors = errors
     hub.HfApi = Api
     hub.hf_hub_download = download

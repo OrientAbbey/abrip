@@ -88,18 +88,22 @@ def download_reference(
     for table in _TABLES:
         prefix = f"curated/{table}/date={day}/collector={collector}/"
         try:
-            entries = api.list_repo_tree(
-                repo_id=repo,
-                repo_type="dataset",
-                path_in_repo=prefix.rstrip("/"),
-                recursive=True,
-                revision=revision,
+            # list_repo_tree renvoie un itérateur paresseux : la requête HF
+            # peut échouer pendant son évaluation, pas lors de sa création.
+            entries = list(
+                api.list_repo_tree(
+                    repo_id=repo,
+                    repo_type="dataset",
+                    path_in_repo=prefix.rstrip("/"),
+                    recursive=True,
+                    revision=revision,
+                )
             )
         except EntryNotFoundError:
             # Une partition absente est valide pour un collecteur sans RIB ni
             # mises à jour ce jour-là ; la comparaison la traitera comme vide.
             entries = []
-        files.extend(_safe_parquet_files(list(entries), prefix))
+        files.extend(_safe_parquet_files(entries, prefix))
 
     total_bytes = sum(item["size_bytes"] for item in files)
     if total_bytes > int(max_gib * 1024**3):

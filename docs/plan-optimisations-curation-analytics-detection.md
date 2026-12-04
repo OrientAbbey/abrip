@@ -195,19 +195,28 @@ antérieure avait **1 037 réussis, 3 ignorés**.
 - [x] Ajouter le comparateur sur le runner : validation de la révision et des
   tailles avant curation, SHA-256 si les fichiers physiques correspondent,
   sinon comparaison DuckDB `EXCEPT ALL` exacte en lignes, doublons et nulls.
-  DuckDB est borné à **4 Gio RAM, 4 threads et 2 Gio de disque temporaire** ;
+  DuckDB est borné à **4 Gio RAM, 4 threads et 16 Gio de disque temporaire** ;
   le job de comparaison est limité à 45 minutes.
 - [x] Ajouter les garde-fous mémoire/disque : curation surveillée par cgroup,
   référence limitée à 5 Gio, arrêt avant curation si les entrées/référence ne
   concordent pas ou si le disque libre ne couvre pas deux sorties de taille
-  référence et 4 Gio de marge. Les runners du run précédent avaient 86 Gio
-  libres avant curation ; le contrôle est néanmoins recalculé par job.
+  référence et 18 Gio de marge (16 Gio de spill et 2 Gio libres). Les runners
+  du run précédent avaient 86 Gio libres avant curation ; le contrôle est
+  néanmoins recalculé par job.
 - [x] Éviter le téléchargement agrégé inutile : le job `aggreger` est ignoré
   lorsque seules ingestion/curation sont demandées.
 - [x] Vérifications locales du mode de comparaison : **48 tests réussis**,
   Ruff et mypy ciblés réussis. Les tests couvrent partitions vides, fichiers
   identiques, différences sémantiques avec nulls/doublons, limite de 5 Gio,
   manifeste épinglé et garde-fous du workflow.
+- [ ] Incident du run `47236507849` : la curation et ses précontrôles ont
+  réussi pour quatre collecteurs, mais les comparaisons ont atteint le plafond
+  temporaire DuckDB de 2 Gio ; `route-views.jinx`, sans référence publiée pour
+  cette partition, a échoué pendant l’évaluation paresseuse de l’itérateur HF.
+  Les deux causes sont corrigées localement : plafond temporaire relevé à
+  16 Gio avec précontrôle ajusté, et itérateur consommé dans la portée qui
+  traite les entrées HF absentes. Refaire une comparaison contrôlée avant de
+  considérer la parité démontrée.
 - [ ] Exécuter le run contrôlé de bout en bout sur les cinq catégories
   (vide, léger, intermédiaire, lourds), sans publication, puis vérifier
   l’artefact de rapport et les mesures mémoire/disque. Le workflow et les tests
