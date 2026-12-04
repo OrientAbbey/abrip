@@ -160,9 +160,11 @@ Les deux jobs les plus lourds ont encore émis
 contrôlée : à investiguer avant de conclure sur le parallélisme. Ce run donne
 un profil de référence descriptif avec la configuration attendue, mais pas
 encore une mesure répétée ni une preuve de gain par rapport à l’historique.
-La parité ligne par ligne n’est pas démontrée : les Parquet complets n’ont pas
-été conservés comme référence. Aucune optimisation n’est choisie à ce stade ;
-garder ce relevé comme référence détaillée avant toute comparaison.
+Les sorties de ce run ne sont pas conservées ; le prochain mode de comparaison
+utilisera la partition déjà publiée, à une révision HF épinglée. La filiation
+entre cette référence publiée et les fichiers MRT réingérés devra être prise
+en compte à l’interprétation. Aucune optimisation n’est choisie avant
+comparaison et attribution des coûts.
 
 **Validation de l’instrumentation :** suite ciblée curation parallèle/RIB/
 déploiement **39 réussis**, Ruff et mypy ciblés réussis. La suite complète
@@ -184,16 +186,32 @@ antérieure avait **1 037 réussis, 3 ignorés**.
 - [x] Ajouter un mécanisme opt-in de conservation temporaire des partitions
   curées, distinct de la publication métier : option manuelle désactivée par
   défaut, refus explicite d’analytics/détection/précalcul/publication, manifeste
-  par collecteur, artefacts de trois jours. Tests du workflow et de curation :
-  **40 réussis**.
-- [ ] Avant de déclencher ce mode, vérifier la taille réelle par collecteur et
-  le quota/coût de stockage du dépôt. Le run d’agrégation `47198223457` a
-  téléchargé environ **10,18 Go** de partitions curées pour toute la journée ;
-  l’accès disponible ne permet pas de confirmer le quota de stockage Actions.
-  Ne pas envoyer ces données dans un artefact sans cette vérification.
-- [ ] Capturer sous le même commit les sorties brutes de référence des cas
-  vide, léger, intermédiaire et lourds, puis vérifier qu’elles sont
-  téléchargeables et complètes avant tout changement d’algorithme.
+  par collecteur, artefacts de trois jours. L’option reste désactivée pour la
+  comparaison en cours.
+- [x] Conserver cette option d’artefact, mais ne pas l’utiliser pour le run de
+  comparaison. Le chemin retenu télécharge la référence HF directement sur le
+  runner et ne publie qu’un petit rapport JSON ; le téléchargement est limité
+  à **5 Gio par collecteur**.
+- [x] Ajouter le comparateur sur le runner : validation de la révision et des
+  tailles avant curation, SHA-256 si les fichiers physiques correspondent,
+  sinon comparaison DuckDB `EXCEPT ALL` exacte en lignes, doublons et nulls.
+  DuckDB est borné à **4 Gio RAM, 4 threads et 2 Gio de disque temporaire** ;
+  le job de comparaison est limité à 45 minutes.
+- [x] Ajouter les garde-fous mémoire/disque : curation surveillée par cgroup,
+  référence limitée à 5 Gio, arrêt avant curation si les entrées/référence ne
+  concordent pas ou si le disque libre ne couvre pas deux sorties de taille
+  référence et 4 Gio de marge. Les runners du run précédent avaient 86 Gio
+  libres avant curation ; le contrôle est néanmoins recalculé par job.
+- [x] Éviter le téléchargement agrégé inutile : le job `aggreger` est ignoré
+  lorsque seules ingestion/curation sont demandées.
+- [x] Vérifications locales du mode de comparaison : **48 tests réussis**,
+  Ruff et mypy ciblés réussis. Les tests couvrent partitions vides, fichiers
+  identiques, différences sémantiques avec nulls/doublons, limite de 5 Gio,
+  manifeste épinglé et garde-fous du workflow.
+- [ ] Exécuter le run contrôlé de bout en bout sur les cinq catégories
+  (vide, léger, intermédiaire, lourds), sans publication, puis vérifier
+  l’artefact de rapport et les mesures mémoire/disque. Le workflow et les tests
+  locaux sont prêts ; le run cloud n’a pas encore été déclenché.
 - [ ] Décomposer le bloc parsing/normalisation/écriture avec une mesure bornée
   (sans chronométrage par enregistrement), puis choisir la seule sous-phase à
   optimiser sur la base des mesures.

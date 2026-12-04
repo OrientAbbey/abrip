@@ -131,7 +131,9 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     valeur = yaml.safe_load(pipeline)
     workflow_dispatch = valeur.get("on", valeur.get(True))["workflow_dispatch"]
-    saisie = workflow_dispatch["inputs"]["preserve_curation_reference"]
+    inputs = workflow_dispatch["inputs"]
+    saisie = inputs["preserve_curation_reference"]
+    comparaison_saisie = inputs["compare_curation_reference"]
     collecteur = valeur["jobs"]["curer_collecteur"]
     validation = next(
         step for step in collecteur["steps"] if step.get("name") == "Valider les phases demandées"
@@ -141,11 +143,26 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
         for step in collecteur["steps"]
         if step.get("name") == "Conserver les partitions curées de référence"
     )
+    telechargement = next(
+        step for step in collecteur["steps"] if step.get("name") == "Télécharger et figer la référence curée HF"
+    )
+    comparaison = next(
+        step for step in collecteur["steps"] if step.get("name") == "Comparer exactement les partitions curées"
+    )
+    rapport = next(
+        step for step in collecteur["steps"] if step.get("name") == "Conserver le rapport de comparaison"
+    )
 
     assert saisie["type"] == "boolean" and saisie["default"] is False
+    assert comparaison_saisie["type"] == "boolean" and comparaison_saisie["default"] is False
     assert "PRESERVE_CURATION_REFERENCE" in collecteur["env"]
+    assert "COMPARE_CURATION_REFERENCE" in collecteur["env"]
     assert "La conservation de référence exige la phase curate." in validation["run"]
     assert "La conservation de référence interdit la phase $phase." in validation["run"]
+    assert "La comparaison de référence exige la phase curate." in validation["run"]
+    assert "La comparaison de référence exige la phase ingest" in validation["run"]
+    assert "La comparaison de référence interdit la phase $phase." in validation["run"]
+    assert "Choisir soit la conservation, soit la comparaison sur le runner." in validation["run"]
     assert sauvegarde["if"] == (
         "${{ success() && inputs.preserve_curation_reference && "
         "contains(env.STAGES, 'curate') }}"
@@ -155,6 +172,26 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
     assert sauvegarde["with"]["compression-level"] == 0
     assert "manifest.json" in sauvegarde["with"]["path"]
     assert "rib_snapshots" in sauvegarde["with"]["path"]
+    assert telechargement["timeout-minutes"] == 30
+    assert "--max-gib 5" in telechargement["run"]
+    assert comparaison["timeout-minutes"] == 45
+    assert "monitorer_ressources.py" in comparaison["run"]
+    assert "comparer_curation_reference.py" in comparaison["run"]
+    preflight = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Pré-vérifier le disque avant curation et comparaison"
+    )
+    assert "required_bytes = 2 * reference_bytes + 4 * 1024**3" in preflight["run"]
+    assert "bool(raw_bytes) != bool(reference_bytes)" in preflight["run"]
+    assert collecteur["steps"].index(telechargement) < collecteur["steps"].index(preflight)
+    assert collecteur["steps"].index(preflight) < collecteur["steps"].index(comparaison)
+    assert rapport["uses"] == "actions/upload-artifact@v4"
+    assert "comparison.json" in rapport["with"]["path"]
+    assert "retention-days" in rapport["with"]
+    # Les phases suivantes ne doivent pas télécharger 10 Go après la mesure
+    # curation-only.
+    assert "contains(inputs.stages" in valeur["jobs"]["aggreger"]["if"]
 
 
 def test_chaque_phase_est_une_etape_visible():
