@@ -19,6 +19,7 @@ en fait une étape visible (durée, logs) au lieu d'un bloc unique opaque.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -26,11 +27,15 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 from pathlib import Path
 
 STAGES: tuple[str, ...] = ("ingest", "curate", "analytics", "detect", "precompute", "publish")
+_CURATED_PARTITION_PREFIX = re.compile(
+    r"curated/(?:bgp_elements|rib_snapshots)/date=(\d{4}-\d{2}-\d{2})/"
+    r"collector=([A-Za-z0-9._-]+)/"
+)
 
 
 def run(*arguments: str) -> None:
@@ -62,31 +67,130 @@ def ecrire_manifest(data_dir: Path) -> dict[str, list[str]]:
 
 
 try:
-    from scripts.deploy.dataset_card import ecrire_carte_dataset
+    _dataset_card = importlib.import_module("scripts.deploy.dataset_card")
 except ModuleNotFoundError:  # exécution directe : scripts/deploy est dans sys.path
-    from dataset_card import ecrire_carte_dataset
+    _dataset_card = importlib.import_module("dataset_card")
+
+ecrire_carte_dataset = _dataset_card.ecrire_carte_dataset
 
 
-def publier(data_dir: Path, repo_id: str, token: str, prive: bool) -> None:
+def _validate_replacement_prefix(prefix: str) -> None:
+    match = _CURATED_PARTITION_PREFIX.fullmatch(prefix)
+    if match is None or match.group(2) in {".", ".."}:
+        raise ValueError(f"préfixe de remplacement de partition invalide : {prefix!r}")
+    date.fromisoformat(match.group(1))
+
+
+def _publier_avec_remplacement(
+    api: object,
+    data_dir: Path,
+    repo_id: str,
+    replacement_prefixes: Sequence[str],
+    commit_operations: tuple[type, type],
+) -> None:
+    """Ajoute les fichiers locaux et retire les anciens Parquet dans les seuls préfixes ciblés."""
+    from huggingface_hub.errors import EntryNotFoundError
+
+    operation_add, operation_delete = commit_operations
+    root = data_dir.resolve()
+    parent_commit = api.repo_info(  # type: ignore[attr-defined]
+        repo_id=repo_id, repo_type="dataset"
+    ).sha
+    local_files = [
+        path
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+        and not path.is_symlink()
+        and not any(part in {".cache", ".git"} for part in path.relative_to(root).parts)
+    ]
+    local_paths = {path.relative_to(root).as_posix() for path in local_files}
+
+    # Lister et supprimer dans le même commit : aucune version intermédiaire ne
+    # peut publier simultanément les anciens fragments et le nouveau fichier trié.
+    remote_paths: set[str] = set()
+    for prefix in replacement_prefixes:
+        _validate_replacement_prefix(prefix)
+        try:
+            entries = list(
+                api.list_repo_tree(  # type: ignore[attr-defined]
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    path_in_repo=prefix.rstrip("/"),
+                    recursive=True,
+                    revision=parent_commit,
+                )
+            )
+        except EntryNotFoundError:
+            entries = []
+        remote_paths.update(
+            entry.path
+            for entry in entries
+            if isinstance(getattr(entry, "path", None), str)
+            and entry.path.startswith(prefix)
+            and entry.path.endswith(".parquet")
+        )
+
+    stale_paths = remote_paths - local_paths
+    operations = [
+        operation_delete(path_in_repo=path)
+        for path in sorted(stale_paths)
+    ]
+    operations.extend(
+        operation_add(
+            path_in_repo=path.relative_to(root).as_posix(),
+            path_or_fileobj=str(path),
+        )
+        for path in local_files
+    )
+    if operations:
+        api.create_commit(  # type: ignore[attr-defined]
+            repo_id=repo_id,
+            repo_type="dataset",
+            operations=operations,
+            commit_message="Publication et remplacement des partitions curées ciblées",
+            parent_commit=parent_commit,
+        )
+
+
+def publier(
+    data_dir: Path,
+    repo_id: str,
+    token: str,
+    prive: bool,
+    *,
+    replacement_prefixes: Sequence[str] = (),
+) -> None:
     """Téléverse le dossier de travail, en réessayant les conflits de commit.
 
     Les jobs de la matrice publient en parallèle dans le même dépôt : deux
-    commits simultanés peuvent se disputer la référence. Un nouvel essai
-    rejoue l'envoi sur la dernière version, sans perdre de fichier.
+    commits simultanés peuvent se disputer la référence. Les publications de
+    curation remplacent aussi les anciens Parquet des partitions explicitement
+    ciblées, dans le même commit que l'ajout des nouveaux fichiers.
     """
-    from huggingface_hub import HfApi
+    from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
     from huggingface_hub.errors import HfHubHTTPError
 
+    for prefix in replacement_prefixes:
+        _validate_replacement_prefix(prefix)
     api = HfApi(token=token)
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=prive, exist_ok=True)
     for tentative in range(1, 4):
         try:
-            api.upload_folder(
-                folder_path=str(data_dir),
-                repo_id=repo_id,
-                repo_type="dataset",
-                commit_message="Mise à jour automatique du pipeline ABRIP",
-            )
+            if replacement_prefixes:
+                _publier_avec_remplacement(
+                    api,
+                    data_dir,
+                    repo_id,
+                    replacement_prefixes,
+                    (CommitOperationAdd, CommitOperationDelete),
+                )
+            else:
+                api.upload_folder(
+                    folder_path=str(data_dir),
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    commit_message="Mise à jour automatique du pipeline ABRIP",
+                )
             return
         except HfHubHTTPError as exc:
             status = getattr(exc.response, "status_code", None)
@@ -169,6 +273,14 @@ def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> 
     finally:
         # Métadonnées de téléchargement : ne pas les publier dans le dataset.
         shutil.rmtree(data_dir / ".cache", ignore_errors=True)
+        cache_root = data_dir / "analytics" / "stable_pairs"
+        if not any(cache_root.glob("date=*")):
+            # Un cache absent n'arrête pas la détection, mais le filtre de
+            # stabilité MOAS serait silencieusement inactif : le dire fort.
+            print(
+                "attention: cache stable_pairs absent, filtre MOAS non alimenté",
+                flush=True,
+            )
 
 
 def etape_detect(
@@ -202,13 +314,32 @@ def etape_publish(
     token: str,
     prive: bool,
     manifest: bool,
+    replace_curated_partitions: bool = False,
     **_contexte: object,
 ) -> None:
     tables: dict[str, list[str]] = {}
     if manifest:
         tables = ecrire_manifest(data_dir)
         ecrire_carte_dataset(data_dir)
-    publier(data_dir, repo_id, token, prive=prive)
+    replacement_prefixes: list[str] = []
+    if replace_curated_partitions:
+        if len(collecteurs) != 2 or collecteurs[0] != "--collectors":
+            raise ValueError("le remplacement ciblé exige --collectors avec un collecteur")
+        names = collecteurs[1].split(",")
+        for collector in names:
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", collector) or collector in {".", ".."}:
+                raise ValueError(f"collecteur invalide pour le remplacement : {collector!r}")
+            replacement_prefixes.extend(
+                f"curated/{table}/date={jour}/collector={collector}/"
+                for table in ("bgp_elements", "rib_snapshots")
+            )
+    publier(
+        data_dir,
+        repo_id,
+        token,
+        prive=prive,
+        replacement_prefixes=replacement_prefixes,
+    )
     if tables:
         resume = ", ".join(f"{nom}={len(fichiers)}" for nom, fichiers in sorted(tables.items()))
         print(f"[{jour}] publication terminée : fichiers Parquet par table — {resume}", flush=True)
@@ -242,6 +373,11 @@ def main() -> None:
         action="store_true",
         help="ne pas écrire manifest.json/README : un job final s'en charge (matrix journalière)",
     )
+    parser.add_argument(
+        "--replace-curated-partitions",
+        action="store_true",
+        help="supprimer les anciens Parquet des partitions curées de ce jour/collecteur",
+    )
     args = parser.parse_args()
 
     if args.collectors and not re.fullmatch(
@@ -260,6 +396,9 @@ def main() -> None:
     collecteurs = ["--collectors", args.collectors] if args.collectors else []
     notifier = ["--notify"] if os.environ.get("ABRIP_ALERTS__WEBHOOK_URL") else []
     phases = STAGES if args.stage == "all" else (args.stage,)
+    replace_curated_partitions = args.replace_curated_partitions or (
+        "curate" in phases and "publish" in phases
+    )
 
     for jour in jours(start, end):
         jour_str = jour.isoformat()
@@ -276,6 +415,7 @@ def main() -> None:
                 token=token,
                 prive=not args.public,
                 manifest=not args.no_manifest,
+                replace_curated_partitions=replace_curated_partitions,
             )
             duree = time.perf_counter() - debut
             print(f"[{jour_str}] étape {phase} terminée en {duree:.0f}s", flush=True)

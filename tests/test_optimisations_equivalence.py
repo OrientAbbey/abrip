@@ -24,6 +24,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+import abrip.anomaly.detectors as detector_module
 from abrip.analytics.metrics import (
     _aspath_slices,
     compute_aspath,
@@ -31,9 +32,9 @@ from abrip.analytics.metrics import (
     compute_churn,
     compute_upstream,
 )
-from abrip.anomaly.base import DetectionContext, robust_zscore
-from abrip.anomaly.detectors import ChurnSpikeDetector
-from abrip.models import BGP_ELEMENTS_SCHEMA, RoaEntry, RpkiStatus
+from abrip.anomaly.base import DetectionContext, confidence_from_peers, robust_zscore
+from abrip.anomaly.detectors import ChurnSpikeDetector, MoasDetector
+from abrip.models import BGP_ELEMENTS_SCHEMA, Event, RoaEntry, RpkiStatus
 from abrip.reference.irr import IrrValidator
 from abrip.reference.rpki import RpkiValidator
 
@@ -438,6 +439,145 @@ def _ref_spikes(frame: pl.DataFrame, threshold: float, minimum: int):
     return sorted(found)
 
 
+def test_churn_aggregation_par_collecteur_recompose_les_lots(monkeypatch):
+    monkeypatch.setattr(detector_module, "_CHURN_INPUT_BATCH_ROWS", 3)
+    frame = _spike_elements().with_columns(
+        pl.Series(
+            "collector",
+            ["rrc19" if index % 2 else "rrc20" for index in range(len(_spike_elements()))],
+        )
+    )
+    context = DetectionContext(start=DAY, end=DAY, elements=frame.lazy())
+
+    reference = (
+        frame.lazy()
+        .filter(pl.col("elem_type") != "R")
+        .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
+        .group_by(["prefix", "window_start"])
+        .agg(
+            updates=pl.len(),
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            withdrawals=(pl.col("elem_type") == "W").sum(),
+            origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
+        )
+        .collect(engine="streaming")
+        .with_columns(pl.col("collectors").list.sort())
+        .sort(["prefix", "window_start"])
+    )
+    got = (
+        ChurnSpikeDetector._aggregate_by_collector(context)
+        .with_columns(pl.col("collectors").list.sort())
+        .sort(["prefix", "window_start"])
+    )
+    assert_frame_equal(got, reference)
+
+
+def _churn_event_signature(event: Event) -> tuple[Any, ...]:
+    return (
+        event.event_id,
+        event.prefix,
+        tuple(event.asns_involved),
+        event.first_seen,
+        event.last_seen,
+        event.confidence,
+        tuple(event.collectors),
+        event.evidence,
+        event.explanation,
+    )
+
+
+def test_churn_evenements_equivalents_au_calcul_monolithique(monkeypatch):
+    """La détection bornée par fenêtre produit exactement les événements de référence.
+
+    Trois collecteurs et des lots plus petits qu'une fenêtre forcent à la fois
+    l'union des pairs, la recomposition des collecteurs et le découpage des
+    agrégats intermédiaires.
+    """
+    monkeypatch.setattr(detector_module, "_CHURN_INPUT_BATCH_ROWS", 7)
+    config = {"mad_threshold": 2.0, "min_absolute_updates": 1}
+    base = _spike_elements()
+    frame = pl.concat(
+        [
+            base.with_columns(
+                pl.lit(collector).alias("collector"),
+                (pl.col("peer_asn") + offset).alias("peer_asn"),
+            )
+            for collector, offset in (
+                ("rrc19", 0),
+                ("rrc20", 1_000),
+                ("route-views2", 2_000),
+            )
+        ]
+    )
+    context = DetectionContext(start=DAY, end=DAY, elements=frame.lazy(), config=config)
+    detector = ChurnSpikeDetector(config)
+    got = sorted(detector.detect(context), key=lambda e: (e.prefix or "", e.first_seen))
+
+    hourly = (
+        frame.lazy()
+        .filter(pl.col("elem_type") != "R")
+        .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
+        .group_by(["prefix", "window_start"])
+        .agg(
+            updates=pl.len(),
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            withdrawals=(pl.col("elem_type") == "W").sum(),
+            origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
+        )
+        .collect(engine="streaming")
+    )
+    expected: list[Event] = []
+    for prefix, group in hourly.group_by("prefix"):
+        if group.height < 6:
+            continue
+        prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
+        series = group.get_column("updates").cast(pl.Float64)
+        scores = robust_zscore(series)
+        median = float(series.median())
+        for row, score in zip(group.iter_rows(named=True), scores.to_list(), strict=False):
+            if score is None or score < config["mad_threshold"]:
+                continue
+            if row["updates"] < config["min_absolute_updates"]:
+                continue
+            z = float(score)
+            collectors = sorted(set(row["collectors"]))
+            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+            expected.append(
+                detector.build_event(
+                    context=context,
+                    prefix=prefix_str,
+                    asns=[origin] if origin else [],
+                    first_seen=row["window_start"],
+                    last_seen=row["window_start"] + timedelta(hours=1),
+                    score=min(0.75, 0.25 + z / 40),
+                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                    collectors=collectors,
+                    evidence={
+                        "updates_observed": int(row["updates"]),
+                        "withdrawals": int(row["withdrawals"]),
+                        "baseline_median": median,
+                        "robust_zscore": round(z, 2),
+                        "threshold": config["mad_threshold"],
+                        "window": "1h",
+                    },
+                    explanation=(
+                        f"{prefix_str} a généré {row['updates']} messages sur une heure, "
+                        f"contre une médiane de {median:.0f} sur la fenêtre analysée "
+                        f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
+                        f"événement réseau."
+                    ),
+                )
+            )
+    expected.sort(key=lambda e: (e.prefix or "", e.first_seen))
+
+    assert [_churn_event_signature(event) for event in got] == [
+        _churn_event_signature(event) for event in expected
+    ]
+    assert [event.score for event in got] == pytest.approx([event.score for event in expected])
+
+
 def test_churn_spike_fenetre_equivaut_boucle_par_prefixe():
     frame = _spike_elements()
     config = {"mad_threshold": 2.0, "min_absolute_updates": 1}
@@ -607,3 +747,192 @@ def test_index_irr_entier_equivaut_index_textuel(prefix):
     validator = IrrValidator(_IRR_ROUTES)
     index = _irr_text_index(_IRR_ROUTES)
     assert validator.covering_routes(prefix) == _irr_text_covering(index, prefix)
+
+
+# ---------------------------------------------------------------------------
+# 4. MOAS : préfixes multi-origines filtrés avant l'agrégation détaillée
+# ---------------------------------------------------------------------------
+def _moas_monolithique(context: DetectionContext, min_peers: int) -> list[Event]:
+    """Ancien plan de ``MoasDetector`` : détail agrégé pour tous les couples.
+
+    Conservé ici comme référence : l'optimisation ne doit changer ni les
+    événements ni leurs preuves, seulement l'ensemble des lignes agrégées.
+    """
+    frame = (
+        context.elements.filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
+        .group_by(["prefix", "origin_asn"])
+        .agg(
+            peers=pl.col("peer_asn").n_unique(),
+            collectors=pl.col("collector").unique(),
+            first_seen=pl.col("ts").min(),
+            last_seen=pl.col("ts").max(),
+            announcements=pl.len(),
+            paths=pl.col("as_path_dedup").unique().head(5),
+        )
+        .collect(engine="streaming")
+    )
+    if frame.is_empty():
+        return []
+    multi = (
+        frame.group_by("prefix")
+        .agg(origin_count=pl.col("origin_asn").n_unique())
+        .filter(pl.col("origin_count") > 1)
+    )
+    if multi.is_empty():
+        return []
+    detector = MoasDetector({"min_peers_per_origin": min_peers})
+    events: list[Event] = []
+    for prefix, group in frame.join(multi, on="prefix", how="inner").group_by("prefix"):
+        prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
+        rows = group.sort("announcements", descending=True).to_dicts()
+        incumbent = rows[0]
+        challengers = [
+            row
+            for row in rows[1:]
+            if row["peers"] >= min_peers
+            and not detector._legitimate(context, prefix_str, incumbent, row)
+        ]
+        for challenger in challengers:
+            origins = [int(incumbent["origin_asn"]), int(challenger["origin_asn"])]
+            rpki_status = detector._rpki(context, prefix_str, int(challenger["origin_asn"]))
+            score = detector._score(challenger, incumbent, rpki_status)
+            collectors = sorted(set(challenger["collectors"]))
+            events.append(
+                detector.build_event(
+                    context=context,
+                    prefix=prefix_str,
+                    asns=origins,
+                    first_seen=challenger["first_seen"],
+                    last_seen=challenger["last_seen"],
+                    score=score,
+                    confidence=confidence_from_peers(int(challenger["peers"]), len(collectors)),
+                    collectors=collectors,
+                    evidence={
+                        "incumbent_origin": int(incumbent["origin_asn"]),
+                        "incumbent_peers": int(incumbent["peers"]),
+                        "incumbent_announcements": int(incumbent["announcements"]),
+                        "competing_origin": int(challenger["origin_asn"]),
+                        "competing_peers": int(challenger["peers"]),
+                        "competing_announcements": int(challenger["announcements"]),
+                        "rpki_status": rpki_status,
+                        "collectors": collectors,
+                    },
+                    explanation=(
+                        f"Le préfixe {prefix_str} est annoncé par AS{challenger['origin_asn']} "
+                        f"alors que l'origine habituelle sur la fenêtre est "
+                        f"AS{incumbent['origin_asn']}. Statut RPKI de l'origine concurrente : "
+                        f"{rpki_status}. Candidat à investiguer, pas un détournement confirmé."
+                    ),
+                )
+            )
+    return events
+
+
+def _moas_snapshot(events: list[Event]) -> list[dict[str, Any]]:
+    return sorted(
+        (event.model_dump(mode="json") for event in events),
+        key=lambda event: event["event_id"],
+    )
+
+
+def _moas_rows() -> list[dict[str, Any]]:
+    rows = [
+        # MOAS simple : deux origines corroborées par deux pairs.
+        _row(datetime(2026, 8, 24, 0, 5), peer_asn=174),
+        _row(datetime(2026, 8, 24, 0, 5), peer_asn=3356),
+        _row(datetime(2026, 8, 24, 0, 10), peer_asn=174),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            origin_asn=45090,
+            path=(3356, 45090),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            origin_asn=45090,
+            path=(6939, 45090),
+            peer_asn=6453,
+        ),
+        # Une seule origine : jamais candidat.
+        _row(datetime(2026, 8, 24, 0, 10), prefix="41.0.0.0/8", origin_asn=36800),
+        _row(
+            datetime(2026, 8, 24, 0, 10),
+            prefix="41.0.0.0/8",
+            origin_asn=36800,
+            peer_asn=3356,
+        ),
+        # Deux origines mais un seul pair chacune : écartées par ``min_peers``.
+        _row(datetime(2026, 8, 24, 0, 15), prefix="102.0.0.0/24", origin_asn=64500),
+        _row(
+            datetime(2026, 8, 24, 0, 15),
+            prefix="102.0.0.0/24",
+            origin_asn=64501,
+            path=(3356, 64501),
+        ),
+        # Anycast connu, chemins disjoints : filtré, mais les chemins doivent
+        # rester identiques entre les deux plans.
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65000,
+            path=(174, 3320, 65000),
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65000,
+            path=(174, 3320, 65000),
+            peer_asn=3356,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65001,
+            path=(6939, 1299, 65001),
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 20),
+            prefix="192.0.2.0/24",
+            origin_asn=65001,
+            path=(6939, 1299, 65001),
+            peer_asn=6453,
+        ),
+        # Retraits : ignorés par le filtre ``elem_type == "A"``.
+        _row(datetime(2026, 8, 24, 0, 25), elem_type="W", origin_asn=45090),
+        _row(
+            datetime(2026, 8, 24, 0, 25),
+            elem_type="W",
+            prefix="41.0.0.0/8",
+            origin_asn=36800,
+        ),
+    ]
+    return rows
+
+
+def test_moas_decompose_equivaut_au_plan_monolithique(caplog):
+    import logging
+
+    elements = pl.DataFrame(_moas_rows(), schema=BGP_ELEMENTS_SCHEMA, strict=False)
+    context = DetectionContext(
+        start=DAY,
+        end=DAY,
+        elements=elements.lazy(),
+        anycast_prefixes=frozenset({"192.0.2.0/24"}),
+        config={"detectors": {}},
+    )
+    config = {"min_peers_per_origin": 2}
+
+    reference = _moas_monolithique(context, min_peers=2)
+    with caplog.at_level(logging.INFO, logger="abrip.anomaly.detectors"):
+        events = MoasDetector(config).detect(context)
+
+    assert _moas_snapshot(events) == _moas_snapshot(reference)
+    # Contrôle de non-vacuité : l'événement simple et l'événement détaillé
+    # doivent bien être présents, et l'anycast connu doit rester filtré.
+    prefixes = {event.prefix for event in events}
+    assert prefixes == {"197.155.64.0/22"}
+    markers = [getattr(record, "event", None) for record in caplog.records]
+    assert "moas_multi_prefixes_started" in markers
+    assert "moas_multi_prefixes_finished" in markers
+    assert "moas_details_started" in markers
+    assert "moas_details_finished" in markers

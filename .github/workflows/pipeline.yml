@@ -33,6 +33,16 @@ on:
         description: "Durée maximale par job (borne courte pour une mesure, 360 en production)"
         required: false
         default: "360"
+      preserve_curation_reference:
+        description: "Conserver temporairement les Parquet curés comme artefact (mesure sans publication)"
+        required: false
+        type: boolean
+        default: false
+      compare_curation_reference:
+        description: "Comparer la curation à la référence HF sans publier les sorties"
+        required: false
+        type: boolean
+        default: false
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -112,6 +122,7 @@ jobs:
       ABRIP_ETL__SORT_PARTITIONS: "true"
       ABRIP_ETL__SORT_ENGINE: polars
       POLARS_OOC_MEMORY_BUDGET_MB: "1024"
+      POLARS_MAX_THREADS: "4"
       # Un seul collecteur par runner : la phase parallèle de O5 n'est pas
       # utile ici (et le budget OOC reste d'un seul processus).
       ABRIP_ETL__COLLECTOR_WORKERS: "1"
@@ -120,6 +131,8 @@ jobs:
       JOUR: ${{ matrix.day }}
       COLLECTEUR: ${{ matrix.collector }}
       STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
+      PRESERVE_CURATION_REFERENCE: ${{ inputs.preserve_curation_reference }}
+      COMPARE_CURATION_REFERENCE: ${{ inputs.compare_curation_reference }}
     steps:
       - uses: actions/checkout@v7
 
@@ -137,6 +150,36 @@ jobs:
               *) echo "Phase inconnue : $phase"; exit 1 ;;
             esac
           done
+          if [[ "$PRESERVE_CURATION_REFERENCE" == "true" ]]; then
+            if [[ "$COMPARE_CURATION_REFERENCE" == "true" ]]; then
+              echo "Choisir soit la conservation, soit la comparaison sur le runner."
+              exit 1
+            fi
+            case ",$STAGES," in
+              *,curate,*) ;;
+              *) echo "La conservation de référence exige la phase curate."; exit 1 ;;
+            esac
+            for phase in analytics detect precompute publish; do
+              case ",$STAGES," in
+                *,"$phase",*) echo "La conservation de référence interdit la phase $phase."; exit 1 ;;
+              esac
+            done
+          fi
+          if [[ "$COMPARE_CURATION_REFERENCE" == "true" ]]; then
+            case ",$STAGES," in
+              *,ingest,*) ;;
+              *) echo "La comparaison de référence exige la phase ingest pour valider la référence avant la curation."; exit 1 ;;
+            esac
+            case ",$STAGES," in
+              *,curate,*) ;;
+              *) echo "La comparaison de référence exige la phase curate."; exit 1 ;;
+            esac
+            for phase in analytics detect precompute publish; do
+              case ",$STAGES," in
+                *,"$phase",*) echo "La comparaison de référence interdit la phase $phase."; exit 1 ;;
+              esac
+            done
+          fi
 
       - name: "0/3 Vérifier la place disque"
         run: |
@@ -147,6 +190,26 @@ jobs:
             exit 1
           fi
 
+      - name: Télécharger et figer la référence curée HF
+        if: ${{ inputs.compare_curation_reference }}
+        timeout-minutes: 30
+        run: |
+          uv run --with "huggingface_hub==2.5.0" \
+            python scripts/deploy/telecharger_reference_curation.py \
+            --repo "$HF_DATASET_REPO" --date "$JOUR" --collector "$COLLECTEUR" \
+            --destination "$RUNNER_TEMP/curation-reference" --max-gib 5
+
+      - name: Vérifier le disque après téléchargement de référence
+        if: ${{ inputs.compare_curation_reference }}
+        run: |
+          DISPONIBLE=$(df -PB1 --output=avail "$GITHUB_WORKSPACE" | tail -n 1 | tr -d ' ')
+          MINIMUM=$((10 * 1024 * 1024 * 1024))
+          echo "Espace disponible après référence : $DISPONIBLE octets"
+          if [ "$DISPONIBLE" -lt "$MINIMUM" ]; then
+            echo "Moins de 10 Gio disponibles avant ingestion : arrêt avant le travail long."
+            exit 1
+          fi
+
       - name: "1/3 Ingestion MRT du collecteur"
         if: ${{ contains(env.STAGES, 'ingest') }}
         run: |
@@ -154,12 +217,134 @@ jobs:
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
             --stage ingest --collectors "$COLLECTEUR" --no-manifest
 
+      - name: Pré-vérifier le disque avant curation et comparaison
+        if: ${{ inputs.compare_curation_reference && contains(env.STAGES, 'curate') }}
+        env:
+          REFERENCE_DIR: ${{ runner.temp }}/curation-reference
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          manifest = json.loads(
+              (Path(os.environ["REFERENCE_DIR"]) / "reference-manifest.json").read_text()
+          )
+          reference_bytes = int(manifest["total_bytes"])
+          free_bytes = shutil.disk_usage(os.environ["GITHUB_WORKSPACE"]).free
+          raw_root = Path(os.environ["ABRIP_DATA_DIR"]) / "raw" / os.environ["COLLECTEUR"]
+          raw_files = [
+              path
+              for path in raw_root.glob(f"*/date={os.environ['JOUR']}/*")
+              if path.is_file()
+          ]
+          raw_bytes = sum(path.stat().st_size for path in raw_files)
+          if bool(raw_bytes) != bool(reference_bytes):
+              raise SystemExit(
+                  "Référence HF et entrées brutes ne correspondent pas "
+                  "(l'une des deux partitions est vide) : arrêt avant curation."
+              )
+          # Réserver la sortie candidate, les deux jeux de lots temporaires
+          # (référence + candidate), 4 Gio de spill DuckDB et 2 Gio libres.
+          # Les lots remplacent le tri global, mais nécessitent des copies
+          # temporaires des deux partitions.
+          required_bytes = 3 * reference_bytes + 6 * 1024**3
+          print(
+              f"Référence={reference_bytes} octets ; brut={raw_bytes} octets ; "
+              f"fichiers_bruts={len(raw_files)} ; libre={free_bytes} octets ; "
+              f"minimum avant curation={required_bytes} octets"
+          )
+          if free_bytes < required_bytes:
+              raise SystemExit("Espace insuffisant : curation longue annulée avant démarrage.")
+          PY
+
       - name: "2/3 Curation du collecteur"
         if: ${{ contains(env.STAGES, 'curate') }}
         run: |
-          uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
-            --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage curate --collectors "$COLLECTEUR" --no-manifest
+          if [[ "$COMPARE_CURATION_REFERENCE" == "true" ]]; then
+            uv run --with "huggingface_hub==2.5.0" python scripts/deploy/monitorer_ressources.py \
+              --phase curate --interval 30 -- \
+              uv run --with "huggingface_hub==2.5.0" python scripts/deploy/run_pipeline.py \
+              --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+              --stage curate --collectors "$COLLECTEUR" --no-manifest
+          else
+            uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
+              --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
+              --stage curate --collectors "$COLLECTEUR" --no-manifest
+          fi
+
+      - name: Comparer exactement les partitions curées
+        if: ${{ inputs.compare_curation_reference && contains(env.STAGES, 'curate') }}
+        timeout-minutes: 45
+        env:
+          REFERENCE_DIR: ${{ runner.temp }}/curation-reference
+          REPORT: ${{ runner.temp }}/curation-reference/comparison.json
+        run: |
+          uv run --locked python scripts/deploy/monitorer_ressources.py \
+            --phase curation_compare --interval 15 -- \
+            uv run --locked python scripts/deploy/comparer_curation_reference.py \
+            --baseline-root "$REFERENCE_DIR/curated" \
+            --candidate-root "$ABRIP_DATA_DIR/curated" \
+            --manifest "$REFERENCE_DIR/reference-manifest.json" \
+            --date "$JOUR" --collector "$COLLECTEUR" \
+            --temp-directory "$RUNNER_TEMP/curation-compare-temp" \
+            --report "$REPORT"
+
+      - name: Conserver le rapport de comparaison
+        if: ${{ always() && inputs.compare_curation_reference }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: curation-comparison-${{ env.JOUR }}-${{ env.COLLECTEUR }}
+          path: ${{ runner.temp }}/curation-reference/comparison.json
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Préparer le manifeste de référence curation
+        if: ${{ inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}
+        env:
+          REFERENCE_DIR: ${{ runner.temp }}/curation-reference
+        run: |
+          mkdir -p "$REFERENCE_DIR"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["ABRIP_DATA_DIR"]) / "curated"
+          files = []
+          for table in ("bgp_elements", "rib_snapshots"):
+              partition = root / table / f"date={os.environ['JOUR']}" / f"collector={os.environ['COLLECTEUR']}"
+              for path in sorted(partition.rglob("*.parquet")) if partition.exists() else ():
+                  files.append({
+                      "path": path.relative_to(root).as_posix(),
+                      "size_bytes": path.stat().st_size,
+                  })
+          manifest = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+              "date": os.environ["JOUR"],
+              "collector": os.environ["COLLECTEUR"],
+              "tables": ["bgp_elements", "rib_snapshots"],
+              "files": files,
+          }
+          target = Path(os.environ["REFERENCE_DIR"]) / "manifest.json"
+          target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Manifeste de référence : {len(files)} fichiers Parquet")
+          PY
+
+      - name: Conserver les partitions curées de référence
+        if: ${{ success() && inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: curation-reference-${{ env.JOUR }}-${{ env.COLLECTEUR }}
+          path: |
+            ${{ runner.temp }}/curation-reference/manifest.json
+            ${{ env.ABRIP_DATA_DIR }}/curated/bgp_elements/date=${{ env.JOUR }}/collector=${{ env.COLLECTEUR }}
+            ${{ env.ABRIP_DATA_DIR }}/curated/rib_snapshots/date=${{ env.JOUR }}/collector=${{ env.COLLECTEUR }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
       - name: "2,5/3 Vérifier la place disque après curation"
         if: ${{ contains(env.STAGES, 'curate') }}
@@ -174,15 +359,33 @@ jobs:
       - name: "3/3 Publier les partitions du collecteur"
         if: ${{ contains(env.STAGES, 'publish') }}
         run: |
+          PUBLISH_ARGS=()
+          case ",$STAGES," in
+            *,curate,*) PUBLISH_ARGS+=(--replace-curated-partitions) ;;
+          esac
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage publish --collectors "$COLLECTEUR" --no-manifest
+            --stage publish --collectors "$COLLECTEUR" --no-manifest \
+            "${PUBLISH_ARGS[@]}"
 
   aggreger:
     needs: [dates, curer_collecteur]
-    # Une curation volontairement ignorée ne doit pas bloquer la reprise des
-    # phases suivantes ; un échec ou une annulation de curation, si.
-    if: ${{ !cancelled() && needs.dates.result == 'success' && needs.curer_collecteur.result != 'failure' && needs.curer_collecteur.result != 'cancelled' }}
+    # Ne pas télécharger inutilement la journée entière après une mesure
+    # curation-only. Une curation ignorée ne bloque pas les phases suivantes ;
+    # un échec ou une annulation de curation, si.
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.dates.result == 'success' &&
+        needs.curer_collecteur.result != 'failure' &&
+        needs.curer_collecteur.result != 'cancelled' &&
+        (
+          contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'analytics') ||
+          contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'detect') ||
+          contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'precompute') ||
+          contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'publish')
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || 360) }}
     strategy:
@@ -257,18 +460,34 @@ jobs:
           name: analytics-logs-${{ matrix.day }}
           path: |
             ${{ runner.temp }}/analytics-logs/analytics-console.log
-            logs/abrip.log
+            ${{ env.ABRIP_DATA_DIR }}/logs/abrip.log
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
 
       - name: "2/4 Détection"
         if: ${{ contains(env.STAGES, 'detect') }}
         run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/detection-logs"
           uv run --locked --with "huggingface_hub==2.5.0" --with "hf-xet==1.8.0" \
             python scripts/deploy/monitorer_ressources.py --phase detect --interval 30 -- \
             python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage detect --no-manifest
+            --stage detect --no-manifest 2>&1 \
+            | tee "$RUNNER_TEMP/detection-logs/detection-console.log"
+
+      - name: "2/4b Conserver les logs de détection"
+        if: ${{ always() && contains(env.STAGES, 'detect') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: detection-logs-${{ matrix.day }}
+          path: |
+            ${{ runner.temp }}/detection-logs/detection-console.log
+            ${{ env.ABRIP_DATA_DIR }}/logs/abrip.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: "3/4 Précalcul"
         if: ${{ contains(env.STAGES, 'precompute') }}
@@ -290,7 +509,19 @@ jobs:
 
   finalize:
     needs: aggreger
-    if: ${{ contains(inputs.stages || 'ingest,curate,analytics,detect,precompute,publish', 'publish') }}
+    # `always()` évite que la condition soit court-circuitée par l'évaluation
+    # implicite de `needs` sur un job matrice ; on ne finalise toutefois qu'une
+    # agrégation entièrement réussie qui a effectivement demandé publish.
+    if: >-
+      ${{
+        always() &&
+        needs.aggreger.result == 'success' &&
+        contains(
+          github.event.inputs.stages ||
+          'ingest,curate,analytics,detect,precompute,publish',
+          'publish'
+        )
+      }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

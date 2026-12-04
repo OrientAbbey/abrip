@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import shutil
+import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
@@ -171,6 +172,8 @@ class _CollectorOutcome:
     elements: int
     rib_rows: int
     writes: list[_PartitionWrite]
+    sort_seconds: float = 0.0
+    rib_seconds: float = 0.0
 
 
 def _register_outcome(catalog: Catalog, outcome: _CollectorOutcome, run_id: str) -> None:
@@ -235,11 +238,13 @@ def _worker_collector_finalize(
     """
     settings, day, collector, elements, synthetic = tache
     writes: list[_PartitionWrite] = []
+    sort_seconds = 0.0
     if elements:
         target = partition_path(
             settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
         )
         if settings.etl.sort_partitions:
+            sort_started = time.perf_counter()
             sort_partition(
                 target,
                 row_group_size=settings.etl.row_group_size,
@@ -249,6 +254,7 @@ def _worker_collector_finalize(
                 max_temp_size=settings.etl.sort_max_temp_size,
                 engine=settings.etl.sort_engine,
             )
+            sort_seconds = time.perf_counter() - sort_started
         writes.append(
             _PartitionWrite(
                 "bgp_elements",
@@ -257,7 +263,9 @@ def _worker_collector_finalize(
                 sum(f.stat().st_size for f in target.glob("*.parquet")),
             )
         )
+    rib_started = time.perf_counter()
     rib = _write_rib(settings, day, collector, synthetic)
+    rib_seconds = time.perf_counter() - rib_started
     if rib is not None:
         writes.append(rib)
     return _CollectorOutcome(
@@ -265,6 +273,8 @@ def _worker_collector_finalize(
         elements=elements,
         rib_rows=rib.rows if rib is not None else 0,
         writes=writes,
+        sort_seconds=sort_seconds,
+        rib_seconds=rib_seconds,
     )
 
 
@@ -292,16 +302,45 @@ def curate_day(
     synthetic: bool = False,
 ) -> dict[str, int]:
     """Cure une journée : écrit ``bgp_elements`` et ``rib_snapshots``."""
+    day_started = time.perf_counter()
+    discovery_started = time.perf_counter()
     files = _raw_files(settings, day, collectors)
+    discovery_seconds = time.perf_counter() - discovery_started
 
     if synthetic and not files:
         names = collectors or [c.name for c in settings.enabled_collectors()]
         files = [(Path(f"synthetic-{day:%Y%m%d}-{name}.mrt"), name, "updates") for name in names]
 
     if not files:
-        log.warning("aucun fichier brut", extra={"date": day.isoformat()})
+        log.warning(
+            "aucun fichier brut",
+            extra={
+                "event": "curation_day_finished",
+                "date": day.isoformat(),
+                "elements": 0,
+                "rib_rows": 0,
+                "input_files": 0,
+                "discovery_duration_s": round(discovery_seconds, 3),
+                "duration_s": round(time.perf_counter() - day_started, 3),
+            },
+        )
         return {"elements": 0, "rib_rows": 0}
 
+    input_bytes = sum(path.stat().st_size for path, _, _ in files if path.is_file())
+    log.info(
+        "curation: entrées inventoriées date=%s discovery_s=%.3f fichiers=%d octets=%d",
+        day.isoformat(),
+        discovery_seconds,
+        len(files),
+        input_bytes,
+        extra={
+            "event": "curation_inputs_ready",
+            "date": day.isoformat(),
+            "discovery_duration_s": round(discovery_seconds, 3),
+            "input_files": len(files),
+            "input_bytes": input_bytes,
+        },
+    )
     grouped: dict[str, list[tuple[Path, str]]] = defaultdict(list)
     for path, collector, file_type in files:
         grouped[collector].append((path, file_type))
@@ -314,24 +353,49 @@ def curate_day(
         # de chaque collecteur dans un pool borné : les collecteurs ne
         # s'attendent plus et les tris se recouvrent. Le catalogue reste écrit
         # par le processus père, seul écrivain DuckDB.
+        parse_started = time.perf_counter()
         counts = _write_elements_parallele(settings, day, grouped)
+        parse_seconds = time.perf_counter() - parse_started
+        log.info(
+            "curation: parsing, normalisation et écriture terminés "
+            "duration_s=%.3f fichiers=%d éléments=%d",
+            parse_seconds,
+            len(files),
+            sum(counts.values()),
+            extra={
+                "event": "curation_parse_write_finished",
+                "duration_s": round(parse_seconds, 3),
+                "input_files": len(files),
+                "elements": sum(counts.values()),
+            },
+        )
         for outcome in _finalize_collectors(settings, day, grouped, counts, workers):
+            register_started = time.perf_counter()
             _register_outcome(catalog, outcome, run_id)
+            register_seconds = time.perf_counter() - register_started
             totals["elements"] += outcome.elements
             totals["rib_rows"] += outcome.rib_rows
             log.info(
-                "collecteur curé: collecteur=%s éléments=%d lignes_rib=%d",
+                "collecteur curé: collecteur=%s éléments=%d lignes_rib=%d "
+                "tri_s=%.3f rib_s=%.3f catalogue_s=%.3f",
                 outcome.collector,
                 outcome.elements,
                 outcome.rib_rows,
+                outcome.sort_seconds,
+                outcome.rib_seconds,
+                register_seconds,
                 extra={
                     "collecteur": outcome.collector,
                     "elements": outcome.elements,
                     "rib_rows": outcome.rib_rows,
+                    "sort_duration_s": round(outcome.sort_seconds, 3),
+                    "rib_duration_s": round(outcome.rib_seconds, 3),
+                    "catalog_duration_s": round(register_seconds, 3),
                 },
             )
     else:
         for collector, entries in grouped.items():
+            parse_started = time.perf_counter()
             parser = get_parser("synthetic") if synthetic else _parser_for(settings, collector)
             target = partition_path(
                 settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
@@ -384,10 +448,28 @@ def curate_day(
                             writer.extend(curate_file(path, collector, settings, parser))
                         gc.collect()  # liberation explicite entre fichiers
                 rows_written = writer.rows_written
+            parse_seconds = time.perf_counter() - parse_started
             totals["elements"] += rows_written
+            log.info(
+                "curation: parsing, normalisation et écriture terminés "
+                "collecteur=%s duration_s=%.3f fichiers=%d éléments=%d",
+                collector,
+                parse_seconds,
+                len(entries),
+                rows_written,
+                extra={
+                    "event": "curation_parse_write_finished",
+                    "collector": collector,
+                    "duration_s": round(parse_seconds, 3),
+                    "input_files": len(entries),
+                    "elements": rows_written,
+                },
+            )
 
             if rows_written:
+                sort_seconds = 0.0
                 if settings.etl.sort_partitions:
+                    sort_started = time.perf_counter()
                     sort_partition(
                         target,
                         row_group_size=settings.etl.row_group_size,
@@ -397,28 +479,66 @@ def curate_day(
                         max_temp_size=settings.etl.sort_max_temp_size,
                         engine=settings.etl.sort_engine,
                     )
+                    sort_seconds = time.perf_counter() - sort_started
                 size = sum(f.stat().st_size for f in target.glob("*.parquet"))
+                catalog_started = time.perf_counter()
                 catalog.register_partition("bgp_elements", str(target), rows_written, size, run_id)
+                catalog_seconds = time.perf_counter() - catalog_started
+            else:
+                sort_seconds = 0.0
+                catalog_seconds = 0.0
 
+            rib_started = time.perf_counter()
             rib_rows = _curate_rib(settings, catalog, day, collector, run_id, synthetic)
+            rib_seconds = time.perf_counter() - rib_started
             totals["rib_rows"] += rib_rows
+            log.info(
+                "curation: sous-phases collecteur terminées collecteur=%s "
+                "tri_s=%.3f rib_s=%.3f catalogue_s=%.3f éléments=%d lignes_rib=%d",
+                collector,
+                sort_seconds,
+                rib_seconds,
+                catalog_seconds,
+                rows_written,
+                rib_rows,
+                extra={
+                    "event": "curation_collector_phases_finished",
+                    "collector": collector,
+                    "sort_duration_s": round(sort_seconds, 3),
+                    "rib_duration_s": round(rib_seconds, 3),
+                    "catalog_duration_s": round(catalog_seconds, 3),
+                    "elements": rows_written,
+                    "rib_rows": rib_rows,
+                },
+            )
 
     # Le cache de stabilité MOAS est dérivé de ``bgp_elements`` : re-curer une
     # journée (rétro-remplissage, correction de données) invalide sa mémoïsation,
     # sinon la détection utiliserait jusqu'à 14 jours de couples stables calculés
     # sur une version antérieure de la couche curée.
+    cleanup_started = time.perf_counter()
     analytics_dir = getattr(settings, "analytics_dir", None)
     if analytics_dir is not None:
         shutil.rmtree(
             analytics_dir / "stable_pairs" / f"date={day.isoformat()}", ignore_errors=True
         )
+    cleanup_seconds = time.perf_counter() - cleanup_started
 
     log.info(
-        "journée curée: date=%s éléments=%d lignes_rib=%d",
+        "journée curée: date=%s éléments=%d lignes_rib=%d duration_s=%.3f nettoyage_s=%.3f",
         day.isoformat(),
         totals["elements"],
         totals["rib_rows"],
-        extra={"date": day.isoformat(), **totals},
+        time.perf_counter() - day_started,
+        cleanup_seconds,
+        extra={
+            "event": "curation_day_finished",
+            "date": day.isoformat(),
+            "elements": totals["elements"],
+            "rib_rows": totals["rib_rows"],
+            "duration_s": round(time.perf_counter() - day_started, 3),
+            "cleanup_duration_s": round(cleanup_seconds, 3),
+        },
     )
     return totals
 

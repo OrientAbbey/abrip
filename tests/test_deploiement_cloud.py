@@ -127,6 +127,78 @@ def test_pipeline_par_jour_et_collecteur():
     assert "ABRIP_TEST_MRT_PATH" in parsers
 
 
+def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
+    pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    valeur = yaml.safe_load(pipeline)
+    workflow_dispatch = valeur.get("on", valeur.get(True))["workflow_dispatch"]
+    inputs = workflow_dispatch["inputs"]
+    saisie = inputs["preserve_curation_reference"]
+    comparaison_saisie = inputs["compare_curation_reference"]
+    collecteur = valeur["jobs"]["curer_collecteur"]
+    validation = next(
+        step for step in collecteur["steps"] if step.get("name") == "Valider les phases demandées"
+    )
+    sauvegarde = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Conserver les partitions curées de référence"
+    )
+    telechargement = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Télécharger et figer la référence curée HF"
+    )
+    comparaison = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Comparer exactement les partitions curées"
+    )
+    rapport = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Conserver le rapport de comparaison"
+    )
+
+    assert saisie["type"] == "boolean" and saisie["default"] is False
+    assert comparaison_saisie["type"] == "boolean" and comparaison_saisie["default"] is False
+    assert "PRESERVE_CURATION_REFERENCE" in collecteur["env"]
+    assert "COMPARE_CURATION_REFERENCE" in collecteur["env"]
+    assert "La conservation de référence exige la phase curate." in validation["run"]
+    assert "La conservation de référence interdit la phase $phase." in validation["run"]
+    assert "La comparaison de référence exige la phase curate." in validation["run"]
+    assert "La comparaison de référence exige la phase ingest" in validation["run"]
+    assert "La comparaison de référence interdit la phase $phase." in validation["run"]
+    assert "Choisir soit la conservation, soit la comparaison sur le runner." in validation["run"]
+    assert sauvegarde["if"] == (
+        "${{ success() && inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}"
+    )
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert sauvegarde["with"]["retention-days"] == 3
+    assert sauvegarde["with"]["compression-level"] == 0
+    assert "manifest.json" in sauvegarde["with"]["path"]
+    assert "rib_snapshots" in sauvegarde["with"]["path"]
+    assert telechargement["timeout-minutes"] == 30
+    assert "--max-gib 5" in telechargement["run"]
+    assert comparaison["timeout-minutes"] == 45
+    assert "monitorer_ressources.py" in comparaison["run"]
+    assert "comparer_curation_reference.py" in comparaison["run"]
+    preflight = next(
+        step
+        for step in collecteur["steps"]
+        if step.get("name") == "Pré-vérifier le disque avant curation et comparaison"
+    )
+    assert "required_bytes = 3 * reference_bytes + 6 * 1024**3" in preflight["run"]
+    assert "bool(raw_bytes) != bool(reference_bytes)" in preflight["run"]
+    assert collecteur["steps"].index(telechargement) < collecteur["steps"].index(preflight)
+    assert collecteur["steps"].index(preflight) < collecteur["steps"].index(comparaison)
+    assert rapport["uses"] == "actions/upload-artifact@v4"
+    assert "comparison.json" in rapport["with"]["path"]
+    assert "retention-days" in rapport["with"]
+    # Les phases suivantes ne doivent pas télécharger 10 Go après la mesure
+    # curation-only.
+    assert "contains(inputs.stages" in valeur["jobs"]["aggreger"]["if"]
+
+
 def test_chaque_phase_est_une_etape_visible():
     pipeline = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
     for phase in ("ingest", "curate", "analytics", "detect", "precompute", "publish"):
@@ -171,7 +243,26 @@ def test_logs_analytics_sont_conserves_meme_en_cas_d_annulation():
     assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'analytics') }}"
     assert sauvegarde["uses"] == "actions/upload-artifact@v4"
     assert "analytics-console.log" in sauvegarde["with"]["path"]
-    assert "logs/abrip.log" in sauvegarde["with"]["path"]
+    assert "${{ env.ABRIP_DATA_DIR }}/logs/abrip.log" in sauvegarde["with"]["path"]
+    assert sauvegarde["with"]["include-hidden-files"] is True
+
+
+def test_logs_detection_sont_conserves_meme_en_cas_d_annulation():
+    contenu = (RACINE / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    aggreger = yaml.safe_load(contenu)["jobs"]["aggreger"]
+    detection = next(etape for etape in aggreger["steps"] if etape.get("name") == "2/4 Détection")
+    sauvegarde = next(
+        etape
+        for etape in aggreger["steps"]
+        if etape.get("name") == "2/4b Conserver les logs de détection"
+    )
+
+    assert 'tee "$RUNNER_TEMP/detection-logs/detection-console.log"' in detection["run"]
+    assert sauvegarde["if"] == "${{ always() && contains(env.STAGES, 'detect') }}"
+    assert sauvegarde["uses"] == "actions/upload-artifact@v4"
+    assert "detection-console.log" in sauvegarde["with"]["path"]
+    assert "${{ env.ABRIP_DATA_DIR }}/logs/abrip.log" in sauvegarde["with"]["path"]
+    assert sauvegarde["with"]["include-hidden-files"] is True
 
 
 def test_benchmark_manuel_reserve_au_main_et_sans_donnees_publiees():
@@ -319,8 +410,119 @@ def test_publication_sans_manifeste(module, tmp_path, monkeypatch):
         prive=True,
         manifest=False,
     )
-    assert appels == [{"prive": True}]
+    assert appels == [{"prive": True, "replacement_prefixes": []}]
     assert not (tmp_path / "manifest.json").exists()
+
+
+def test_publication_curation_cible_exactement_les_partitions_du_collecteur(
+    module, tmp_path, monkeypatch
+):
+    appels = []
+    monkeypatch.setattr(module, "publier", lambda *a, **k: appels.append(k))
+
+    module.etape_publish(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=["--collectors", "rrc19,rrc00"],
+        repo_id="compte/abrip-data",
+        token="jeton",
+        prive=True,
+        manifest=False,
+        replace_curated_partitions=True,
+    )
+
+    assert appels == [
+        {
+            "prive": True,
+            "replacement_prefixes": [
+                "curated/bgp_elements/date=2026-11-20/collector=rrc19/",
+                "curated/rib_snapshots/date=2026-11-20/collector=rrc19/",
+                "curated/bgp_elements/date=2026-11-20/collector=rrc00/",
+                "curated/rib_snapshots/date=2026-11-20/collector=rrc00/",
+            ],
+        }
+    ]
+
+
+def test_publication_remplace_les_parquet_obsoletes_dans_un_seul_commit(
+    module, tmp_path, monkeypatch
+):
+    calls = {}
+    root = tmp_path / "data"
+    target = root / "curated" / "bgp_elements" / "date=2026-11-20" / "collector=rrc19"
+    target.mkdir(parents=True)
+    current_file = target / "part-00000.parquet"
+    current_file.write_bytes(b"new partition")
+    prefix = "curated/bgp_elements/date=2026-11-20/collector=rrc19/"
+
+    class Operation:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class AddOperation(Operation):
+        pass
+
+    class DeleteOperation(Operation):
+        pass
+
+    class FakeApi:
+        def __init__(self, token):
+            assert token == "secret-test-token"
+
+        def create_repo(self, **kwargs):
+            calls["create_repo"] = kwargs
+
+        def repo_info(self, **kwargs):
+            return types.SimpleNamespace(sha="pinned-parent")
+
+        def list_repo_tree(self, **kwargs):
+            calls["list_repo_tree"] = kwargs
+            return [
+                types.SimpleNamespace(path=prefix + "obsolete-fragment.parquet"),
+                types.SimpleNamespace(path=prefix + "part-00000.parquet"),
+                types.SimpleNamespace(
+                    path="curated/bgp_elements/date=2026-11-20/collector=rrc190/untouched.parquet"
+                ),
+                types.SimpleNamespace(path=prefix + "metadata.json"),
+            ]
+
+        def create_commit(self, **kwargs):
+            calls["create_commit"] = kwargs
+
+        def upload_folder(self, **kwargs):
+            pytest.fail("la curation ciblée doit publier par commit atomique")
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = FakeApi  # type: ignore[attr-defined]
+    hub.CommitOperationAdd = AddOperation  # type: ignore[attr-defined]
+    hub.CommitOperationDelete = DeleteOperation  # type: ignore[attr-defined]
+    errors = types.ModuleType("huggingface_hub.errors")
+    errors.EntryNotFoundError = type("EntryNotFoundError", (Exception,), {})  # type: ignore[attr-defined]
+    errors.HfHubHTTPError = type("HfHubHTTPError", (Exception,), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors)
+
+    module.publier(
+        root,
+        "compte/abrip-data",
+        "secret-test-token",
+        prive=True,
+        replacement_prefixes=(prefix,),
+    )
+
+    assert calls["list_repo_tree"]["revision"] == "pinned-parent"
+    commit = calls["create_commit"]
+    assert commit["parent_commit"] == "pinned-parent"
+    operations = commit["operations"]
+    assert [(type(operation), operation.path_in_repo) for operation in operations] == [
+        (DeleteOperation, prefix + "obsolete-fragment.parquet"),
+        (AddOperation, prefix + "part-00000.parquet"),
+    ]
+
+
+def test_publication_refuse_un_prefix_de_suppression_hors_partition(module):
+    with pytest.raises(ValueError, match="préfixe"):
+        module._validate_replacement_prefix("curated/../manifest.json")
 
 
 def test_detection_telecharge_seulement_le_cache_stable_pairs(module, tmp_path, monkeypatch):

@@ -8,7 +8,10 @@ l'ont déclenché, pour qu'un ingénieur puisse trancher lui-même.
 from __future__ import annotations
 
 import ipaddress
+import shutil
+import tempfile
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, cast
 
 import polars as pl
@@ -19,9 +22,152 @@ from abrip.anomaly.base import (
     confidence_from_peers,
 )
 from abrip.etl.normalize import is_bogon_prefix, is_private_asn
+from abrip.logging_conf import get_logger
 from abrip.models import Confidence, Event, IrrStatus, RpkiStatus
 from abrip.reference.anycast import is_anycast_candidate
 from abrip.reference.relationships import valley_free_violation
+
+log = get_logger(__name__)
+
+_CHURN_INPUT_BATCH_ROWS = 500_000
+
+# Cible de groupes (instantané, préfixe) par lot du détecteur de visibilité.
+# Un lot trop gros fait dépasser le seuil d'abandon mémoire de Polars ; trop de
+# lots multiplient les lectures du fichier projeté. 5 millions de groupes tient
+# largement sous le seuil du runner tout en gardant un nombre de lots raisonnable.
+_VISIBILITY_BUCKET_TARGET_GROUPS = 5_000_000
+_VISIBILITY_MIN_BUCKETS = 4
+_VISIBILITY_MAX_BUCKETS = 256
+
+
+def _sql_path(path: Path) -> str:
+    """Échappe un chemin pour une chaîne SQL DuckDB (les chemins Windows sont normalisés)."""
+    return path.as_posix().replace("'", "''")
+
+
+def _visibility_bucket_count(projected: pl.LazyFrame) -> int:
+    """Dimensionne les lots à partir du nombre approximatif de groupes.
+
+    ``approx_n_unique`` tient dans une mémoire constante : compter exactement les
+    couples (instantané, préfixe) demanderait précisément la mémoire qu'on cherche
+    à éviter.
+    """
+    counts = projected.select(
+        pl.col("prefix").approx_n_unique().alias("prefixes"),
+        pl.col("snapshot_ts").approx_n_unique().alias("snapshots"),
+    ).collect(engine="streaming")
+    prefixes = int(counts["prefixes"][0] or 0)
+    snapshots = int(counts["snapshots"][0] or 0)
+    groups = prefixes * snapshots
+    if groups <= 0:
+        return _VISIBILITY_MIN_BUCKETS
+    buckets = (groups + _VISIBILITY_BUCKET_TARGET_GROUPS - 1) // _VISIBILITY_BUCKET_TARGET_GROUPS
+    n_buckets = max(_VISIBILITY_MIN_BUCKETS, min(_VISIBILITY_MAX_BUCKETS, buckets))
+    log.info(
+        "visibilité: partitionnement par préfixe",
+        extra={
+            "event": "visibility_drop_partition",
+            "prefixes": prefixes,
+            "snapshots": snapshots,
+            "estimated_groups": groups,
+            "buckets": n_buckets,
+        },
+    )
+    return n_buckets
+
+
+def _partition_prefixes(source: Path, dest: Path, buckets: int) -> None:
+    """Répartit la projection RIB en ``buckets`` fichiers par hash de préfixe.
+
+    DuckDB écrit en flux et déborde sur disque : ce passage ne charge jamais la
+    trame complète. Toutes les lignes d'un préfixe atterrissent dans le même lot,
+    ce qui rend le calcul par lot exactement équivalent au calcul global.
+    """
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        temp_dir = dest.parent / "duckdb-tmp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        con.execute("SET memory_limit='2GB'")
+        con.execute("SET threads=4")
+        con.execute(f"SET temp_directory='{_sql_path(temp_dir)}'")
+        con.execute(
+            f"COPY (SELECT *, hash(prefix) % {buckets} AS bucket "
+            f"FROM read_parquet('{_sql_path(source)}')) "
+            f"TO '{_sql_path(dest)}' "
+            "(FORMAT parquet, PARTITION_BY (bucket), OVERWRITE_OR_IGNORE)"
+        )
+    finally:
+        con.close()
+
+
+def _visibility_candidates(
+    rib: pl.LazyFrame,
+    per_snapshot_total: pl.DataFrame,
+    gap_snapshots: set[Any],
+    *,
+    relative_drop: float,
+    min_collectors: int,
+    min_baseline: float,
+) -> pl.DataFrame:
+    """Calcule les candidats d'un lot de préfixes (code identique au calcul global)."""
+    # Un même ASN peut alimenter plusieurs collecteurs : l'unité de comptage est
+    # le couple (collecteur, peer), sinon le ratio est structurellement faux.
+    seen = (
+        rib.with_columns(
+            (pl.col("collector").cast(pl.Utf8) + "/" + pl.col("peer_asn").cast(pl.Utf8)).alias(
+                "vantage"
+            )
+        )
+        .group_by(["snapshot_ts", "prefix"])
+        .agg(
+            peers_seeing=pl.col("vantage").n_unique(),
+            collectors_seeing=pl.col("collector").n_unique(),
+            origin_asn=pl.col("origin_asn").mode().first(),
+        )
+    )
+    base = seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left").with_columns(
+        (pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio")
+    )
+    total_rows = base.group_by("prefix").agg(total_rows=pl.len())
+    usable = base.filter(~pl.col("snapshot_ts").is_in(gap_snapshots))
+    stats = (
+        usable.group_by("prefix")
+        .agg(
+            usable_rows=pl.len(),
+            baseline=pl.col("ratio").median(),
+        )
+        .join(total_rows, on="prefix", how="inner")
+        .filter((pl.col("usable_rows") >= 3) & (pl.col("baseline") >= min_baseline))
+    )
+
+    return (
+        usable.join(stats, on="prefix", how="inner")
+        .with_columns(pl.col("ratio").fill_null(0.0).alias("ratio_effective"))
+        .filter(
+            (pl.col("ratio_effective") < pl.col("baseline") * (1 - relative_drop))
+            & ((pl.col("collectors_seeing") == 0) | (pl.col("collectors_seeing") >= min_collectors))
+        )
+        .with_columns(
+            (1 - (pl.col("ratio_effective") / pl.col("baseline"))).alias("drop"),
+            (pl.col("total_rows") - pl.col("usable_rows"))
+            .cast(pl.Int64)
+            .alias("excluded_gap_snapshots"),
+        )
+        .select(
+            "prefix",
+            "snapshot_ts",
+            "peers_seeing",
+            "collectors_seeing",
+            "origin_asn",
+            "ratio_effective",
+            "baseline",
+            "drop",
+            "excluded_gap_snapshots",
+        )
+        .collect(engine="streaming")
+    )
 
 
 class MoasDetector(Detector):
@@ -37,10 +183,43 @@ class MoasDetector(Detector):
 
     def detect(self, context: DetectionContext) -> list[Event]:
         min_peers = int(self.config.get("min_peers_per_origin", 2))
+        elements = context.elements.filter(
+            (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
+        )
+
+        # Première passe volontairement étroite : seuls les préfixes annoncés
+        # par plusieurs origines peuvent produire un MOAS. Elle ne matérialise
+        # ni chemins ni listes de collecteurs, alors que l'agrégation complète
+        # sur toute la journée le faisait pour chaque couple (préfixe, origine),
+        # y compris ceux qui seront écartés juste après.
+        log.info(
+            "moas: préfixes multi-origines démarré",
+            extra={"event": "moas_multi_prefixes_started"},
+        )
+        multi = (
+            elements.group_by("prefix")
+            .agg(origin_count=pl.col("origin_asn").n_unique())
+            .filter(pl.col("origin_count") > 1)
+            .collect(engine="streaming")
+        )
+        log.info(
+            "moas: préfixes multi-origines terminé (%d préfixes)",
+            multi.height,
+            extra={"event": "moas_multi_prefixes_finished", "prefixes": multi.height},
+        )
+        if multi.is_empty():
+            return []
+
+        # Seconde passe limitée aux préfixes retenus : les agrégations de
+        # listes (chemins, collecteurs) ne portent plus que sur les couples qui
+        # peuvent réellement devenir candidats. Le semi-joint filtre avant le
+        # group_by, donc aucune ligne écartée n'est agrégée en mémoire.
+        log.info(
+            "moas: détail des couples démarré",
+            extra={"event": "moas_details_started", "prefixes": multi.height},
+        )
         frame = (
-            context.elements.filter(
-                (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
-            )
+            elements.join(multi.lazy().select("prefix"), on="prefix", how="semi")
             .group_by(["prefix", "origin_asn"])
             .agg(
                 peers=pl.col("peer_asn").n_unique(),
@@ -55,15 +234,12 @@ class MoasDetector(Detector):
             )
             .collect(engine="streaming")
         )
-        if frame.is_empty():
-            return []
-
-        multi = (
-            frame.group_by("prefix")
-            .agg(origin_count=pl.col("origin_asn").n_unique())
-            .filter(pl.col("origin_count") > 1)
+        log.info(
+            "moas: détail des couples terminé (%d couples)",
+            frame.height,
+            extra={"event": "moas_details_finished", "pairs": frame.height},
         )
-        if multi.is_empty():
+        if frame.is_empty():
             return []
 
         events: list[Event] = []
@@ -513,40 +689,367 @@ class ChurnSpikeDetector(Detector):
         threshold = float(self.config.get("mad_threshold", 6.0))
         minimum = int(self.config.get("min_absolute_updates", 50))
 
-        frame = (
-            context.elements.filter(pl.col("elem_type") != "R")
-            .with_columns(pl.col("ts").dt.truncate("1h").alias("window_start"))
-            .group_by(["prefix", "window_start"])
+        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
+            merged = self._merge_by_window(context, Path(temporary))
+            if merged is None:
+                return []
+
+            # Le score z robuste est calculé par préfixe sans matérialiser les
+            # dizaines de millions de fenêtres : deux agrégations bornées
+            # produisent médiane, MAD, écart-type et nombre de fenêtres par
+            # préfixe, puis un scan filtré ne conserve que les rares fenêtres
+            # au-dessus du seuil. Les formules reproduisent exactement
+            # ``robust_zscore`` : médiane + 1,4826 x MAD, repli sur l'écart-type
+            # quand le MAD est nul, et 0 pour une série vide ou constante.
+            scored = self._score_windows(merged, threshold=threshold, minimum=minimum)
+            scored_path = Path(temporary) / "scored.parquet"
+            scored.write_parquet(scored_path)
+            del scored
+
+            events: list[Event] = []
+            for batch in pl.scan_parquet(str(scored_path)).collect_batches(engine="streaming"):
+                for row in batch.iter_rows(named=True):
+                    z = float(row["_z"])
+                    median = float(cast(Any, row["_median"]) or 0.0)
+                    collectors = sorted(set(row["collectors"]))
+                    origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+                    events.append(
+                        self.build_event(
+                            context=context,
+                            prefix=row["prefix"],
+                            asns=[origin] if origin else [],
+                            first_seen=row["window_start"],
+                            last_seen=row["window_start"] + timedelta(hours=1),
+                            score=min(0.75, 0.25 + z / 40),
+                            confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                            collectors=collectors,
+                            evidence={
+                                "updates_observed": int(row["updates"]),
+                                "withdrawals": int(row["withdrawals"]),
+                                "baseline_median": median,
+                                "robust_zscore": round(z, 2),
+                                "threshold": threshold,
+                                "window": "1h",
+                            },
+                            explanation=(
+                                f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
+                                f"contre une médiane de {median:.0f} sur la fenêtre analysée "
+                                f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
+                                f"événement réseau."
+                            ),
+                        )
+                    )
+            return events
+
+    @staticmethod
+    def _aggregate_by_collector(context: DetectionContext) -> pl.DataFrame:
+        """Recompose les fenêtres (préfixe, heure) à partir des agrégats par lot.
+
+        Point d'entrée conservé pour les tests d'équivalence. La détection
+        utilise directement ``_merge_by_window`` afin de scorer sans
+        matérialiser la trame complète.
+        """
+        with tempfile.TemporaryDirectory(prefix="abrip-churn-") as temporary:
+            merged = ChurnSpikeDetector._merge_by_window(context, Path(temporary))
+            if merged is None:
+                return pl.DataFrame()
+            return pl.read_parquet(merged)
+
+    @staticmethod
+    def _merge_by_window(context: DetectionContext, root: Path) -> str | None:
+        """Agrège le churn par lots puis fusionne fenêtre par fenêtre.
+
+        Les lots d'entrée sont écrits dans des répertoires ``window=...`` : une
+        fenêtre horaire ne contient qu'une fraction bornée des couples
+        (préfixe, heure). La fusion finale ne maintient donc jamais l'état des
+        dizaines de millions de lignes intermédiaires en mémoire. Les valeurs
+        restent additives ; les pairs sont dédoublonnés après union des listes
+        par collecteur et le mode d'origine est recomposé à partir des comptes
+        par origine.
+
+        Retourne le motif des fichiers fusionnés, ou ``None`` si aucune
+        fenêtre n'a été produite.
+        """
+        base = context.elements.filter(pl.col("elem_type") != "R").with_columns(
+            pl.col("ts").dt.truncate("1h").alias("window_start")
+        )
+        collectors = (
+            base.select("collector")
+            .unique()
+            .collect(engine="streaming")
+            .get_column("collector")
+            .to_list()
+        )
+        log.info(
+            "churn: collecteurs identifiés (%d)",
+            len(collectors),
+            extra={"event": "churn_collectors_identified", "collectors": len(collectors)},
+        )
+        if not collectors:
+            return None
+
+        main_root = root / "main"
+        origin_root = root / "origin"
+        merged_root = root / "merged"
+        for directory in (main_root, origin_root, merged_root):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        for collector in collectors:
+            log.info(
+                "churn: agrégation principale démarrée: %s",
+                collector,
+                extra={
+                    "event": "churn_collector_aggregation_started",
+                    "collector": collector,
+                },
+            )
+            collector_main_rows = 0
+            collector_origin_rows = 0
+            log.info(
+                "churn: comptes d'origines démarrés: %s",
+                collector,
+                extra={
+                    "event": "churn_origin_counts_started",
+                    "collector": collector,
+                },
+            )
+            collector_base = base.filter(pl.col("collector") == collector).select(
+                ["prefix", "window_start", "peer_asn", "elem_type", "origin_asn"]
+            )
+            for batch_number, batch in enumerate(
+                collector_base.collect_batches(
+                    chunk_size=_CHURN_INPUT_BATCH_ROWS,
+                    maintain_order=False,
+                    engine="streaming",
+                )
+            ):
+                log.info(
+                    "churn: lot démarré: %s/%d",
+                    collector,
+                    batch_number,
+                    extra={
+                        "event": "churn_collector_bucket_started",
+                        "collector": collector,
+                        "bucket": batch_number,
+                    },
+                )
+                partial = (
+                    batch.lazy()
+                    .group_by(["prefix", "window_start"])
+                    .agg(
+                        updates=pl.len(),
+                        _peer_asns=pl.col("peer_asn").drop_nulls().unique(),
+                        withdrawals=(pl.col("elem_type") == "W").sum(),
+                    )
+                    .collect(engine="streaming")
+                    .with_columns(pl.lit(collector).alias("collector"))
+                )
+                if not partial.is_empty():
+                    ChurnSpikeDetector._write_window_partitions(
+                        partial, main_root, f"{collector}-{batch_number:05d}"
+                    )
+                    collector_main_rows += partial.height
+                del partial
+
+                origin_partial = (
+                    batch.lazy()
+                    .filter(pl.col("origin_asn").is_not_null())
+                    .group_by(["prefix", "window_start", "origin_asn"])
+                    .agg(_origin_count=pl.len())
+                    .collect(engine="streaming")
+                )
+                if not origin_partial.is_empty():
+                    ChurnSpikeDetector._write_window_partitions(
+                        origin_partial, origin_root, f"{collector}-{batch_number:05d}"
+                    )
+                    collector_origin_rows += origin_partial.height
+                del origin_partial
+                log.info(
+                    "churn: lot terminé: %s/%d (%d fenêtres, %d origines)",
+                    collector,
+                    batch_number,
+                    collector_main_rows,
+                    collector_origin_rows,
+                    extra={
+                        "event": "churn_collector_bucket_finished",
+                        "collector": collector,
+                        "bucket": batch_number,
+                        "windows": collector_main_rows,
+                        "origins": collector_origin_rows,
+                    },
+                )
+            log.info(
+                "churn: agrégation principale terminée: %s (%d fenêtres)",
+                collector,
+                collector_main_rows,
+                extra={
+                    "event": "churn_collector_aggregation_finished",
+                    "collector": collector,
+                    "windows": collector_main_rows,
+                },
+            )
+            log.info(
+                "churn: comptes d'origines terminés: %s (%d lignes)",
+                collector,
+                collector_origin_rows,
+                extra={
+                    "event": "churn_origin_counts_finished",
+                    "collector": collector,
+                    "rows": collector_origin_rows,
+                },
+            )
+
+        log.info(
+            "churn: fusion des agrégations démarrée",
+            extra={"event": "churn_partial_merge_started"},
+        )
+        merged_windows = 0
+        window_directories = sorted(main_root.glob("window=*"))
+        for index, window_directory in enumerate(window_directories):
+            partial_files = len(list(window_directory.glob("*.parquet")))
+            log.info(
+                "churn: fusion fenêtre démarrée: %d/%d %s (%d fichiers)",
+                index + 1,
+                len(window_directories),
+                window_directory.name,
+                partial_files,
+                extra={
+                    "event": "churn_window_merge_started",
+                    "window": window_directory.name,
+                    "index": index + 1,
+                    "windows": len(window_directories),
+                    "files": partial_files,
+                },
+            )
+            frame = (
+                pl.scan_parquet(str(window_directory / "*.parquet"))
+                .group_by(["prefix", "window_start"])
+                .agg(
+                    updates=pl.col("updates").sum(),
+                    peers=pl.col("_peer_asns").explode().explode().n_unique(),
+                    collectors=pl.col("collector").unique(),
+                    withdrawals=pl.col("withdrawals").sum(),
+                )
+                .collect(engine="streaming")
+            )
+            origin_directory = origin_root / window_directory.name
+            if origin_directory.exists():
+                origins = (
+                    pl.scan_parquet(str(origin_directory / "*.parquet"))
+                    .group_by(["prefix", "window_start", "origin_asn"])
+                    .agg(_origin_count=pl.col("_origin_count").sum())
+                    .sort(
+                        ["prefix", "window_start", "_origin_count", "origin_asn"],
+                        descending=[False, False, True, False],
+                    )
+                    .group_by(["prefix", "window_start"], maintain_order=True)
+                    .agg(origin_asn=pl.col("origin_asn").first())
+                    .collect(engine="streaming")
+                    .with_columns(pl.col("origin_asn").cast(pl.Int64))
+                )
+            else:
+                origins = (
+                    frame.select(["prefix", "window_start"])
+                    .head(0)
+                    .with_columns(pl.lit(None, dtype=pl.Int64).alias("origin_asn"))
+                )
+            result = frame.join(origins, on=["prefix", "window_start"], how="left")
+            result.write_parquet(merged_root / f"{window_directory.name}.parquet")
+            merged_windows += result.height
+            log.info(
+                "churn: fusion fenêtre terminée: %d/%d %s (%d fenêtres)",
+                index + 1,
+                len(window_directories),
+                window_directory.name,
+                result.height,
+                extra={
+                    "event": "churn_window_merge_finished",
+                    "window": window_directory.name,
+                    "index": index + 1,
+                    "windows": len(window_directories),
+                    "rows": result.height,
+                },
+            )
+            del frame, origins, result
+            # Les agrégats de la fenêtre sont désormais fusionnés : libérer le
+            # disque avant de traiter la fenêtre suivante.
+            shutil.rmtree(window_directory, ignore_errors=True)
+            shutil.rmtree(origin_directory, ignore_errors=True)
+
+        log.info(
+            "churn: fusion des agrégations terminée (%d fenêtres)",
+            merged_windows,
+            extra={"event": "churn_partial_merge_finished", "windows": merged_windows},
+        )
+        if merged_windows == 0:
+            return None
+        return str(merged_root / "*.parquet")
+
+    @staticmethod
+    def _write_window_partitions(frame: pl.DataFrame, root: Path, name: str) -> None:
+        """Écrit chaque fenêtre horaire dans son propre répertoire."""
+        for key, part in frame.partition_by(
+            "window_start", as_dict=True, maintain_order=True
+        ).items():
+            window = key[0]
+            label = "null" if window is None else f"{window:%Y%m%dT%H%M%S}"
+            directory = root / f"window={label}"
+            directory.mkdir(parents=True, exist_ok=True)
+            part.write_parquet(directory / f"{name}.parquet")
+
+    @staticmethod
+    def _score_windows(pattern: str, *, threshold: float, minimum: int) -> pl.DataFrame:
+        """Applique le score z robuste sans matérialiser toutes les fenêtres.
+
+        Deux agrégations par préfixe produisent la médiane, le MAD et l'écart
+        type ; le scan final joint ces statistiques et filtre au fil de l'eau,
+        donc seules les fenêtres retenues sont conservées en mémoire.
+        """
+        windows = pl.scan_parquet(pattern)
+        log.info(
+            "churn: statistiques par préfixe démarrées",
+            extra={"event": "churn_score_stats_started"},
+        )
+        stats = (
+            windows.group_by("prefix")
             .agg(
-                updates=pl.len(),
-                peers=pl.col("peer_asn").n_unique(),
-                collectors=pl.col("collector").unique(),
-                withdrawals=(pl.col("elem_type") == "W").sum(),
-                origin_asn=pl.col("origin_asn").drop_nulls().mode().first(),
+                _median=pl.col("updates").cast(pl.Float64).median(),
+                _std=pl.col("updates").cast(pl.Float64).std(),
+                _windows=pl.len(),
             )
             .collect(engine="streaming")
         )
-        if frame.is_empty():
-            return []
-
-        # Le score z robuste est calculé par préfixe avec des fonctions fenêtre,
-        # sans boucle Python sur chaque couple (préfixe, heure) : la boucle ne
-        # parcourt plus que les rares fenêtres qui franchissent le seuil. Le
-        # calcul reproduit exactement ``robust_zscore`` : médiane + 1,4826 x MAD,
-        # repli sur l'écart-type quand le MAD est nul, et 0 pour une série vide
-        # ou constante. Mesuré à ~19x plus rapide sur une journée réelle.
-        scored = (
-            frame.with_columns(pl.col("updates").cast(pl.Float64).alias("_updates"))
-            .with_columns(pl.col("_updates").median().over("prefix").alias("_median"))
+        log.info(
+            "churn: statistiques par préfixe terminées (%d préfixes)",
+            stats.height,
+            extra={"event": "churn_score_stats_finished", "prefixes": stats.height},
+        )
+        log.info(
+            "churn: MAD par préfixe démarré",
+            extra={"event": "churn_score_mad_started"},
+        )
+        deviations = (
+            windows.select(["prefix", "updates"])
+            .join(stats.lazy().select(["prefix", "_median"]), on="prefix", how="left")
             .with_columns(
-                (pl.col("_updates") - pl.col("_median"))
-                .abs()
-                .median()
-                .over("prefix")
-                .alias("_mad"),
-                pl.col("_updates").std().over("prefix").alias("_std"),
-                pl.len().over("prefix").alias("_windows"),
+                (pl.col("updates").cast(pl.Float64) - pl.col("_median")).abs().alias("_deviation")
             )
+            .group_by("prefix")
+            .agg(_mad=pl.col("_deviation").median())
+            .collect(engine="streaming")
+        )
+        log.info(
+            "churn: MAD par préfixe terminé",
+            extra={"event": "churn_score_mad_finished"},
+        )
+        stats = stats.join(deviations, on="prefix", how="left")
+        log.info(
+            "churn: filtre des scores démarré",
+            extra={"event": "churn_score_filter_started"},
+        )
+        scored = (
+            windows.join(stats.lazy(), on="prefix", how="left")
+            .with_columns(pl.col("updates").cast(pl.Float64).alias("_updates"))
             .with_columns(
                 pl.when(pl.col("_mad").is_not_null() & (pl.col("_mad") != 0))
                 .then((pl.col("_updates") - pl.col("_median")) / (1.4826 * pl.col("_mad")))
@@ -560,41 +1063,14 @@ class ChurnSpikeDetector(Detector):
                 & (pl.col("_z") >= threshold)
                 & (pl.col("updates") >= minimum)
             )
+            .collect(engine="streaming")
         )
-
-        events: list[Event] = []
-        for row in scored.iter_rows(named=True):
-            z = float(row["_z"])
-            median = float(cast(Any, row["_median"]) or 0.0)
-            collectors = sorted(set(row["collectors"]))
-            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
-            events.append(
-                self.build_event(
-                    context=context,
-                    prefix=row["prefix"],
-                    asns=[origin] if origin else [],
-                    first_seen=row["window_start"],
-                    last_seen=row["window_start"] + timedelta(hours=1),
-                    score=min(0.75, 0.25 + z / 40),
-                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
-                    collectors=collectors,
-                    evidence={
-                        "updates_observed": int(row["updates"]),
-                        "withdrawals": int(row["withdrawals"]),
-                        "baseline_median": median,
-                        "robust_zscore": round(z, 2),
-                        "threshold": threshold,
-                        "window": "1h",
-                    },
-                    explanation=(
-                        f"{row['prefix']} a généré {row['updates']} messages sur une heure, "
-                        f"contre une médiane de {median:.0f} sur la fenêtre analysée "
-                        f"(score z robuste {z:.1f}). Instabilité à corréler avec un "
-                        f"événement réseau."
-                    ),
-                )
-            )
-        return events
+        log.info(
+            "churn: filtre des scores terminé (%d fenêtres retenues)",
+            scored.height,
+            extra={"event": "churn_score_filter_finished", "windows": scored.height},
+        )
+        return scored
 
 
 class VisibilityDropDetector(Detector):
@@ -619,22 +1095,6 @@ class VisibilityDropDetector(Detector):
         totals = rib.group_by(["snapshot_ts", "collector"]).agg(
             peers_total=pl.col("peer_asn").n_unique()
         )
-        # Un meme ASN peut alimenter plusieurs collecteurs : l'unite de comptage
-        # est le couple (collecteur, peer), sinon le ratio est structurellement faux.
-        seen = (
-            rib.with_columns(
-                (pl.col("collector").cast(pl.Utf8) + "/" + pl.col("peer_asn").cast(pl.Utf8)).alias(
-                    "vantage"
-                )
-            )
-            .group_by(["snapshot_ts", "prefix"])
-            .agg(
-                peers_seeing=pl.col("vantage").n_unique(),
-                collectors=pl.col("collector").unique(),
-                collectors_seeing=pl.col("collector").n_unique(),
-                origin_asn=pl.col("origin_asn").mode().first(),
-            )
-        )
         per_snapshot_total = (
             totals.group_by("snapshot_ts")
             .agg(
@@ -656,72 +1116,102 @@ class VisibilityDropDetector(Detector):
             .to_list()
         )
 
-        frame = (
-            seen.join(per_snapshot_total.lazy(), on="snapshot_ts", how="left")
-            .with_columns((pl.col("peers_seeing") / pl.col("peers_total")).alias("ratio"))
-            .sort("snapshot_ts")
-            .collect(engine="streaming")
-        )
-        if frame.is_empty():
-            return []
+        # Le produit (instantané x préfixe) atteint des centaines de millions de
+        # lignes sur une journée réelle. Un group_by unique de cette taille
+        # dépasse la mémoire du runner même avec le moteur streaming de Polars.
+        # On matérialise donc une projection compacte, puis on la partitionne par
+        # préfixe : chaque préfixe reste entièrement dans un seul lot, donc les
+        # agrégats par préfixe (comptes, médiane, mode) sont identiques au calcul
+        # global. On ne matérialise que les lignes candidates de chaque lot.
+        workdir = Path(tempfile.mkdtemp(prefix="abrip-visibility-"))
+        try:
+            projected_path = workdir / "rib.parquet"
+            rib.select("snapshot_ts", "collector", "peer_asn", "prefix", "origin_asn").sink_parquet(
+                projected_path
+            )
+            projected = pl.scan_parquet(projected_path)
+            n_buckets = _visibility_bucket_count(projected)
+            buckets_dir = workdir / "buckets"
+            _partition_prefixes(projected_path, buckets_dir, n_buckets)
+
+            candidate_parts: list[pl.DataFrame] = []
+            collectors_by_key: dict[tuple[Any, Any], list[str]] = {}
+            for bucket in range(n_buckets):
+                files = sorted((buckets_dir / f"bucket={bucket}").glob("*.parquet"))
+                if not files:
+                    continue
+                bucket_rib = pl.scan_parquet([str(path) for path in files])
+                part = _visibility_candidates(
+                    bucket_rib,
+                    per_snapshot_total,
+                    gap_snapshots,
+                    relative_drop=relative_drop,
+                    min_collectors=min_collectors,
+                    min_baseline=min_baseline,
+                )
+                if part.is_empty():
+                    continue
+                candidate_parts.append(part)
+
+                # Récupérer les collecteurs seulement pour les clés candidates :
+                # une jointure semi évite de construire des listes ``is_in``
+                # gigantesques.
+                keys = part.select("snapshot_ts", "prefix").unique()
+                collector_rows = (
+                    bucket_rib.join(keys.lazy(), on=["snapshot_ts", "prefix"], how="semi")
+                    .group_by(["snapshot_ts", "prefix"])
+                    .agg(collectors=pl.col("collector").unique())
+                    .collect(engine="streaming")
+                )
+                for row in collector_rows.iter_rows(named=True):
+                    collectors_by_key[(row["snapshot_ts"], row["prefix"])] = sorted(
+                        set(row["collectors"])
+                    )
+
+            if not candidate_parts:
+                return []
+            candidates = pl.concat(candidate_parts).sort(["prefix", "snapshot_ts"])
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
         events: list[Event] = []
-        for prefix, group in frame.group_by("prefix"):
-            prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
-            rows = group.sort("snapshot_ts").to_dicts()
-            # Les instantanés incomplets ne participent ni à la référence ni à
-            # la détection d'une baisse : ils ne racontent rien sur le préfixe,
-            # seulement sur l'état de la collecte à cet instant.
-            usable = [r for r in rows if r["snapshot_ts"] not in gap_snapshots]
-            if len(usable) < 3:
-                continue
-            ratios = [r["ratio"] for r in usable if r["ratio"] is not None]
-            baseline = float(cast(Any, pl.Series(ratios).median()) or 0.0)
-            if baseline < min_baseline:
-                continue
-
-            for row in usable:
-                ratio = row["ratio"] or 0.0
-                if ratio >= baseline * (1 - relative_drop):
-                    continue
-                if (
-                    int(row["collectors_seeing"]) > 0
-                    and int(row["collectors_seeing"]) < min_collectors
-                ):
-                    continue
-                drop = 1 - (ratio / baseline if baseline else 1)
-                origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
-                events.append(
-                    self.build_event(
-                        context=context,
-                        prefix=prefix_str,
-                        asns=[origin] if origin else [],
-                        first_seen=row["snapshot_ts"],
-                        last_seen=row["snapshot_ts"] + timedelta(hours=8),
-                        score=min(0.7, 0.3 + drop * 0.5),
-                        confidence=(
-                            Confidence.MEDIUM
-                            if int(row["collectors_seeing"]) >= min_collectors
-                            else Confidence.LOW
-                        ),
-                        collectors=sorted(set(row["collectors"])),
-                        evidence={
-                            "visibility_ratio": round(ratio, 3),
-                            "baseline_ratio": round(baseline, 3),
-                            "relative_drop": round(drop, 3),
-                            "collectors_seeing": int(row["collectors_seeing"]),
-                            "collectors_expected": expected_collectors,
-                            "excluded_gap_snapshots": len(rows) - len(usable),
-                        },
-                        explanation=(
-                            f"{prefix_str} n'est plus vu que par {ratio:.0%} des peers contre "
-                            f"{baseline:.0%} habituellement (calculé sur les seuls instantanés où "
-                            f"tous les collecteurs attendus ont rapporté). Perte de visibilité "
-                            f"possible : retrait volontaire, panne, ou simple changement de "
-                            f"politique."
-                        ),
-                    )
+        for row in candidates.iter_rows(named=True):
+            origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
+            collectors = collectors_by_key.get((row["snapshot_ts"], row["prefix"]), [])
+            ratio = float(row["ratio_effective"] or 0.0)
+            baseline = float(row["baseline"])
+            drop = float(row["drop"])
+            events.append(
+                self.build_event(
+                    context=context,
+                    prefix=row["prefix"],
+                    asns=[origin] if origin else [],
+                    first_seen=row["snapshot_ts"],
+                    last_seen=row["snapshot_ts"] + timedelta(hours=8),
+                    score=min(0.7, 0.3 + drop * 0.5),
+                    confidence=(
+                        Confidence.MEDIUM
+                        if int(row["collectors_seeing"]) >= min_collectors
+                        else Confidence.LOW
+                    ),
+                    collectors=collectors,
+                    evidence={
+                        "visibility_ratio": round(ratio, 3),
+                        "baseline_ratio": round(baseline, 3),
+                        "relative_drop": round(drop, 3),
+                        "collectors_seeing": int(row["collectors_seeing"]),
+                        "collectors_expected": expected_collectors,
+                        "excluded_gap_snapshots": int(row["excluded_gap_snapshots"]),
+                    },
+                    explanation=(
+                        f"{row['prefix']} n'est plus vu que par {ratio:.0%} des peers contre "
+                        f"{baseline:.0%} habituellement (calculé sur les seuls instantanés où "
+                        f"tous les collecteurs attendus ont rapporté). Perte de visibilité "
+                        f"possible : retrait volontaire, panne, ou simple changement de "
+                        f"politique."
+                    ),
                 )
+            )
         return events
 
     @staticmethod
@@ -736,14 +1226,13 @@ class VisibilityDropDetector(Detector):
         activité réelle.
         """
         active = (
-            context.elements.group_by("collector")
-            .agg(messages=pl.len())
-            .filter(pl.col("messages") > 0)
-            .select("collector")
+            context.elements.select("collector").drop_nulls().unique().collect(engine="streaming")
         )
         rib = context.rib
         assert rib is not None  # ce détecteur n'est exécuté qu'après calcul de context.rib
-        return rib.join(active, on="collector", how="inner")
+        # Matérialiser l'ensemble actif évite de relancer l'agrégation sur tout le
+        # flux d'éléments à chaque lecture de la RIB (totaux puis projection).
+        return rib.filter(pl.col("collector").is_in(active.get_column("collector").to_list()))
 
 
 class BogonDetector(Detector):
@@ -758,14 +1247,13 @@ class BogonDetector(Detector):
             .group_by(["prefix", "origin_asn"])
             .agg(
                 peers=pl.col("peer_asn").n_unique(),
-                collectors=pl.col("collector").unique(),
                 first_seen=pl.col("ts").min(),
                 last_seen=pl.col("ts").max(),
             )
             .collect(engine="streaming")
         )
 
-        events: list[Event] = []
+        candidates: list[dict[str, Any]] = []
         for row in frame.iter_rows(named=True):
             origin = int(row["origin_asn"]) if row["origin_asn"] is not None else None
             reasons: list[str] = []
@@ -775,23 +1263,67 @@ class BogonDetector(Detector):
                 reasons.append(f"AS d'origine réservé ou privé (AS{origin})")
             if not reasons:
                 continue
+            candidates.append(
+                {
+                    "prefix": row["prefix"],
+                    "origin": origin,
+                    "peers": int(row["peers"]),
+                    "first_seen": row["first_seen"],
+                    "last_seen": row["last_seen"],
+                    "reasons": reasons,
+                }
+            )
+        if not candidates:
+            return []
 
-            collectors = sorted(set(row["collectors"]))
+        # Les collecteurs ne sont récupérés que pour les candidats : les
+        # agrégats de tous les préfixes n'ont plus à porter une liste de
+        # collecteurs, qui gonflait inutilement la trame.
+        origin_key = pl.col("origin_asn").cast(pl.Utf8).fill_null("__null__")
+        keys = pl.DataFrame(
+            {
+                "prefix": [candidate["prefix"] for candidate in candidates],
+                "origin_key": [
+                    str(candidate["origin"]) if candidate["origin"] is not None else "__null__"
+                    for candidate in candidates
+                ],
+            }
+        )
+        collector_rows = (
+            context.elements.filter(pl.col("elem_type") == "A")
+            .with_columns(origin_key.alias("origin_key"))
+            .join(keys.lazy(), on=["prefix", "origin_key"], how="semi")
+            .group_by(["prefix", "origin_key"])
+            .agg(collectors=pl.col("collector").unique())
+            .collect(engine="streaming")
+        )
+        collectors_by_key = {
+            (row["prefix"], row["origin_key"]): sorted(set(row["collectors"]))
+            for row in collector_rows.iter_rows(named=True)
+        }
+
+        events: list[Event] = []
+        for candidate in candidates:
+            key = (
+                candidate["prefix"],
+                str(candidate["origin"]) if candidate["origin"] is not None else "__null__",
+            )
+            collectors = collectors_by_key.get(key, [])
             events.append(
                 self.build_event(
                     context=context,
-                    prefix=row["prefix"],
-                    asns=[origin] if origin else [],
-                    first_seen=row["first_seen"],
-                    last_seen=row["last_seen"],
+                    prefix=candidate["prefix"],
+                    asns=[candidate["origin"]] if candidate["origin"] else [],
+                    first_seen=candidate["first_seen"],
+                    last_seen=candidate["last_seen"],
                     score=0.5,
-                    confidence=confidence_from_peers(int(row["peers"]), len(collectors)),
+                    confidence=confidence_from_peers(candidate["peers"], len(collectors)),
                     collectors=collectors,
-                    evidence={"reasons": reasons, "peers": int(row["peers"])},
+                    evidence={"reasons": candidate["reasons"], "peers": candidate["peers"]},
                     explanation=(
-                        f"{row['prefix']} apparaît dans la table de routage publique alors que "
-                        f"{' et '.join(reasons)}. Signale généralement une erreur de filtrage "
-                        f"chez un opérateur."
+                        f"{candidate['prefix']} apparaît dans la table de routage publique alors que "
+                        f"{' et '.join(candidate['reasons'])}. Signale généralement une erreur de "
+                        f"filtrage chez un opérateur."
                     ),
                 )
             )

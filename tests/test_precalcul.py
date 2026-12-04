@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+import abrip.analytics.precompute as precompute
 from abrip.analytics.precompute import ASN_PREFIX_STATS, build_asn_prefix_stats, stats_is_current
 from abrip.api.deps import DataAccess, get_data_access
 from abrip.api.main import create_app
@@ -61,6 +62,18 @@ def test_precalcul_identique_au_calcul_direct(copie):
     # Compteurs et bornes temporelles exacts.
     assert [ligne[:4] for ligne in apres] == [ligne[:4] for ligne in avant]
     assert apres == avant
+
+
+def test_precalcul_partitionne_identique_au_calcul_direct(copie, monkeypatch):
+    """Force deux lots pour vérifier que la fusion ne change aucun agrégat."""
+    monkeypatch.setattr(precompute, "_PREFIX_BUCKETS", 2)
+    data = DataAccess(copie)
+    avant = _prefixes(data, "bgp_elements")
+
+    catalogue = Catalog(copie.catalog_path)
+    assert build_asn_prefix_stats(copie, catalogue)["rows"] > 0
+
+    assert _prefixes(data, ASN_PREFIX_STATS) == avant
 
 
 def test_fiche_as_avant_et_apres_precalcul(copie):

@@ -495,6 +495,13 @@ L'espace libre est passé de 86 à 82 Gio : ni le budget disque ni la limite de
 reste à confirmer lors du prochain run complet ; s'il dépasse 6 h, la
 répartition sur plusieurs runners deviendra le levier suivant.
 
+> **Mise à jour (2026-12-03) :** l'architecture a depuis retenu un collecteur
+> par runner (matrice `max-parallel: 5`) avec
+> `ABRIP_ETL__COLLECTOR_WORKERS: "1"` ; le réglage `2` décrit ci-dessus n'est
+> plus celui du workflow cloud. Le run complet cinq collecteurs a depuis été
+> exécuté au run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780) ;
+> ses mesures sont détaillées en fin de document.
+
 ## 16. Lot 24 — curation répartie sur plusieurs runners
 
 Le run à cinq collecteurs
@@ -591,6 +598,11 @@ l'intervalle ; Windows exécute les tests sauf celui qui dépend de `/proc`.
 `46533146888` a téléchargé 4 234 fichiers en 7 min 52 s, mais n'a enregistré ni
 octets ni nombre de workers : il ne permet donc pas de calculer un débit de
 référence. Le prochain run fournira cette base.
+
+> **Mise à jour (2026-12-03) :** les runs contrôlés `47062116933` et
+> `47064793856` fournissent cette base : `10 181 447 455` octets en `340,3 s`
+> et `283,5 s`, soit ≈ `30–36 Mo/s` avec `max_workers=16` (voir « Validation
+> finale du lot 25 »).
 
 Deux leviers sont activés, séparément de l'agrégation analytique :
 
@@ -822,3 +834,271 @@ run analytics-only réussit de bout en bout : `daily_summaries` termine en
 (~14,67 Gio) avec `oom_kill=0` et `oom_group_kill=0`; le processus sort avec le
 code 0. Le budget OOC de 1 024 Mo, `POLARS_MAX_THREADS`, le nombre de threads de
 blocage et `subhour_withdrawal` restent inchangés.
+
+**Run `46848312723` : échec de la détection, sans OOM noyau.** La reprise a
+sauté la curation, téléchargé les données curées et terminé analytics. En
+séquence, `detect.run` a construit son contexte, puis le moteur a écrit le
+marqueur de démarrage du premier détecteur ; aucun marqueur de fin n'apparaît.
+À 30 s, le moniteur mesure environ 1,55 Go de RSS d'arbre ; vers 43 s, Polars
+écrit `memory usage exceeded POLARS_OOMKILL_THRESHOLD_MB or
+POLARS_OOMKILL_THRESHOLD_FRACTION, aborting`, puis le traceback constate que le
+sous-processus s'est terminé par `SIGABRT: 6`. Les compteurs cgroup restent à
+`oom=0`, `oom_kill=0` et `oom_group_kill=0`. C'est donc un abandon par le garde-fou
+mémoire de Polars, pas une preuve d'OOM-kill noyau.
+
+Le nom du détecteur n'était pas présent dans la ligne console : le CLI configure
+un formatter texte qui n'affiche que le message, alors que `detector=moas` était
+un champ structuré. L'ordre d'exécution et la configuration montrent que MOAS
+est le premier détecteur activé, mais ce run seul n'attribue pas explicitement
+le message d'abandon à ce détecteur ni à une expression précise de son plan.
+Le prochain patch rend le nom visible dans chaque message console de démarrage,
+fin et erreur de détecteur, et corrige le chemin d'artefact du journal JSON :
+le fichier est écrit sous `ABRIP_DATA_DIR/logs/abrip.log`, pas sous le chemin
+relatif `logs/abrip.log`. La reproduction contrôlée avec ces deux améliorations
+reste nécessaire avant d'optimiser un calcul, afin de garder des résultats
+inchangés et ne pas deviner quelle agrégation doit être modifiée.
+
+**Run `46856915673` : MOAS explicitement nommé, agrégation monolithique en
+échec.** La console contient désormais `détecteur démarré: moas`, puis, environ
+71 s plus tard, le garde-fou Polars ; aucun autre détecteur n'a démarré. Le
+sous-processus est constaté en `SIGABRT: 6` à 10:33:45, avec
+`oom=0`, `oom_kill=0` et `oom_group_kill=0`. L'arrêt est donc attribué au
+détecteur MOAS, sans distinguer encore laquelle de ses agrégations de listes
+franchit le seuil.
+
+Le plan d'origine matérialisait une ligne par couple `(préfixe, origine)` pour
+toute la journée, avec la liste des collecteurs et jusqu'à cinq chemins. La
+sortie analytics du même jour compte 31 750 174 couples de ce type, alors que
+seuls les préfixes annoncés par plusieurs origines peuvent produire un
+événement MOAS. Le plan est décomposé en deux passes strictement équivalentes :
+
+1. un décompte `n_unique(origin_asn)` par préfixe, sans colonne de liste, qui
+   ne retient que les préfixes multi-origines ;
+2. l'agrégation détaillée (pairs, collecteurs, dates, annonces, chemins),
+   limitée par semi-jointure aux préfixes retenus à l'étape 1.
+
+Les marqueurs `moas_multi_prefixes_started/finished` et
+`moas_details_started/finished` publient le nombre de préfixes et de couples
+effectivement agrégés ; ils localisent l'étape active si un nouvel arrêt natif
+survient. `tests/test_optimisations_equivalence.py` compare cette décomposition
+au plan monolithique d'origine, y compris le filtre anycast qui consomme les
+chemins. Aucun seuil, filtre ou résultat métier n'est modifié ; budget OOC,
+threads et `subhour_withdrawal` restent inchangés. La décomposition MOAS est
+validée en cloud par le run
+[`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(détection verte, voir « Validation finale du lot 25 »).
+
+**Run `46866070261` : MOAS terminé, échec déplacé vers `churn_spike`.** Les
+marqueurs MOAS confirment la décomposition (`10 365` préfixes multi-origines,
+`22 336` couples, `7 948` événements), puis `subprefix`, `rpki_invalid` et
+`valley_free` terminent. Le garde-fou Polars arrête ensuite `churn_spike` avec
+un pic cgroup d'environ `15,79 Go`, `oom=0` et `oom_kill=0`.
+
+**Run `46932618064` : agrégation churn par collecteur, blocage sur `rrc00`.**
+Le découpage par collecteur fait terminer `rrc19` et `route-views2`, puis
+`rrc00` franchit le seuil pendant son agrégation principale. L'état du group-by
+d'un seul collecteur reste trop volumineux pour la journée complète.
+
+**Run `46935103116` : agrégation par lots réussie, fusion globale en échec.**
+Le découpage des entrées par lots bornés (`_CHURN_INPUT_BATCH_ROWS = 500 000`)
+fait terminer les quatre collecteurs : `rrc19` `39 175 626` fenêtres,
+`route-views2` `14 629 508`, `rrc00` `45 468 874` et `route-views.napafrica`
+`22 597 151` (811 lots). L'échec survient après `churn: fusion des agrégations
+démarrée`, donc dans la fusion globale des `~121,9 M` lignes intermédiaires :
+Polars écrit `memory usage exceeded POLARS_OOMKILL_THRESHOLD_MB or
+POLARS_OOMKILL_THRESHOLD_FRACTION, aborting`, puis le sous-processus sort en
+`SIGABRT: 6` à environ 10 min 1 s. Le pic cgroup atteint `15 949 283 328`
+octets (~14,85 Gio), le RSS observé `7,43 Go`, avec `oom=0`, `oom_kill=0` et
+`oom_group_kill=0`. L'espace disque libre passe d'environ `80,3 Go` à
+`64,5 Go` pendant les agrégations.
+
+La fusion globale tenait simultanément l'état de group-by de dizaines de
+millions de couples `(préfixe, heure)` et les listes de pairs à dédoublonner.
+La nouvelle fusion est bornée par fenêtre horaire : chaque agrégat de lot est
+écrit dans un répertoire `window=...`, puis chaque fenêtre est fusionnée
+indépendamment. Une fenêtre ne contient qu'une fraction de la journée
+(environ `2 M` couples) et les fichiers intermédiaires de la fenêtre sont
+supprimés après fusion. Le score z robuste est ensuite calculé en deux
+agrégations par préfixe (médiane, MAD, écart-type, nombre de fenêtres), suivies
+d'un scan filtré qui ne matérialise que les rares fenêtres au-dessus du seuil.
+Les formules, seuils, preuves, scores et identifiants restent inchangés ;
+`tests/test_optimisations_equivalence.py` compare les événements complets au
+calcul monolithique avec trois collecteurs et des lots plus petits qu'une
+fenêtre. Une validation d'échelle locale sur `864 480` lignes synthétiques
+(`72 000` fenêtres, `24` heures, `4` collecteurs) produit une agrégation
+identique au calcul monolithique et les événements attendus.
+
+**Run `46949622110` : fusion churn bornée réussie, échec déplacé après `churn_spike`.**
+Le commit `792749a` a fusionné les 4 515 fenêtres horaires (`74 158 870`
+fenêtres au total) sans reproduire l'arrêt de la fusion globale. Le scoring
+borné a également terminé : `1 506 798` préfixes, `2 042 417` fenêtres retenues,
+puis `churn_spike` a terminé avec `status=ok` et `events=2042417`. L'échec est
+survenu ensuite, pendant `visibility_drop` : Polars a écrit `memory usage
+exceeded POLARS_OOMKILL_THRESHOLD_MB or POLARS_OOMKILL_THRESHOLD_FRACTION,
+aborting`, suivi de `SIGABRT: 6`. Le pic cgroup observé est
+`15 917 334 528` octets (~14,82 Gio), le RSS d'arbre a atteint
+`14 586 572 800` octets, avec `oom=0`, `oom_kill=0` et
+`oom_group_kill=0`; l'espace disque libre a chuté jusqu'à ~48,9 Go avant la
+fin du processus.
+
+Ce résultat valide la fusion bornée du churn, mais révèle une pression mémoire
+résiduelle dans le moteur de détection : conserver des millions d'objets
+`Event` Python et leurs trames simultanément fait dépasser le budget avant la
+fin de `visibility_drop`. Le correctif `c2c071e` a libéré les objets `Event` par détecteur après
+conversion en trame Polars et n'a conservé que les champs légers nécessaires
+à la corrélation. Le correctif `374e5e8` a ensuite écrit ces trames sur disque
+temporaire par détecteur.
+
+**Runs `46974420561` et `46990704698` : échec dans `visibility_drop`.** Dans les
+deux runs, `churn_spike` termine `status=ok` (`2 042 417` fenêtres retenues).
+Le run `46990704698` confirme l'effet du spill disque : le RSS retombe à
+~1,3 Gio après churn, mais `visibility_drop` provoque ensuite un `SIGABRT`
+Polars (pic cgroup `15 896 551 424` octets, RSS max `15 160 565 760` octets,
+`oom=0`, `oom_kill=0`, `oom_group_kill=0`). Le goulot se situe dans la
+matérialisation de la grande trame `(snapshot_ts, prefix)` du détecteur de
+visibilité. Le correctif retire la colonne `collectors` de cette trame et ne
+récupère les collecteurs que pour les événements candidats ; il est validé par
+le run [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(voir la section suivante).
+
+## Validation finale du lot 25 (2026-12-03)
+
+**Détection.** Le run [`47048512741`](https://github.com/OrientAbbey/abrip/actions/runs/47048512741)
+(commit `24b732d`, branche `fix/trace-detection-memoire`) exécute
+`analytics,detect` sur `2026-11-20` et termine vert en `1 h 10 min 54 s`.
+`visibility_drop` est partitionné par hash de préfixe en `256` lots, produit
+`4` événements et ne déclenche aucun `POLARS_OOMKILL`. Le journal de détection
+donne `events=2 051 794`, `incidents=1 922 473`, avec une persistance de
+`43,2 s`.
+
+**Précalcul.** Le run [`47062116933`](https://github.com/OrientAbbey/abrip/actions/runs/47062116933)
+(`precompute,publish`) télécharge `10 181 447 455` octets en `340,3 s`
+(`max_workers=16`), calcule `98 666 378` lignes en `461 s`, puis publie en
+`28 s`. Pendant le précalcul, le pic cgroup atteint `15 541 030 912` octets
+(~`14,47 Gio`), le disque libre reste autour de `70 Gio`, et les compteurs
+restent à `oom=0`, `oom_kill=0`.
+
+**Publication et manifeste.** Le run [`47064793856`](https://github.com/OrientAbbey/abrip/actions/runs/47064793856)
+(`publish`) télécharge les mêmes `10,18 Go` en `283,5 s` (≈ `35,9 Mo/s`),
+publie en `12,4 s` sans modifier de fichier (« No files have been modified »),
+puis exécute `finalize` en `22 s`. Le manifeste publié recense `11 135`
+fichiers Parquet : `asn_prefix_stats=2`, `bgp_elements=497`,
+`daily_adjacency=1`, `daily_prefix_origin=1`, `events=1`, `incidents=1`,
+`metric_*=87` par table et `rib_snapshots=10 197`.
+
+**Correction de `finalize`.** Le run `47062116933` avait publié en `28 s` mais
+ignoré `finalize`. Le commit `90f068f` rend la condition explicite avec
+`always()` et exige `needs.aggreger.result == 'success'` ; le run
+`47064793856` confirme que le manifeste et la carte sont désormais générés
+après une publication réussie.
+
+**Téléchargement.** Le premier relevé de `133,9 s` (~`76 Mo/s`) n'est pas
+reproduit : les deux mesures contrôlées donnent `283–340 s`, soit ≈ `30–36
+Mo/s`. Le transport Xet et `max_workers=16` sont conservés pour leur
+robustesse et l'absence d'erreur réseau, pas pour le gain initialement espéré.
+
+## Run complet avec curation et contrôle des sorties (2026-12-03)
+
+Le run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780)
+sur le commit `fa32760` a exécuté toutes les phases pour `2026-11-20` et les
+cinq collecteurs configurés. Il est vert, sans code 137 ni compteurs OOM. Le
+collecteur `route-views.jinx` n’avait aucun fichier MRT ce jour-là ; sa curation
+a correctement produit zéro élément. Les quatre autres ont été traités.
+
+### Curation : volumes et durées par collecteur
+
+| Collecteur | Updates téléchargés | RIB téléchargés | Éléments curés | Lignes RIB | Ingestion | Curation | Publication |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rrc19` | 288 / 206 306 660 o | 3 / 266 075 606 o | 59 650 291 | 35 291 997 | 119 s | 779 s | 8 s |
+| `rrc00` | 288 / 1 568 307 708 o | 3 / 1 281 737 439 o | 321 424 822 | 168 127 862 | 284 s | 5 059 s | 27 s |
+| `route-views.napafrica` | 96 / 529 959 195 o | 12 / 1 476 406 885 o | 405 493 519 | 320 884 406 | 62 s | 7 241 s | 15 s |
+| `route-views2` | 96 / 146 072 964 o | 12 / 953 421 691 o | 248 110 920 | 223 131 697 | 12 s | 3 649 s | 17 s |
+| `route-views.jinx` | 0 / 0 o | 0 / 0 o | 0 | 0 | 3 s | 0 s | 2 s |
+
+Total : `1 034 679 552` éléments curés et `747 435 962` lignes RIB.
+Le chemin critique de curation est `route-views.napafrica` à `7 241 s`
+(~2 h 00). Le run antérieur `46499240220` a pris `7 350 s` pour cette curation ;
+ce seul écart de 109 s n’est pas une comparaison contrôlée de vitesse.
+
+### Agrégation : durée, volume et ressources
+
+| Phase | Run complet `47073105780` | Référence précédente | Lecture |
+|---|---:|---:|---|
+| Téléchargement curé HF | 216,991 s ; 10 181 608 353 o (curé : 10 180 334 672 o) | 283,48–340,327 s ; 10 181 447 455 o | ~46,9 Mo/s observés ici ; volume proche mais pas strictement identique |
+| Analytics | 1 062,49 s ; 189 731 942 lignes | 1 030,97 s ; 189 731 942 lignes | +31,52 s (~3,1 %), même nombre de lignes |
+| Détection | 2 970,94 s ; 2 061 099 lignes catalogue | 2 965,12 s ; 2 061 099 lignes catalogue | +5,82 s (~0,2 %), mais le total métier en sortie diffère légèrement |
+| Précalcul | 388,60 s ; 98 666 378 lignes | 461,29 s ; 98 666 378 lignes | −72,69 s (~15,8 %), même nombre de lignes |
+| Publication | 46,5 s | 12,4–28 s | Plus longue ; volume/fichiers publiés et contention réseau diffèrent |
+| Job d’agrégation entier | 4 763 s (~1 h 19 min) | — | Sous le timeout de 360 min |
+| Finalisation | 16 s ; manifeste à 12 267 fichiers Parquet | 22 s ; précédent manifeste à 11 135 fichiers | Les inventaires cumulatifs ne sont pas comparables directement |
+
+Durées des sous-étapes de détection, tirées des journaux (`47048512741` est la
+référence, `47073105780` le run complet, `47109046647` le contrôle sans
+analytics) :
+
+| Sous-étape | Référence | Run complet | Contrôle `detect` seul |
+|---|---:|---:|---:|
+| MOAS | 84,3 s | 29,9 s | 128,6 s |
+| `churn_spike` | 1 793,2 s | 1 818,3 s | 2 783,7 s |
+| `visibility_drop` | 879,3 s | 905,7 s | 1 148,1 s |
+| `bogon` | 146,2 s | 131,6 s | 236,8 s |
+| Enrichissement dataplane | 10,2 s | 31,4 s | 116,0 s |
+| Corrélation | 8,4 s | 9,3 s | 12,0 s |
+| Persistance | 43,2 s | 44,3 s | 59,9 s |
+
+Les deux premiers runs sont proches en durée globale de détection ; le contrôle
+isolé est nettement plus lent et ne démontre pas une régression du code à lui
+seul. Réseau externe (enrichissement), runner partagé, ordre/fragmentation des
+fichiers et conditions cloud ne sont pas contrôlés.
+
+Maximums mémoire mesurés par le moniteur du job d’agrégation :
+
+| Phase | RSS processus max | `memory.peak` cgroup | Espace disque libre observé | OOM |
+|---|---:|---:|---:|---:|
+| Téléchargement | 0,94 Gio | 11,15 Gio | 80,0–89,6 Gio | 0 |
+| Analytics | 2,45 Gio | 14,38 Gio | 74,3–80,0 Gio | 0 |
+| Détection | 9,17 Gio | 14,64 Gio | 61,6–78,9 Gio | 0 |
+| Précalcul | 1,50 Gio | 14,64 Gio (pic conservé du job) | 71,1–78,3 Gio | 0 |
+| Publication | 1,24 Gio | 14,64 Gio (pic conservé du job) | ~77,6 Gio | 0 |
+
+Le téléchargement contrôlé antérieur de `47064793856` était plus lent
+(`283,48 s`) pour `10 181 447 455` octets. Ce run est meilleur en débit, mais
+les tailles diffèrent de `160 898` octets et il n’y a pas de répétitions
+contrôlées sur le même état distant : cela ne suffit pas à conclure à un gain
+reproductible.
+
+### Vérification des résultats métier — écart à instruire
+
+La détection de référence `47048512741` a annoncé `2 051 794` événements et
+`1 922 473` incidents. Le run complet `47073105780` a annoncé `2 051 794`
+événements et `1 922 471` incidents. Le contrôle `47109046647`, effectué sur
+les partitions curées publiées par le run complet, sans analytics ni
+publication, a annoncé `2 051 793` événements et `1 922 471` incidents. Il y a
+donc deux incidents de moins que la référence, et le contrôle seul a une unité
+d’événement de moins que le run complet.
+
+Le contrôle retrouve le même nombre d’incidents que le run complet, mais un
+événement de moins. Il ne compare pas les enregistrements à la référence
+antérieure : les artefacts GitHub conservés contiennent les journaux, pas les
+Parquet d’événements/incidents, et
+le jeton Hugging Face local ne donne pas accès au dépôt dataset. Les valeurs
+exactes (`event_id`, `incident_id`, scores, confiances, preuves, dates,
+collecteurs et ordre) restent donc **non vérifiées**. Ne pas présenter le run
+comme preuve de parité métier tant qu’une comparaison des Parquet historiques
+n’a pas été possible. Aucune optimisation ne doit modifier ces résultats ;
+seuls les processus/mesures de performance sont visés.
+
+Le contrôle `47109046647` a duré `4 485,52 s` en détection contre `2 970,94 s`
+au run complet, avec `memory.peak=16 048 537 600` octets (~14,95 Gio), zéro
+OOM et un téléchargement de `10 359 047 710` octets en `81,589 s` (ce chiffre
+inclut des octets de cache/métadonnées et n’est pas directement comparable au
+volume curé). Ce contrôle est une seule répétition ; l’écart de durée ne permet
+pas d’isoler la charge runner, l’ordre des fichiers ou une variation du calcul.
+
+**À faire avant de conclure sur l’équivalence :** obtenir les Parquet de
+référence ou un artefact de comparaison, puis comparer par ensembles triés les
+`event_id` et `incident_id` et, pour chaque identifiant, tous les champs métier.
+Si la comparaison exacte n’est pas disponible, conserver explicitement cette
+limite ; ne pas réécrire ni « corriger » les résultats en se basant sur les
+comptages seuls. La fusion de la PR [#75](https://github.com/OrientAbbey/abrip/pull/75)
+reste également à effectuer.
