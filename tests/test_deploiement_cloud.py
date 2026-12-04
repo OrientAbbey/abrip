@@ -182,7 +182,7 @@ def test_reference_curation_est_opt_in_temporaire_et_sans_publication():
         for step in collecteur["steps"]
         if step.get("name") == "Pré-vérifier le disque avant curation et comparaison"
     )
-    assert "required_bytes = 2 * reference_bytes + 18 * 1024**3" in preflight["run"]
+    assert "required_bytes = 3 * reference_bytes + 6 * 1024**3" in preflight["run"]
     assert "bool(raw_bytes) != bool(reference_bytes)" in preflight["run"]
     assert collecteur["steps"].index(telechargement) < collecteur["steps"].index(preflight)
     assert collecteur["steps"].index(preflight) < collecteur["steps"].index(comparaison)
@@ -405,8 +405,119 @@ def test_publication_sans_manifeste(module, tmp_path, monkeypatch):
         prive=True,
         manifest=False,
     )
-    assert appels == [{"prive": True}]
+    assert appels == [{"prive": True, "replacement_prefixes": []}]
     assert not (tmp_path / "manifest.json").exists()
+
+
+def test_publication_curation_cible_exactement_les_partitions_du_collecteur(module, tmp_path, monkeypatch):
+    appels = []
+    monkeypatch.setattr(module, "publier", lambda *a, **k: appels.append(k))
+
+    module.etape_publish(
+        data_dir=tmp_path,
+        jour="2026-11-20",
+        collecteurs=["--collectors", "rrc19,rrc00"],
+        repo_id="compte/abrip-data",
+        token="jeton",
+        prive=True,
+        manifest=False,
+        replace_curated_partitions=True,
+    )
+
+    assert appels == [
+        {
+            "prive": True,
+            "replacement_prefixes": [
+                "curated/bgp_elements/date=2026-11-20/collector=rrc19/",
+                "curated/rib_snapshots/date=2026-11-20/collector=rrc19/",
+                "curated/bgp_elements/date=2026-11-20/collector=rrc00/",
+                "curated/rib_snapshots/date=2026-11-20/collector=rrc00/",
+            ],
+        }
+    ]
+
+
+def test_publication_remplace_les_parquet_obsoletes_dans_un_seul_commit(
+    module, tmp_path, monkeypatch
+):
+    calls = {}
+    root = tmp_path / "data"
+    target = root / "curated" / "bgp_elements" / "date=2026-11-20" / "collector=rrc19"
+    target.mkdir(parents=True)
+    current_file = target / "part-00000.parquet"
+    current_file.write_bytes(b"new partition")
+    prefix = "curated/bgp_elements/date=2026-11-20/collector=rrc19/"
+
+    class Operation:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class AddOperation(Operation):
+        pass
+
+    class DeleteOperation(Operation):
+        pass
+
+    class FakeApi:
+        def __init__(self, token):
+            assert token == "secret-test-token"
+
+        def create_repo(self, **kwargs):
+            calls["create_repo"] = kwargs
+
+        def repo_info(self, **kwargs):
+            return types.SimpleNamespace(sha="pinned-parent")
+
+        def list_repo_tree(self, **kwargs):
+            calls["list_repo_tree"] = kwargs
+            return [
+                types.SimpleNamespace(path=prefix + "obsolete-fragment.parquet"),
+                types.SimpleNamespace(path=prefix + "part-00000.parquet"),
+                types.SimpleNamespace(
+                    path="curated/bgp_elements/date=2026-11-20/collector=rrc190/untouched.parquet"
+                ),
+                types.SimpleNamespace(path=prefix + "metadata.json"),
+            ]
+
+        def create_commit(self, **kwargs):
+            calls["create_commit"] = kwargs
+
+        def upload_folder(self, **kwargs):
+            pytest.fail("la curation ciblée doit publier par commit atomique")
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = FakeApi  # type: ignore[attr-defined]
+    hub.CommitOperationAdd = AddOperation  # type: ignore[attr-defined]
+    hub.CommitOperationDelete = DeleteOperation  # type: ignore[attr-defined]
+    errors = types.ModuleType("huggingface_hub.errors")
+    errors.EntryNotFoundError = type("EntryNotFoundError", (Exception,), {})  # type: ignore[attr-defined]
+    errors.HfHubHTTPError = type("HfHubHTTPError", (Exception,), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors)
+
+    module.publier(
+        root,
+        "compte/abrip-data",
+        "secret-test-token",
+        prive=True,
+        replacement_prefixes=(prefix,),
+    )
+
+    assert calls["list_repo_tree"]["revision"] == "pinned-parent"
+    commit = calls["create_commit"]
+    assert commit["parent_commit"] == "pinned-parent"
+    operations = commit["operations"]
+    assert [
+        (type(operation), operation.path_in_repo) for operation in operations
+    ] == [
+        (DeleteOperation, prefix + "obsolete-fragment.parquet"),
+        (AddOperation, prefix + "part-00000.parquet"),
+    ]
+
+
+def test_publication_refuse_un_prefix_de_suppression_hors_partition(module):
+    with pytest.raises(ValueError, match="préfixe"):
+        module._validate_replacement_prefix("curated/../manifest.json")
 
 
 def test_detection_telecharge_seulement_le_cache_stable_pairs(module, tmp_path, monkeypatch):

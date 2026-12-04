@@ -359,9 +359,14 @@ jobs:
       - name: "3/3 Publier les partitions du collecteur"
         if: ${{ contains(env.STAGES, 'publish') }}
         run: |
+          PUBLISH_ARGS=()
+          case ",$STAGES," in
+            *,curate,*) PUBLISH_ARGS+=(--replace-curated-partitions) ;;
+          esac
           uv run --with huggingface_hub python scripts/deploy/run_pipeline.py \
             --from "$JOUR" --to "$JOUR" --hf-repo "$HF_DATASET_REPO" \
-            --stage publish --collectors "$COLLECTEUR" --no-manifest
+            --stage publish --collectors "$COLLECTEUR" --no-manifest \
+            "${PUBLISH_ARGS[@]}"
 
   aggreger:
     needs: [dates, curer_collecteur]
