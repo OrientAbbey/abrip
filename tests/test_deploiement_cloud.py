@@ -219,15 +219,18 @@ def test_reference_detection_est_opt_in_et_sans_publication():
     amorcage = next(
         step for step in etapes if step.get("name") == "0/4c Amorcer les événements de référence"
     )
+    nettoyage = next(
+        step for step in etapes if step.get("name") == "2/4c Libérer la curation avant comparaison"
+    )
     comparaison = next(
         step
         for step in etapes
-        if step.get("name") == "2/4c Comparer exactement les sorties de détection"
+        if step.get("name") == "2/4d Comparer exactement les sorties de détection"
     )
     rapport = next(
         step
         for step in etapes
-        if step.get("name") == "2/4d Conserver le rapport de comparaison détection"
+        if step.get("name") == "2/4e Conserver le rapport de comparaison détection"
     )
 
     assert comparaison_saisie["type"] == "boolean" and comparaison_saisie["default"] is False
@@ -246,6 +249,7 @@ def test_reference_detection_est_opt_in_et_sans_publication():
     assert "comparer_detection_reference.py" in comparaison["run"]
     assert comparaison["timeout-minutes"] == 45
     assert "--stage publish" not in comparaison["run"]
+    assert 'rm -rf "$ABRIP_DATA_DIR/curated"' in nettoyage["run"]
     assert rapport["uses"] == "actions/upload-artifact@v4"
     assert "detection-comparison-" in rapport["with"]["name"]
     assert rapport["with"]["retention-days"] == 7
@@ -254,8 +258,9 @@ def test_reference_detection_est_opt_in_et_sans_publication():
         "0/4c Amorcer les événements de référence"
     )
     assert noms.index("0/4c Amorcer les événements de référence") < noms.index("2/4 Détection")
-    assert noms.index("2/4 Détection") < noms.index(
-        "2/4c Comparer exactement les sorties de détection"
+    assert noms.index("2/4 Détection") < noms.index("2/4c Libérer la curation avant comparaison")
+    assert noms.index("2/4c Libérer la curation avant comparaison") < noms.index(
+        "2/4d Comparer exactement les sorties de détection"
     )
 
 

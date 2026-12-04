@@ -552,7 +552,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: "2/4c Comparer exactement les sorties de détection"
+      - name: "2/4c Libérer la curation avant comparaison"
+        if: ${{ inputs.compare_detection_reference && contains(env.STAGES, 'detect') }}
+        run: |
+          rm -rf "$ABRIP_DATA_DIR/curated" "$ABRIP_DATA_DIR/raw" "$ABRIP_DATA_DIR/reference"
+          df -h /
+
+      - name: "2/4d Comparer exactement les sorties de détection"
         if: ${{ inputs.compare_detection_reference && contains(env.STAGES, 'detect') }}
         timeout-minutes: 45
         env:
@@ -569,7 +575,7 @@ jobs:
             --temp-directory "$RUNNER_TEMP/detection-compare-temp" \
             --report "$REPORT"
 
-      - name: "2/4d Conserver le rapport de comparaison détection"
+      - name: "2/4e Conserver le rapport de comparaison détection"
         if: ${{ always() && inputs.compare_detection_reference }}
         uses: actions/upload-artifact@v4
         with:
