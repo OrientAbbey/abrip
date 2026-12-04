@@ -1,0 +1,180 @@
+# Plan — équivalence de détection et O1 (base partagée)
+
+Ce document est la **check-list de suivi** du chantier qui enchaîne la fermeture de
+l'écart métier de détection et l'optimisation O1. Il complète
+`docs/suivi-lot25-optimisations.md` (lot 25) sans le remplacer : les cases du lot 25
+restent la référence pour les optimisations déjà livrées.
+
+- **Décision de départ (2026-12-04) :** ne pas écrire O1 avant d'avoir une
+  comparaison exacte des sorties de détection. La référence événement-par-événement
+  est le prérequis explicite d'O1 dans `docs/suivi-lot25-optimisations.md` § Phase 2.
+- **Périmètre validé :** `rrc19`, journée `2026-11-20`, curation exacte confirmée
+  (59 650 291 lignes `bgp_elements`, 35 291 997 lignes `rib_snapshots`, révision HF
+  `c70ff09a1362f37baead0b74ab75e85998fc1d7b`). Aucune conclusion pour les autres
+  collecteurs.
+- **Non-objectifs :** relancer un run cloud 5 collecteurs toutes phases, activer
+  `subhour_withdrawal`, modifier les budgets Polars (`POLARS_OOC_MEMORY_BUDGET_MB=1024`,
+  `POLARS_MAX_THREADS=4`).
+
+## État de départ (2026-12-04)
+
+| Élément | Valeur |
+|---|---|
+| Branche / commit `main` | `46beb68` |
+| Curation `rrc19` | exacte vs révision `c70ff09a`, 0 ligne exclusive |
+| Détection référence `47048512741` | `2 051 794` événements / `1 922 473` incidents |
+| Run complet `47073105780` | `2 051 794` événements / `1 922 471` incidents |
+| Contrôle `detect` seul `47109046647` | `2 051 793` événements / `1 922 471` incidents |
+| Publication des sorties de détection | **seul `47073105780` a publié** ; `47048512741` et `47109046647` ont sauté l'étape « 4/4 Publication Hugging Face » |
+| Comparaison exacte événements/incidents | **non faite** ; les Parquet de la référence n'ont jamais été publiés dans HF |
+
+Écart à instruire : deux incidents de moins entre la référence et le run complet, et
+un événement de moins entre le run complet et le contrôle `detect` seul. La curation
+étant désormais identique, l'écart ne peut plus être attribué aux fragments HF
+résiduels : il faut isoler le code, le périmètre de collecteurs ou la révision de
+référence.
+
+**Hypothèse de travail (2026-12-04) :** `47048512741` a détecté sur les données
+curées téléchargées avant la re-curation de `47073105780`, donc potentiellement sur
+l'état pré-correctif. L'écart de deux incidents pourrait être un effet de la donnée,
+pas du code. Pour le prouver, comparer d'abord le code actuel au run publié
+`47073105780` sur la curation exacte, puis, si nécessaire, rejouer le code actuel sur
+l'instantané HF utilisé par `47048512741` et vérifier les comptages.
+
+Chronologie utile des runs (UTC) :
+
+| Run | Début | Fin | Publication |
+|---|---|---|---|
+| `47048512741` référence détection | 2026-12-03 06:14 | 2026-12-03 07:25 | non |
+| `47073105780` run complet | 2026-12-03 09:08 | 2026-12-03 12:30 | oui |
+| `47109046647` détection seule | 2026-12-03 12:47 | 2026-12-03 14:04 | non |
+| `47341651624` publication `rrc19` | 2026-12-04 13:13 | 2026-12-04 13:36 | oui (curé seul) |
+| `47345631245` comparaison curation | 2026-12-04 13:37 | 2026-12-04 14:20 | non |
+
+## Étape 0 — Inventaire de la révision de référence
+
+Objectif : savoir ce que contient réellement `c70ff09a` et identifier la révision qui
+porte les sorties de détection de référence (et non une révision déjà post-optimisation).
+
+- [x] Récupérer `HF_DATASET_REPO` depuis les variables du dépôt GitHub :
+      `AbbeyOrient/abrip-data`.
+- [x] Vérifier l'accès HF disponible (local ou CI) sans afficher le jeton : le jeton
+      local est présent mais renvoie `RepositoryNotFoundError` sur le dataset privé ;
+      l'inventaire doit tourner en CI.
+- [x] Vérifier quelles exécutions ont publié leurs sorties : `47048512741` et
+      `47109046647` ont sauté l'étape « 4/4 Publication Hugging Face » ; seul
+      `47073105780` a publié les événements/incidents du 2026-11-20.
+- [x] Créer l'outil d'inventaire en lecture seule :
+      `scripts/deploy/inventorier_reference_detection.py` et le workflow manuel
+      `.github/workflows/inventaire-reference.yml`.
+- [ ] Lister l'historique des commits HF et leurs horodatages pour rattacher chaque
+      révision à un run GitHub (workflow d'inventaire à lancer).
+- [ ] Pour `c70ff09a` et la révision publiée par `47073105780` : lister
+      `analytics/events/date=2026-11-20/**` et
+      `analytics/incidents/date=2026-11-20/**` (présence, nombre de fichiers, octets).
+- [ ] Identifier la révision HF utilisée comme entrée par `47048512741` (instantané
+      autour du 2026-12-03 06:14 UTC), pour un éventuel rejeu sur données pré-correctif.
+- [ ] Consigner le résultat dans le journal ci-dessous et décider de la révision de
+      comparaison.
+
+**Décision (mise à jour) :** les sorties de `47048512741` n'ont jamais été publiées.
+La comparaison exacte directe contre la référence est donc impossible. Deux preuves
+sont accessibles :
+1. comparer le code actuel au run publié `47073105780` sur la curation exacte, pour
+   établir la reproductibilité sur données propres ;
+2. rejouer le code actuel sur l'instantané HF de `47048512741` et vérifier que les
+   comptages retrouvent `2 051 794` / `1 922 473`, ce qui attribuerait l'écart à la
+   donnée pré-correctif plutôt qu'au code.
+
+Ne pas prétendre à l'équivalence complète tant que l'une de ces preuves manque.
+
+## Étape 1 — Comparateur exact événements/incidents
+
+Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.py`
+(sans recopier les données, avec un rapport JSON).
+
+- [ ] Créer `scripts/deploy/comparer_detection_reference.py` (ou étendre le comparateur
+      existant) avec les options `--baseline-root`, `--candidate-root`, `--date`,
+      `--report`.
+- [ ] Comparer `analytics/events` et `analytics/incidents` :
+      - ensembles d'`event_id` / `incident_id` ;
+      - tous les champs métier (score, confiance, preuves, dates, collecteurs, type) ;
+      - comptages et lignes exclusives de chaque côté ;
+      - empreinte stable des lignes triées, pour un verdict reproductible.
+- [ ] Ne jamais charger les deux jeux complets en mémoire : lecture par lots et
+      agrégation de hachages/ensembles bornés.
+- [ ] Ajouter les tests unitaires correspondants (identique, ligne en trop, champ
+      modifié, partition absente).
+- [ ] Vérifier le formatage, le lint et les types (`ruff`, `mypy`).
+
+## Étape 2 — Exécution CI et verdict
+
+- [ ] Ajouter un mode de comparaison à `.github/workflows/pipeline.yml` (même logique
+      que `compare_curation_reference`, sans publication) ou un workflow manuel dédié.
+- [ ] Télécharger la référence analytics/détection de la révision retenue.
+- [ ] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
+- [ ] Produire et conserver le rapport de comparaison en artefact.
+- [ ] Verdict :
+      - **identique** → cocher la case métier du § 6.3 du suivi lot 25 et figer la
+        référence comme test de non-régression ;
+      - **différent** → diagnostiquer avant toute optimisation (code, collecteurs,
+        révision, ordre de persistance) et documenter.
+
+## Étape 3 — O1 : base de détection partagée
+
+À ne démarrer qu'après un verdict d'équivalence exploitable.
+
+- [ ] Cartographier les agrégations, filtres, champs et tris de `MoasDetector`,
+      `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et
+      `ChurnSpikeDetector`.
+- [ ] Confirmer les détecteurs hors périmètre (visibilité/RIB, valley-free, churn horaire).
+- [ ] Définir le schéma minimal partagé à partir des usages réels.
+- [ ] Construire la base une seule fois, en conservant le pushdown lazy le plus longtemps
+      possible.
+- [ ] Faire consommer la base aux seuls détecteurs strictement équivalents.
+- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif.
+- [ ] Ajouter `tests/test_detection_base_partagee.py` et la comparaison
+      événement-par-événement.
+- [ ] Benchmark synthétique reproductible et mesure dans le run cloud.
+
+## Critères d'acceptation et d'abandon
+
+- **Équivalence :** ensembles d'`event_id`/`incident_id` et champs métier identiques ;
+  aucun écart toléré sans explication documentée.
+- **O1 :** au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de
+  plus de 20 %.
+- **Abandon :** si l'équivalence exacte ne tient pas ou si la matérialisation dépasse le
+  budget mémoire, ne pas retenir O1 et conserver le chemin de référence. Ne pas
+  augmenter `POLARS_OOC_MEMORY_BUDGET_MB` ni `POLARS_MAX_THREADS` pour faire tenir
+  l'optimisation.
+
+## Risques
+
+- Les sorties de référence n'ont peut-être jamais été publiées dans HF : la comparaison
+  exacte serait alors impossible sans rejouer l'ancien code.
+- La révision `c70ff09a` est la tête HF au moment de la comparaison de curation, pas une
+  référence historique figée : elle peut déjà contenir des sorties post-optimisation.
+- Les événements/incidents sont persistés avec fusion d'historique par `event_id` : il
+  faut comparer la partition du jour, pas le fichier cumulatif complet.
+- Un run `analytics,detect` complet reste long (environ 1 h 20 pour l'agrégation) et
+  peut dépasser les timeouts si le périmètre est élargi.
+
+## Fichiers concernés
+
+- `scripts/deploy/inventorier_reference_detection.py` (inventaire, livré)
+- `.github/workflows/inventaire-reference.yml` (workflow manuel, livré)
+- `tests/test_inventorier_reference_detection.py` (tests de l'inventaire, livrés)
+- `scripts/deploy/comparer_detection_reference.py` (nouveau)
+- `scripts/deploy/telecharger_reference_curation.py` (réutilisé ou étendu)
+- `.github/workflows/pipeline.yml` (mode de comparaison)
+- `tests/test_comparer_detection_reference.py` (nouveau)
+- `docs/suivi-lot25-optimisations.md` (verdict et case métier)
+- `docs/analyse-optimisation-pipeline.md` (mesures et limites)
+
+## Journal de suivi
+
+| Date | Étape | Résultat | Suite |
+|---|---|---|---|
+| 2026-12-04 | Plan rédigé | Décision : référence exacte avant O1 | Inventaire de la révision |
+| 2026-12-04 | Analyse des runs | `47048512741` et `47109046647` n'ont pas publié ; seul `47073105780` a publié la détection | Lancer l'inventaire CI pour localiser les révisions |
+| 2026-12-04 | Outil d'inventaire | Script + workflow + 3 tests, lint et tests verts | Dispatch du workflow sur `2026-11-20` |
