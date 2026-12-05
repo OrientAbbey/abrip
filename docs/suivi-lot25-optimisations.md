@@ -175,22 +175,22 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 2.1 Audit des détecteurs et contrat de données
 
-- [ ] Cartographier les agrégations, filtres, champs, tris et preuves utilisés par `MoasDetector`, `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et `ChurnSpikeDetector`.
-- [ ] Confirmer les détecteurs hors périmètre de la base commune : visibilité/RIB, valley-free/chemins et toute logique nécessitant une granularité différente.
-- [ ] Définir le schéma minimal partagé à partir des usages réels ; ne pas figer la proposition `(prefix, origin_asn, peers, collectors, first_seen, last_seen, announcements, paths)` avant cet audit.
-- [ ] Établir une référence événement-par-événement avec la version actuelle avant de modifier le chemin de production.
+- [x] Cartographier les agrégations, filtres, champs, tris et preuves utilisés par `MoasDetector`, `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et `ChurnSpikeDetector`.
+- [x] Confirmer les détecteurs hors périmètre de la base commune : visibilité/RIB, valley-free/chemins et toute logique nécessitant une granularité différente.
+- [x] Définir le schéma minimal partagé à partir des usages réels ; ne pas figer la proposition `(prefix, origin_asn, peers, collectors, first_seen, last_seen, announcements, paths)` avant cet audit.
+- [x] Établir une référence événement-par-événement avec la version actuelle avant de modifier le chemin de production.
 
 ### 2.2 Implémentation
 
-- [ ] Construire la base partagée une seule fois dans le contexte de détection, en conservant le pushdown lazy aussi longtemps que possible.
-- [ ] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes.
-- [ ] Garder séparées les agrégations spécialisées, notamment le churn horaire.
-- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif de cinq collecteurs.
-- [ ] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir.
+- [x] Construire la base partagée une seule fois dans le contexte de détection, en conservant le pushdown lazy aussi longtemps que possible.
+- [x] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes.
+- [x] Garder séparées les agrégations spécialisées, notamment le churn horaire.
+- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif de cinq collecteurs : mesure synthétique faite (pic RSS inchangé), run cloud à faire.
+- [x] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir. (Synthétique : aucun surcoût mémoire, pas besoin de construction par collecteur.)
 
 ### 2.3 Équivalence et performance
 
-- [ ] Ajouter `tests/test_detection_base_partagee.py` avec MOAS, sous-préfixe, RPKI invalide, bogon et churn.
+- [x] Ajouter `tests/test_detection_base_partagee.py` avec MOAS, sous-préfixe, RPKI invalide, bogon et churn.
 - [ ] Comparer anciens/nouveaux événements : ensemble, `event_id`, score, preuves, ordre de persistance et cas limites.
 - [ ] Ajouter un benchmark synthétique reproductible et mesurer la détection réelle dans le run cloud.
 - [ ] Cible indicative : au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de plus de 20 %.

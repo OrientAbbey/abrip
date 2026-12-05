@@ -44,6 +44,32 @@ class DetectionContext:
     anycast_prefixes: frozenset[str] = field(default_factory=frozenset)
     config: dict[str, Any] = field(default_factory=dict)
     run_id: str = ""
+    # O1 — agrégation d'annonces partagée, construite une seule fois à la demande.
+    _announcement_base: pl.DataFrame | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def announcement_base(self) -> pl.DataFrame:
+        """Agrégation commune des annonces par ``(préfixe, origine)``, faite une fois.
+
+        ``moas``, ``subprefix``, ``rpki_invalid`` et ``bogon`` décrivent les mêmes
+        annonces avec les mêmes compteurs ; chaque détecteur applique ensuite ses
+        propres filtres (origine nulle, seuil de pairs) sans relire les éléments.
+        """
+        if self._announcement_base is None:
+            self._announcement_base = (
+                self.elements.filter(pl.col("elem_type") == "A")
+                .group_by(["prefix", "origin_asn"])
+                .agg(
+                    peers=pl.col("peer_asn").n_unique(),
+                    collectors=pl.col("collector").unique(),
+                    first_seen=pl.col("ts").min(),
+                    last_seen=pl.col("ts").max(),
+                    announcements=pl.len(),
+                )
+                .collect(engine="streaming")
+            )
+        return self._announcement_base
 
     def country_of(self, asns: list[int]) -> str | None:
         for asn in asns:

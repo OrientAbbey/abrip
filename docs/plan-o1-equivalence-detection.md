@@ -183,28 +183,61 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
       ou passerait à tort si la détection produisait zéro incident.
 - [x] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
 - [x] Produire et conserver le rapport de comparaison en artefact.
-- [ ] Verdict définitif après correction du cadrage incidents et du départage MOAS :
-      - **identique** → cocher la case métier du § 6.3 du suivi lot 25 et figer la
-        référence comme test de non-régression ;
-      - **différent** → diagnostiquer avant toute optimisation (code, collecteurs,
-        révision, ordre de persistance) et documenter.
+- [x] Verdict définitif après correction du cadrage incidents et du départage MOAS :
+      **différent**, entièrement expliqué (run `47550711464`) :
+      - `522` paires d'événements ne diffèrent que par `dataplane_verdict` (source
+        externe vivante, non reproductible) ;
+      - `2` incidents divergent sur `1 922 471` : à égalité d'annonces, le départage
+        déterministe `(annonces, pairs, origine)` écarte le candidat le moins attesté
+        par `min_peers`, alors que la référence retenait l'autre origine. Écart assumé.
+      La référence est figée comme test de non-régression avec ces deux écarts connus.
 
 ## Étape 3 — O1 : base de détection partagée
 
 À ne démarrer qu'après un verdict d'équivalence exploitable.
 
-- [ ] Cartographier les agrégations, filtres, champs et tris de `MoasDetector`,
+- [x] Cartographier les agrégations, filtres, champs et tris de `MoasDetector`,
       `SubprefixDetector`, `RpkiInvalidDetector`, `BogonDetector` et
       `ChurnSpikeDetector`.
-- [ ] Confirmer les détecteurs hors périmètre (visibilité/RIB, valley-free, churn horaire).
-- [ ] Définir le schéma minimal partagé à partir des usages réels.
-- [ ] Construire la base une seule fois, en conservant le pushdown lazy le plus longtemps
-      possible.
-- [ ] Faire consommer la base aux seuls détecteurs strictement équivalents.
-- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif.
-- [ ] Ajouter `tests/test_detection_base_partagee.py` et la comparaison
-      événement-par-événement.
-- [ ] Benchmark synthétique reproductible et mesure dans le run cloud.
+
+      | Détecteur | Filtre d'entrée | Clé d'agrégation | Colonnes agrégées | Usage |
+      |---|---|---|---|---|
+      | `moas` | `elem_type=A`, origine non nulle | `(prefix, origin_asn)` | pairs, collecteurs, premier/dernier, annonces, chemins `unique().head(5)` | compte multi-origines par préfixe, départage, filtres de légitimité |
+      | `subprefix` | `A`, origine non nulle | `(prefix, origin_asn)` | pairs, collecteurs, premier/dernier, annonces (**inutilisées**) | ROA couvrant, score sur pairs |
+      | `rpki_invalid` | `A`, origine non nulle | `(prefix, origin_asn)` | pairs, collecteurs, premier/dernier | filtre `pairs >= min_peers`, validation ROA |
+      | `bogon` | `A` (origine **possiblement nulle**) | `(prefix, origin_asn)` | pairs, premier/dernier ; collecteurs seulement pour les candidats | préfixe non routable ou AS réservé |
+      | `churn_spike` | `elem_type != R` | `(prefix, heure, collecteur)` | comptes additifs, pairs, mode d'origine | score z robuste par fenêtre |
+      | `valley_free` | `A`, chemin ≥ 3 | `(prefix, chemin)` | pairs, collecteurs, premier/dernier, annonces | relations AS, hors base |
+      | `visibility_drop` | RIB | par collecteur/préfixe | ratios RIB | hors base |
+      | `subhour_withdrawal` | retraits courts | fenêtre 15 min | pairs, ratio | hors base |
+
+- [x] Confirmer les détecteurs hors périmètre (visibilité/RIB, valley-free, churn horaire).
+      Seuls `moas`, `subprefix`, `rpki_invalid` et `bogon` partagent la même
+      agrégation d'annonces. `churn_spike` garde son agrégation horaire par
+      collecteur, `valley_free` sa clé par chemin, `visibility_drop` la RIB et
+      `subhour_withdrawal` ses fenêtres de retrait.
+- [x] Définir le schéma minimal partagé à partir des usages réels :
+      `prefix`, `origin_asn` (nul autorisé pour bogon), `peers`, `collectors`,
+      `first_seen`, `last_seen`, `announcements` (moas) et `paths` (moas, échantillon
+      borné). Chaque consommateur filtre ensuite (`origin_asn` non nul, `peers >= seuil`)
+      sans refaire l'agrégation.
+- [x] Construire la base une seule fois, en conservant le pushdown lazy le plus longtemps
+      possible : `DetectionContext.announcement_base()` agrège `elements` en streaming
+      au premier accès, puis sert la même trame en mémoire.
+- [x] Faire consommer la base aux seuls détecteurs strictement équivalents :
+      `moas`, `subprefix`, `rpki_invalid`, `bogon`. MOAS n'agrège plus que son
+      échantillon de chemins, limité aux préfixes multi-origines ; bogon récupère les
+      collecteurs de la base au lieu d'une seconde passe. `churn_spike` garde son
+      agrégation horaire séparée.
+- [x] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif
+      (synthétique : pic RSS 367 → 365 Mo, aucun surcoût ; run cloud à faire).
+- [x] Ajouter `tests/test_detection_base_partagee.py` et la comparaison
+      événement-par-événement (7 tests : agrégats identiques, cache unique, bogon,
+      MOAS, sous-préfixe, RPKI invalide, churn hors base).
+- [ ] Benchmark synthétique reproductible et mesure dans le run cloud :
+      `scripts/bench/benchmark_detection_base.py` donne un gain médian de `2,4` à `3,1`
+      sur l'agrégation d'annonces selon la taille ; la mesure de détection réelle
+      reste à faire dans un run cloud.
 
 ## Critères d'acceptation et d'abandon
 
@@ -282,3 +315,4 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
 | 2026-12-05 | Échantillon de chemins rétabli | Le tri `unique().sort()` changeait l'échantillon de chemins, donc le verdict anycast : retour à l'échantillon de référence. Journal ciblé `ABRIP_MOAS_DEBUG_PREFIXES` (inactif par défaut) traçant origines, pairs et raison d'écartement. | Relancer la comparaison avec diagnostic |
 | 2026-12-05 | Verdict `47550711464` | Toujours `different` avec les mêmes 2 écarts : événements `522` paires (`dataplane_verdict` seul), incidents `2` paires. Diagnostic MOAS : `211.25.164.0/24` et `211.25.165.0/24` ont AS9930 (6 annonces, 1 pair) et AS65295 (6 annonces, 2 pairs). Le départage déterministe retient AS65295 comme habituelle, donc AS9930 (1 pair) est écartée par `min_peers` ; la référence retenait AS9930, donc AS65295 (2 pairs) passait. L'échantillon de chemins n'était pas la cause. | Trancher le départage |
 | 2026-12-05 | Décision départage MOAS | Départage `(annonces, pairs, origine)` conservé : déterministe, et il écarte le candidat le moins attesté, ce qui correspond à l'intention de `min_peers`. Les `2` incidents divergents (sur `1 922 471`) sont documentés comme écart assumé ; les `522` paires d'événements ne diffèrent que par `dataplane_verdict`, non reproductible par nature. | Figer la référence comme test de non-régression avec ces écarts connus |
+| 2026-12-05 | O1 : base partagée | `DetectionContext.announcement_base()` agrège une fois par `(préfixe, origine)` ; `moas`, `subprefix`, `rpki_invalid` et `bogon` la consomment, MOAS ne gardant que ses chemins sur les préfixes multi-origines. 7 tests d'équivalence ajoutés, benchmark synthétique `scripts/bench/benchmark_detection_base.py` : gain `2,4`–`3,1` sur l'agrégation, pic RSS inchangé (367 → 365 Mo). | Valider en CI (équivalence + durée réelle) |
