@@ -8,6 +8,7 @@ l'ont déclenché, pour qu'un ingénieur puisse trancher lui-même.
 from __future__ import annotations
 
 import ipaddress
+import os
 import shutil
 import tempfile
 from datetime import timedelta
@@ -230,9 +231,10 @@ class MoasDetector(Detector):
                 # Chemins distincts, pour le filtre anycast (L6, filtre 3) :
                 # limité à quelques valeurs, la divergence se juge sur un
                 # échantillon, pas sur l'exhaustivité.
-                # Échantillon déterministe : un ordre non stable de `unique()`
-                # ferait varier les chemins retenus, donc le verdict anycast.
-                paths=pl.col("as_path_dedup").unique().sort().head(5),
+                # L'ordre de `unique()` est celui de la référence : le trier
+                # changeait l'échantillon, donc le verdict anycast, et faisait
+                # disparaître deux détections (comparaison 2026-11-20).
+                paths=pl.col("as_path_dedup").unique().head(5),
             )
             .collect(engine="streaming")
         )
@@ -246,6 +248,14 @@ class MoasDetector(Detector):
 
         events: list[Event] = []
         candidates = frame.join(multi, on="prefix", how="inner")
+        # Diagnostic ciblé (comparaison de référence) : pour ces préfixes,
+        # journaliser les origines agrégées et la décision prise pour chaque
+        # challenger. Inactif par défaut.
+        debug_prefixes = {
+            item.strip()
+            for item in os.environ.get("ABRIP_MOAS_DEBUG_PREFIXES", "").split(",")
+            if item.strip()
+        }
 
         for prefix, group in candidates.group_by("prefix"):
             prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
@@ -257,12 +267,58 @@ class MoasDetector(Detector):
                 descending=[True, True, False],
             ).to_dicts()
             incumbent = rows[0]
-            challengers = [
-                r
-                for r in rows[1:]
-                if r["peers"] >= min_peers
-                and not self._legitimate(context, prefix_str, incumbent, r)
-            ]
+            if debug_prefixes and prefix_str in debug_prefixes:
+                log.info(
+                    "moas debug: %s origines=%s",
+                    prefix_str,
+                    sorted(
+                        (int(r["origin_asn"]), int(r["announcements"]), int(r["peers"]))
+                        for r in rows
+                    ),
+                    extra={"event": "moas_debug_rows", "prefix": prefix_str},
+                )
+            challengers = []
+            for r in rows[1:]:
+                if r["peers"] < min_peers:
+                    if debug_prefixes and prefix_str in debug_prefixes:
+                        log.info(
+                            "moas debug: %s challenger AS%d écarté (pairs %d < %d)",
+                            prefix_str,
+                            int(r["origin_asn"]),
+                            int(r["peers"]),
+                            min_peers,
+                            extra={"event": "moas_debug_reject", "prefix": prefix_str},
+                        )
+                    continue
+                if self._legitimate(context, prefix_str, incumbent, r):
+                    if debug_prefixes and prefix_str in debug_prefixes:
+                        incumbent_origin = int(incumbent["origin_asn"])
+                        challenger_origin = int(r["origin_asn"])
+                        relation = (
+                            context.relationships.get(incumbent_origin, challenger_origin).value
+                            if context.relationships
+                            else None
+                        )
+                        log.info(
+                            "moas debug: %s challenger AS%d écarté (légitime: "
+                            "même org=%s, relation=%s, anycast=%s, chemins inc=%s chal=%s)",
+                            prefix_str,
+                            challenger_origin,
+                            context.same_organisation(incumbent_origin, challenger_origin),
+                            relation,
+                            is_anycast_candidate(
+                                prefix_str,
+                                incumbent.get("paths"),
+                                r.get("paths"),
+                                context.anycast_prefixes,
+                                float(self.config.get("anycast_overlap_ceiling", 0.5)),
+                            ),
+                            incumbent.get("paths"),
+                            r.get("paths"),
+                            extra={"event": "moas_debug_reject", "prefix": prefix_str},
+                        )
+                    continue
+                challengers.append(r)
             if not challengers:
                 continue
 

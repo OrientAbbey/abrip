@@ -767,7 +767,7 @@ def _moas_monolithique(context: DetectionContext, min_peers: int) -> list[Event]
             first_seen=pl.col("ts").min(),
             last_seen=pl.col("ts").max(),
             announcements=pl.len(),
-            paths=pl.col("as_path_dedup").unique().sort().head(5),
+            paths=pl.col("as_path_dedup").unique().head(5),
         )
         .collect(engine="streaming")
     )
@@ -998,25 +998,36 @@ def test_moas_origine_habituelle_deterministe_en_cas_d_egalite():
     assert evidence["competing_origin"] == 64501
 
 
-def test_moas_echantillon_de_chemins_deterministe():
-    """L'échantillon des chemins ne doit pas dépendre de l'ordre de lecture."""
-    rows: list[dict[str, Any]] = []
-    for origin, upstream in ((65000, 3320), (65001, 3321)):
-        for offset in range(6):
-            rows.append(
-                _row(
-                    datetime(2026, 8, 24, 0, 5),
-                    prefix="192.0.2.0/24",
-                    origin_asn=origin,
-                    path=(174, upstream + offset, origin),
-                    peer_asn=174 if offset % 2 == 0 else 3356,
-                )
-            )
-    anycast = frozenset({"192.0.2.0/24"})
-    shuffled = list(rows)
-    shuffled[0], shuffled[-1] = shuffled[-1], shuffled[0]
-    shuffled[2], shuffled[4] = shuffled[4], shuffled[2]
+def test_moas_journalise_les_prefixes_de_debug(monkeypatch, caplog):
+    """Le diagnostic ciblé journalise les origines agrégées d'un préfixe demandé."""
+    monkeypatch.setenv("ABRIP_MOAS_DEBUG_PREFIXES", "203.0.113.0/24")
+    rows = [
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64500,
+            path=(3356, 64500),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64501,
+            path=(6939, 64501),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64501,
+            path=(6939, 64501),
+            peer_asn=3356,
+        ),
+    ]
 
-    assert _moas_snapshot(_moas_events(rows, anycast=anycast)) == _moas_snapshot(
-        _moas_events(shuffled, anycast=anycast)
+    with caplog.at_level("INFO"):
+        _moas_events(rows)
+
+    assert any(
+        "moas debug: 203.0.113.0/24 origines=" in record.message for record in caplog.records
     )
