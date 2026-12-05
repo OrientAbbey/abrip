@@ -139,6 +139,11 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
 valide que si le run candidat démarre du **même instantané d'événements** que la
 référence ; sinon la différence refléterait l'historique, pas le code.
 
+**Limite connue :** l'amorce réinjecte les événements historiques de la référence ; si
+la détection ne ré-émet plus un événement ancien, la copie amorcée le masque et la
+comparaison des événements reste muette. C'est la comparaison des **incidents**
+(réécrits, jamais amorcés) qui révèle ces non-ré-détections.
+
 `incidents` est réécrit **localement** à chaque run, mais la publication HF utilise
 `upload_folder` sans préfixe de remplacement : la table distante est l'**union de
 tous les runs déjà publiés** (fragments nommés `incidents-<jeton>-*.parquet`). Le
@@ -275,3 +280,5 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
 | 2026-12-05 | Comparateur incidents + quasi-appariement | Sélection du run cible par jeton (volume de lignes, puis proximité), diagnostic `near_matches` (même détecteur/préfixe/ASN, `first_seen` différent, ASN inversés) confronté aux tables complètes ; 3 tests ajoutés (21 au total), `ruff` et `mypy` verts. | Dispatch CI de contrôle |
 | 2026-12-05 | Verdict `47537769150` | `different`, mais resserré : événements `2 061 099` des deux côtés, `522` paires ne différant que par `dataplane_verdict` (expliqué), `0` non appariée. Incidents `1 922 471` des deux côtés, `2` paires divergentes ; les échantillons montrent 2 incidents dont l'événement `moas` n'est plus réémis (`211.25.164.0/24`, `211.25.165.0/24`). Détections `moas` fraîches `7 950` / `7 948`, agrégation identique (`10 365` préfixes, `22 336` couples). | Isoler la cause des 2 détections manquantes |
 | 2026-12-05 | Échantillon de chemins rétabli | Le tri `unique().sort()` changeait l'échantillon de chemins, donc le verdict anycast : retour à l'échantillon de référence. Journal ciblé `ABRIP_MOAS_DEBUG_PREFIXES` (inactif par défaut) traçant origines, pairs et raison d'écartement. | Relancer la comparaison avec diagnostic |
+| 2026-12-05 | Verdict `47550711464` | Toujours `different` avec les mêmes 2 écarts : événements `522` paires (`dataplane_verdict` seul), incidents `2` paires. Diagnostic MOAS : `211.25.164.0/24` et `211.25.165.0/24` ont AS9930 (6 annonces, 1 pair) et AS65295 (6 annonces, 2 pairs). Le départage déterministe retient AS65295 comme habituelle, donc AS9930 (1 pair) est écartée par `min_peers` ; la référence retenait AS9930, donc AS65295 (2 pairs) passait. L'échantillon de chemins n'était pas la cause. | Trancher le départage |
+| 2026-12-05 | Décision départage MOAS | Départage `(annonces, pairs, origine)` conservé : déterministe, et il écarte le candidat le moins attesté, ce qui correspond à l'intention de `min_peers`. Les `2` incidents divergents (sur `1 922 471`) sont documentés comme écart assumé ; les `522` paires d'événements ne diffèrent que par `dataplane_verdict`, non reproductible par nature. | Figer la référence comme test de non-régression avec ces écarts connus |
