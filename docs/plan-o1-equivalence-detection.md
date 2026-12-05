@@ -141,9 +141,15 @@ référence ; sinon la différence refléterait l'historique, pas le code.
 
 `incidents` est réécrit **localement** à chaque run, mais la publication HF utilise
 `upload_folder` sans préfixe de remplacement : la table distante est l'**union de
-toutes les journées déjà publiées** (fichiers horodatés par un jeton de run). Le
-comparateur ne retient donc de la référence que les incidents dont `first_seen` tombe
-le jour comparé, et consigne les lignes écartées avec leur date.
+tous les runs déjà publiés** (fragments nommés `incidents-<jeton>-*.parquet`). Le
+comparateur isole donc le run cible en regroupant les fragments par jeton, puis en
+retenant le groupe au plus grand nombre de lignes (le run cible couvre toute la
+journée ; un ancien run peut n'avoir laissé qu'un fragment) et, à volume égal, le
+plus proche du candidat. Les runs écartés sont consignés avec leurs compteurs.
+
+Le cadrage des incidents par `first_seen` a été **abandonné** : les incidents
+détectés le jour comparé portent souvent un `first_seen` historique (le signal
+courait déjà), et le filtre excluait à tort des centaines de milliers de lignes.
 
 Deux colonnes d'événements ne sont pas reproductibles : `dataplane_verdict` et
 `dataplane_evidence`. Elles viennent de sources externes vivantes — `connectivity_ratio`
@@ -161,8 +167,8 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
 - [x] Permettre à `telecharger_agregation.py` de figer la **même** révision
       (`--revision`) : le run candidat rejoue ainsi la curation, les référentiels et
       l'historique analytics exactement tels que publiés, sans dépendre de la tête HF.
-- [ ] Télécharger la référence analytics/détection de la révision retenue.
-- [ ] Amorcer le run candidat avec les **événements** de référence **privés de la
+- [x] Télécharger la référence analytics/détection de la révision retenue.
+- [x] Amorcer le run candidat avec les **événements** de référence **privés de la
       journée comparée** : la fusion par `event_id` conserve les événements de
       référence non reproduits, donc recopier la journée telle quelle masquerait les
       suppressions (le sens même de l'écart connu). Après détection, le fichier vaut
@@ -170,9 +176,9 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
       complète détecte ajouts, modifications et **manques**. Vider `analytics/incidents`
       avant détection (fichier réécrit) : sinon la comparaison mesurerait l'historique,
       ou passerait à tort si la détection produisait zéro incident.
-- [ ] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
-- [ ] Produire et conserver le rapport de comparaison en artefact.
-- [ ] Verdict :
+- [x] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
+- [x] Produire et conserver le rapport de comparaison en artefact.
+- [ ] Verdict définitif après correction du cadrage incidents et du départage MOAS :
       - **identique** → cocher la case métier du § 6.3 du suivi lot 25 et figer la
         référence comme test de non-régression ;
       - **différent** → diagnostiquer avant toute optimisation (code, collecteurs,
@@ -216,9 +222,10 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
   complet n'a de sens que si le run candidat part du même instantané initial ; sinon
   il faut isoler les événements du jour par `first_seen`/`run_id`.
 - Les incidents sont réécrits **localement** à chaque run mais **fusionnés** dans HF :
-  la révision de référence contient donc les incidents de toutes les journées déjà
-  publiées. Le comparateur les cadre par `first_seen` ; un incident du même jour laissé
-  par un ancien run resterait visible comme ligne exclusive.
+  la révision de référence contient donc les incidents de tous les runs déjà publiés.
+  Le comparateur les regroupe par jeton de run et retient le groupe le plus fourni ;
+  si plusieurs runs complets coexistaient, ce choix resterait heuristique (un marqueur
+  de run publié avec les fragments le rendrait exact).
 - L'enrichissement `dataplane` n'est pas reproductible : RIPE Atlas mesure la
   connectivité au moment de l'appel, IODA/Cloudflare peuvent être indisponibles. Un
   verdict `contradicted` rétrograde un `critical` en `watch`, ce qui peut déplacer des
@@ -261,4 +268,8 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
 | 2026-12-05 | Écart incidents expliqué | `1 935 103 − 1 922 471 = 12 632` = incidents du run du **2026-11-18** (`46292062928`, 13 815 événements / 12 632 incidents). `analytics/incidents` est **fusionné** dans HF (`upload_folder` sans remplacement) : 40 fichiers de référence contre 39 candidats. Aucun écart de détection. | Cadrer la référence incidents par `first_seen` |
 | 2026-12-05 | Écart événements expliqué en partie | Les deux runs enrichissent exactement **500** événements (`dataplane_max_events=500`) et subissent des échecs IODA (404/503). `connectivity_ratio` de RIPE Atlas est interrogé **sans fenêtre** : l'évidence, le verdict et parfois la sévérité (`contradicted` → `critical` devient `watch`) varient entre le 2026-12-03 et le 2026-12-05. | Profiler les 486 paires et identifier les 2 événements non appariés |
 | 2026-12-05 | Comparateur enrichi | Cadrage des incidents par journée, profil des colonnes divergentes, classification « enrichissement seul » / « rétrogradation documentée », échantillons des lignes non appariées ; 8 tests ajoutés (18 au total), `ruff` et `mypy` verts | Relancer la comparaison pour prouver champ par champ |
-
+| 2026-12-05 | Verdict `47497170804` | `different`, `explained_by_enrichment=false`. Événements `2 061 099` / `2 061 102` ; `496` paires ne diffèrent que par `dataplane_verdict`, `0` référence seule, **`3` candidat seul** (`moas`). Incidents : `1 935 103` (40 fichiers) / `1 922 473` (39 fichiers). | Expliquer les 3 événements et recadrer les incidents |
+| 2026-12-05 | Cadrage incidents invalidé | Filtrer par `first_seen` excluait `1 456 317` lignes historiques : les incidents détectés le 11-20 portent souvent une date ancienne. Le bon groupe est celui des **39 fichiers du run cible = 1 922 471** ; l'unique fichier excédentaire (11-18) vaut `12 632`. Candidat `1 922 473` = `+2`, cohérent avec les 3 événements. | Sélectionner le run par jeton de fichier |
+| 2026-12-05 | Écart d'entrée `stable_pairs` | La référence n'avait **aucun cache** `stable_pairs` (`attention: cache stable_pairs absent, filtre MOAS non alimenté`) ; le candidat en a un, téléchargé depuis la tête HF non épinglée. Le filtre `ignore_stable_origins` n'est donc actif que côté candidat. Agrégation MOAS identique (`10 365` préfixes, `22 336` couples) ; détection `2 051 794` / `2 051 795`. | Épingler le cache ou neutraliser le filtre des deux côtés |
+| 2026-12-05 | Départage MOAS déterministe | À nombre d'annonces égal, l'ordre `group_by`/`sort` faisait varier l'origine « habituelle » (donc l'`event_id`). Départage par `(annonces, pairs, origine)` et échantillon de chemins `unique().sort()` : 2 tests de stabilité ajoutés, 76 tests détection verts. | Relancer la comparaison |
+| 2026-12-05 | Comparateur incidents + quasi-appariement | Sélection du run cible par jeton (volume de lignes, puis proximité), diagnostic `near_matches` (même détecteur/préfixe/ASN, `first_seen` différent, ASN inversés) confronté aux tables complètes ; 3 tests ajoutés (21 au total), `ruff` et `mypy` verts. | Dispatch CI de contrôle |

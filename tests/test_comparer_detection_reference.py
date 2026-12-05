@@ -255,74 +255,188 @@ def test_comparaison_refuse_un_manifeste_d_une_autre_journee(tmp_path, module):
         )
 
 
-def test_comparaison_incidents_ne_compare_que_la_journee(tmp_path, module):
+def _incident_file(root: Path, token: str, index: int, rows: dict[str, list]) -> Path:
+    path = _table(root, "analytics/incidents") / f"incidents-{token}-{index:05d}.parquet"
+    pq.write_table(pa.table(rows), path)
+    return path
+
+
+def test_comparaison_incidents_isole_le_run_le_plus_fourni(tmp_path, module):
     baseline = tmp_path / "baseline"
     candidate = tmp_path / "candidate"
-    schema = pa.schema([("incident_id", pa.string()), ("first_seen", pa.timestamp("us"))])
-    pq.write_table(
-        pa.table(
-            {
-                "incident_id": ["i1", "old"],
-                "first_seen": [
-                    datetime(2026, 11, 20, 1, 0),
-                    datetime(2026, 11, 18, 1, 0),
-                ],
-            },
-            schema=schema,
-        ),
-        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {"incident_id": ["i1"], "first_seen": [datetime(2026, 11, 20, 1, 0)]},
-            schema=schema,
-        ),
-        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
-    )
+    cible = "a" * 32
+    ancien = "b" * 32
+    _incident_file(baseline, cible, 0, {"incident_id": ["i1"]})
+    _incident_file(baseline, cible, 1, {"incident_id": ["i2"]})
+    _incident_file(baseline, ancien, 0, {"incident_id": ["old"]})
+    _incident_file(candidate, "c" * 32, 0, {"incident_id": ["i1", "i2"]})
 
     report = _compare(module, baseline, candidate)
 
     table = report["tables"]["analytics/incidents"]
     assert report["result"] == "identical"
     assert table["baseline_rows"] == 2
-    assert table["baseline_rows_compared"] == 1
+    assert table["baseline_rows_total"] == 3
     assert table["baseline_rows_excluded"] == 1
-    assert table["baseline_excluded_dates"] == {"2026-11-18": 1}
+    assert table["baseline_files_excluded"] == 1
+    assert {run["token"]: run["selected"] for run in table["baseline_runs"]} == {
+        cible: True,
+        ancien: False,
+    }
 
 
-def test_comparaison_incidents_signale_un_manque_du_jour(tmp_path, module):
+def test_comparaison_incidents_signale_un_manque_dans_le_run_cible(tmp_path, module):
     baseline = tmp_path / "baseline"
     candidate = tmp_path / "candidate"
-    schema = pa.schema([("incident_id", pa.string()), ("first_seen", pa.timestamp("us"))])
-    pq.write_table(
-        pa.table(
-            {
-                "incident_id": ["i1", "i2", "old"],
-                "first_seen": [
-                    datetime(2026, 11, 20, 1, 0),
-                    datetime(2026, 11, 20, 2, 0),
-                    datetime(2026, 11, 18, 1, 0),
-                ],
-            },
-            schema=schema,
-        ),
-        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {"incident_id": ["i1"], "first_seen": [datetime(2026, 11, 20, 1, 0)]},
-            schema=schema,
-        ),
-        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
-    )
+    cible = "a" * 32
+    ancien = "b" * 32
+    _incident_file(baseline, cible, 0, {"incident_id": ["i1"]})
+    _incident_file(baseline, cible, 1, {"incident_id": ["i2"]})
+    _incident_file(baseline, ancien, 0, {"incident_id": ["old"]})
+    _incident_file(candidate, "c" * 32, 0, {"incident_id": ["i1"]})
 
     report = _compare(module, baseline, candidate)
 
     table = report["tables"]["analytics/incidents"]
     assert report["result"] == "different"
+    assert table["baseline_rows"] == 2
     assert table["baseline_rows_excluded"] == 1
     assert table["baseline_only_rows"] == 1
     assert table["candidate_only_rows"] == 0
+
+
+def test_comparaison_incidents_prefere_le_run_au_plus_grand_volume(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    cible = "a" * 32
+    ancien = "b" * 32
+    # Le run cible a moins de fichiers mais plus de lignes : c'est le volume,
+    # pas le découpage, qui l'identifie.
+    _incident_file(baseline, cible, 0, {"incident_id": ["i1", "i2"]})
+    _incident_file(baseline, cible, 1, {"incident_id": ["i3", "i4"]})
+    _incident_file(baseline, ancien, 0, {"incident_id": ["old1"]})
+    _incident_file(baseline, ancien, 1, {"incident_id": ["old2"]})
+    _incident_file(baseline, ancien, 2, {"incident_id": ["old3"]})
+    _incident_file(candidate, "c" * 32, 0, {"incident_id": ["i1", "i2"]})
+    _incident_file(candidate, "c" * 32, 1, {"incident_id": ["i3", "i4"]})
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/incidents"]
+    assert report["result"] == "identical"
+    assert table["baseline_rows"] == 4
+    assert table["baseline_rows_total"] == 7
+    assert table["baseline_files_excluded"] == 3
+    assert {run["token"]: run["selected"] for run in table["baseline_runs"]} == {
+        cible: True,
+        ancien: False,
+    }
+
+
+def test_comparaison_rapproche_un_evenement_decale_en_date(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    schema = pa.schema(
+        [
+            ("event_id", pa.string()),
+            ("detector", pa.string()),
+            ("prefix", pa.string()),
+            ("asns_involved", pa.list_(pa.uint32())),
+            ("first_seen", pa.timestamp("us")),
+        ]
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["ref"],
+                "detector": ["moas"],
+                "prefix": ["203.0.113.0/24"],
+                "asns_involved": [[64500, 64501]],
+                "first_seen": [datetime(2026, 8, 28, 1, 0)],
+            },
+            schema=schema,
+        ),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["cand"],
+                "detector": ["moas"],
+                "prefix": ["203.0.113.0/24"],
+                "asns_involved": [[64501, 64500]],
+                "first_seen": [datetime(2026, 11, 20, 1, 0)],
+            },
+            schema=schema,
+        ),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert report["result"] == "different"
+    assert diagnosis["unpaired_baseline_rows"] == 1
+    assert diagnosis["unpaired_candidate_rows"] == 1
+    near = diagnosis["near_matches"]
+    assert near["candidate_rows_with_near_match"] == 1
+    assert near["baseline_rows_with_near_match"] == 1
+    assert near["reversed_asn_rows"] == 1
+    assert near["samples"][0]["candidate_asns"] == [64501, 64500]
+    assert near["samples"][0]["baseline_asns"] == [64500, 64501]
+
+
+def test_comparaison_rapproche_une_redetection_d_un_evenement_deja_present(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    schema = pa.schema(
+        [
+            ("event_id", pa.string()),
+            ("detector", pa.string()),
+            ("prefix", pa.string()),
+            ("asns_involved", pa.list_(pa.uint32())),
+            ("first_seen", pa.timestamp("us")),
+        ]
+    )
+    ancien = {
+        "event_id": ["ref"],
+        "detector": ["moas"],
+        "prefix": ["199.88.76.0/23"],
+        "asns_involved": [[10309, 22139]],
+        "first_seen": [datetime(2026, 8, 28, 17, 0)],
+    }
+    pq.write_table(
+        pa.table(ancien, schema=schema),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    # L'événement de référence est conservé par l'amorce, mais la détection en
+    # ré-émet un second, daté autrement : l'`event_id` diffère alors que le
+    # signal est le même.
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["ref", "cand"],
+                "detector": ["moas", "moas"],
+                "prefix": ["199.88.76.0/23", "199.88.76.0/23"],
+                "asns_involved": [[10309, 22139], [22139, 10309]],
+                "first_seen": [datetime(2026, 8, 28, 17, 0), datetime(2026, 11, 20, 12, 0)],
+            },
+            schema=schema,
+        ),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert diagnosis["unpaired_baseline_rows"] == 0
+    assert diagnosis["unpaired_candidate_rows"] == 1
+    near = diagnosis["near_matches"]
+    assert near["candidate_rows_with_near_match"] == 1
+    assert near["baseline_rows_with_near_match"] == 0
+    assert near["reversed_asn_rows"] == 1
+    assert near["samples"][0]["candidate_first_seen"] == "2026-11-20 12:00:00"
+    assert near["samples"][0]["baseline_first_seen"] == "2026-08-28 17:00:00"
 
 
 def test_comparaison_explique_un_ecart_d_enrichissement(tmp_path, module):

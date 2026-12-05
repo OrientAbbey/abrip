@@ -230,7 +230,9 @@ class MoasDetector(Detector):
                 # Chemins distincts, pour le filtre anycast (L6, filtre 3) :
                 # limité à quelques valeurs, la divergence se juge sur un
                 # échantillon, pas sur l'exhaustivité.
-                paths=pl.col("as_path_dedup").unique().head(5),
+                # Échantillon déterministe : un ordre non stable de `unique()`
+                # ferait varier les chemins retenus, donc le verdict anycast.
+                paths=pl.col("as_path_dedup").unique().sort().head(5),
             )
             .collect(engine="streaming")
         )
@@ -247,7 +249,13 @@ class MoasDetector(Detector):
 
         for prefix, group in candidates.group_by("prefix"):
             prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
-            rows = group.sort("announcements", descending=True).to_dicts()
+            # Départage déterministe : à nombre d'annonces égal, l'ordre de
+            # `group_by`/`sort` n'est pas garanti et ferait changer l'origine
+            # « habituelle » (donc l'`event_id`) d'un run à l'autre.
+            rows = group.sort(
+                ["announcements", "peers", "origin_asn"],
+                descending=[True, True, False],
+            ).to_dicts()
             incumbent = rows[0]
             challengers = [
                 r

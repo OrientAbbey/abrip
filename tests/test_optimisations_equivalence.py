@@ -767,7 +767,7 @@ def _moas_monolithique(context: DetectionContext, min_peers: int) -> list[Event]
             first_seen=pl.col("ts").min(),
             last_seen=pl.col("ts").max(),
             announcements=pl.len(),
-            paths=pl.col("as_path_dedup").unique().head(5),
+            paths=pl.col("as_path_dedup").unique().sort().head(5),
         )
         .collect(engine="streaming")
     )
@@ -784,7 +784,10 @@ def _moas_monolithique(context: DetectionContext, min_peers: int) -> list[Event]
     events: list[Event] = []
     for prefix, group in frame.join(multi, on="prefix", how="inner").group_by("prefix"):
         prefix_str = prefix[0] if isinstance(prefix, tuple) else prefix
-        rows = group.sort("announcements", descending=True).to_dicts()
+        rows = group.sort(
+            ["announcements", "peers", "origin_asn"],
+            descending=[True, True, False],
+        ).to_dicts()
         incumbent = rows[0]
         challengers = [
             row
@@ -936,3 +939,84 @@ def test_moas_decompose_equivaut_au_plan_monolithique(caplog):
     assert "moas_multi_prefixes_finished" in markers
     assert "moas_details_started" in markers
     assert "moas_details_finished" in markers
+
+
+def _moas_events(
+    rows: list[dict[str, Any]], *, anycast: frozenset[str] = frozenset()
+) -> list[Event]:
+    elements = pl.DataFrame(rows, schema=BGP_ELEMENTS_SCHEMA, strict=False)
+    context = DetectionContext(
+        start=DAY,
+        end=DAY,
+        elements=elements.lazy(),
+        anycast_prefixes=anycast,
+        config={"detectors": {}},
+    )
+    return MoasDetector({"min_peers_per_origin": 2}).detect(context)
+
+
+def test_moas_origine_habituelle_deterministe_en_cas_d_egalite():
+    """À annonces et pairs égaux, l'ordre des lignes ne doit pas changer l'événement."""
+    rows = [
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64500,
+            path=(3356, 64500),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64500,
+            path=(3356, 64500),
+            peer_asn=3356,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64501,
+            path=(6939, 64501),
+            peer_asn=174,
+        ),
+        _row(
+            datetime(2026, 8, 24, 0, 5),
+            prefix="203.0.113.0/24",
+            origin_asn=64501,
+            path=(6939, 64501),
+            peer_asn=3356,
+        ),
+    ]
+
+    direct = _moas_snapshot(_moas_events(rows))
+    reversed_rows = _moas_snapshot(_moas_events(list(reversed(rows))))
+
+    assert direct == reversed_rows
+    assert len(direct) == 1
+    evidence = direct[0]["evidence"]
+    assert evidence["incumbent_origin"] == 64500
+    assert evidence["competing_origin"] == 64501
+
+
+def test_moas_echantillon_de_chemins_deterministe():
+    """L'échantillon des chemins ne doit pas dépendre de l'ordre de lecture."""
+    rows: list[dict[str, Any]] = []
+    for origin, upstream in ((65000, 3320), (65001, 3321)):
+        for offset in range(6):
+            rows.append(
+                _row(
+                    datetime(2026, 8, 24, 0, 5),
+                    prefix="192.0.2.0/24",
+                    origin_asn=origin,
+                    path=(174, upstream + offset, origin),
+                    peer_asn=174 if offset % 2 == 0 else 3356,
+                )
+            )
+    anycast = frozenset({"192.0.2.0/24"})
+    shuffled = list(rows)
+    shuffled[0], shuffled[-1] = shuffled[-1], shuffled[0]
+    shuffled[2], shuffled[4] = shuffled[4], shuffled[2]
+
+    assert _moas_snapshot(_moas_events(rows, anycast=anycast)) == _moas_snapshot(
+        _moas_events(shuffled, anycast=anycast)
+    )

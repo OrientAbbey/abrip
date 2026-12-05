@@ -12,9 +12,10 @@ stockées à plat (``analytics/events/*.parquet``) et non partitionnées par dat
   démarre du même instantané, la comparaison porte donc sur l'ensemble des lignes.
 * ``incidents`` est réécrit localement à chaque exécution, mais la publication HF
   fusionne les fichiers (``upload_folder`` sans préfixe de remplacement). La table
-  distante est donc l'**union des journées déjà publiées**. Le comparateur ne garde
-  de la référence que les incidents dont ``first_seen`` tombe le jour comparé, et
-  consigne les lignes écartées avec leur date.
+  distante est donc l'**union des runs déjà publiés** ; chaque run regroupe ses
+  fragments sous un jeton commun (``incidents-<jeton>-*.parquet``). Le comparateur
+  ne retient que le groupe du run le plus fourni (le run cible de la référence) et
+  consigne les runs écartés avec leur nombre de fichiers et de lignes.
 
 ``run_id`` est une métadonnée d'exécution, pas un champ métier : deux runs corrects
 produisent des identifiants de run différents pour des événements identiques. La
@@ -59,8 +60,8 @@ _COLONNES_IGNOREES = {"analytics/events": frozenset({"run_id"})}
 _COLONNES_VOLATILES = {
     "analytics/events": frozenset({"dataplane_verdict", "dataplane_evidence"}),
 }
-# Colonne qui rattache un incident à la journée qui l'a produit.
-_COLONNES_JOUR = {"analytics/incidents": "first_seen"}
+# Jeton de run dans le nom des fragments d'incidents.
+_INCIDENT_NAME = re.compile(r"^incidents-([0-9a-f]{32})-")
 _MEMORY_LIMIT = "4GB"
 _TEMP_LIMIT = "4GB"
 _TEMP_LIMIT_BYTES = 4 * 1024**3
@@ -105,6 +106,68 @@ def _row_count(files: list[Path]) -> int:
     return sum(int(pq.ParquetFile(path).metadata.num_rows) for path in files)
 
 
+def _incident_token(path: Path) -> str | None:
+    match = _INCIDENT_NAME.match(path.name)
+    return match.group(1) if match else None
+
+
+def _incident_runs(files: list[Path]) -> dict[str | None, list[Path]]:
+    groups: dict[str | None, list[Path]] = {}
+    for path in files:
+        groups.setdefault(_incident_token(path), []).append(path)
+    return groups
+
+
+def _select_incident_run(
+    baseline_files: list[Path], candidate_files: list[Path]
+) -> tuple[list[Path], dict[str, Any]]:
+    """Isole le run cible de la référence parmi les runs fusionnés dans HF.
+
+    Chaque exécution écrit ses incidents sous un jeton commun
+    (``incidents-<jeton>-*.parquet``) ; la publication HF fusionne les dossiers
+    sans supprimer les anciens fragments. La référence peut donc contenir
+    plusieurs runs. On retient le groupe au plus grand nombre de lignes — le run
+    cible couvre toute la journée, un ancien run peut n'avoir laissé qu'un
+    fragment — puis, à volume égal, le groupe le plus proche du candidat. Les
+    groupes écartés sont consignés, avec leurs compteurs, pour que l'exclusion
+    soit vérifiable.
+    """
+    if not baseline_files:
+        return baseline_files, {}
+    groups = _incident_runs(baseline_files)
+    candidate_rows = _row_count(candidate_files)
+    candidate_files_count = len(candidate_files)
+
+    def rank(item: tuple[str | None, list[Path]]) -> tuple[int, int, int, str]:
+        token, files = item
+        rows = _row_count(files)
+        # Le run cible est le plus fourni (il couvre toute la journée, alors
+        # qu'un ancien run peut n'avoir laissé qu'un fragment). À volume égal,
+        # on retient le groupe le plus proche du candidat : c'est le run de la
+        # même journée que l'on cherche à reproduire.
+        proximity = abs(rows - candidate_rows) if candidate_rows else 0
+        return (-rows, proximity, abs(len(files) - candidate_files_count), token or "")
+
+    ordered = sorted(groups.items(), key=rank)
+    selected_token, selected = ordered[0]
+    runs = [
+        {
+            "token": token,
+            "files": len(files),
+            "rows": _row_count(files),
+            "selected": token == selected_token,
+        }
+        for token, files in ordered
+    ]
+    return selected, {
+        "baseline_runs": runs,
+        "baseline_files_total": len(baseline_files),
+        "baseline_rows_total": _row_count(baseline_files),
+        "baseline_files_excluded": len(baseline_files) - len(selected),
+        "baseline_rows_excluded": _row_count(baseline_files) - _row_count(selected),
+    }
+
+
 def _size(files: list[Path]) -> int:
     return sum(path.stat().st_size for path in files)
 
@@ -119,6 +182,11 @@ def _sha256(path: Path) -> str:
 
 def _quote_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
+
+
+def _parquet_list_sql(paths: list[Path]) -> str:
+    """Liste littérale de chemins, pour un ``CREATE VIEW`` (non préparable)."""
+    return "[" + ", ".join("'" + str(path).replace("'", "''") + "'" for path in paths) + "]"
 
 
 def _connection(temp_directory: Path) -> duckdb.DuckDBPyConnection:
@@ -146,10 +214,6 @@ def _same_files(
         if left.stat().st_size != right.stat().st_size or _sha256(left) != _sha256(right):
             return False
     return True
-
-
-def _day_predicate(column: str, day: str) -> str:
-    return f"CAST({_quote_identifier(column)} AS DATE) = DATE '{day}'"
 
 
 def _differences(
@@ -227,18 +291,15 @@ def _write_buckets(
     columns: list[str],
     bucket_count: int,
     destination: Path,
-    where: str | None = None,
 ) -> tuple[dict[int, Path], dict[int, int]]:
     fields = ", ".join(
         f"c{index} := {_quote_identifier(column)}" for index, column in enumerate(columns)
     )
     selected = ", ".join(_quote_identifier(column) for column in columns)
-    predicate = f"WHERE {where}" if where else ""
     query = f"""
         SELECT {selected},
                (hash(struct_pack({fields})) % {bucket_count}) AS _compare_bucket
         FROM read_parquet(?, union_by_name = false)
-        {predicate}
     """
     relation = connection.sql(query, params=[[str(path) for path in files]])
     reader = relation.to_arrow_reader(batch_size=_BATCH_ROWS)
@@ -322,6 +383,80 @@ def _samples_from_paths(paths: list[Path], limit: int) -> list[dict[str, Any]]:
     ]
 
 
+def _near_match_diagnostic(
+    connection: duckdb.DuckDBPyConnection,
+    key: str,
+    *,
+    baseline_relation: str,
+    candidate_relation: str,
+    limit: int = _MAX_SAMPLES,
+) -> dict[str, Any]:
+    """Rapproche les lignes seules d'une ligne connue au même ``(détecteur, préfixe, ASN)``.
+
+    Deux runs peuvent dater le même signal différemment (départage d'origine,
+    fenêtre d'agrégation) : ``event_id`` change alors que le fond est identique.
+    On confronte chaque ligne non appariée à **toutes** les lignes de l'autre
+    côté (y compris celles déjà appariées), en ignorant l'ordre des ASN, pour
+    distinguer un simple décalage de ``first_seen`` d'un vrai signal présent
+    d'un seul côté.
+    """
+    key_sql = _quote_identifier(key)
+    # Le côté « non apparié » vient des fichiers de détail (petits) ; l'autre
+    # côté est la table complète, pour retrouver une ligne déjà appariée.
+    unpaired_candidate = (
+        f"SELECT c.* FROM diff_candidate AS c WHERE NOT EXISTS ("
+        f"SELECT 1 FROM {baseline_relation} AS b WHERE b.{key_sql} = c.{key_sql})"
+    )
+    unpaired_baseline = (
+        f"SELECT b.* FROM diff_baseline AS b WHERE NOT EXISTS ("
+        f"SELECT 1 FROM {candidate_relation} AS c WHERE c.{key_sql} = b.{key_sql})"
+    )
+    same_signal = "c.detector = b.detector AND c.prefix = b.prefix AND list_sort(c.asns_involved) = list_sort(b.asns_involved)"
+    candidate_join = f"({unpaired_candidate}) AS c JOIN {baseline_relation} AS b ON {same_signal}"
+    baseline_join = f"({unpaired_baseline}) AS b JOIN {candidate_relation} AS c ON {same_signal}"
+    candidate_rows = int(
+        _scalar(connection, f"SELECT count(DISTINCT c.{key_sql}) FROM {candidate_join}")
+    )
+    baseline_rows = int(
+        _scalar(connection, f"SELECT count(DISTINCT b.{key_sql}) FROM {baseline_join}")
+    )
+    reversed_rows = int(
+        _scalar(
+            connection,
+            f"SELECT count(DISTINCT c.{key_sql}) FROM {candidate_join} "
+            f"WHERE c.asns_involved IS DISTINCT FROM b.asns_involved",
+        )
+    )
+    rows = connection.execute(
+        f"""
+        SELECT c.detector, c.prefix, c.asns_involved AS candidate_asns,
+               b.asns_involved AS baseline_asns,
+               c.first_seen AS candidate_first_seen,
+               b.first_seen AS baseline_first_seen
+        FROM {candidate_join}
+        ORDER BY c.detector, c.prefix, c.first_seen
+        LIMIT {limit}
+        """
+    ).fetchall()
+    samples = [
+        {
+            "detector": row[0],
+            "prefix": row[1],
+            "candidate_asns": _jsonable(row[2]),
+            "baseline_asns": _jsonable(row[3]),
+            "candidate_first_seen": _jsonable(row[4]),
+            "baseline_first_seen": _jsonable(row[5]),
+        }
+        for row in rows
+    ]
+    return {
+        "candidate_rows_with_near_match": candidate_rows,
+        "baseline_rows_with_near_match": baseline_rows,
+        "reversed_asn_rows": reversed_rows,
+        "samples": samples,
+    }
+
+
 def _profile_differences(
     connection: duckdb.DuckDBPyConnection,
     baseline_rows: list[Path],
@@ -330,17 +465,44 @@ def _profile_differences(
     *,
     key: str,
     volatile: frozenset[str],
+    baseline_relation: str | None = None,
+    candidate_relation: str | None = None,
 ) -> dict[str, Any]:
     """Décrit les écarts : colonnes divergentes, paires expliquées, lignes seules."""
+    near_matches: dict[str, Any] = {}
     if not baseline_rows or not candidate_rows:
         # Un côté n'a aucune ligne exclusive : aucune paire possible, seules les
         # lignes de l'autre côté sont non appariées.
         side_rows = baseline_rows or candidate_rows
         schema = pq.read_table(side_rows[0]).schema
         empty = schema.empty_table()
-        connection.register("diff_baseline", empty)
-        connection.register("diff_candidate", empty)
+        # Le côté non vide porte les lignes exclusives ; on le conserve pour le
+        # rapprochement par signal, l'autre côté restant vide.
+        if baseline_rows:
+            connection.register(
+                "diff_baseline",
+                pa.concat_tables([pq.read_table(path) for path in baseline_rows]),
+            )
+            connection.register("diff_candidate", empty)
+        else:
+            connection.register("diff_baseline", empty)
+            connection.register(
+                "diff_candidate",
+                pa.concat_tables([pq.read_table(path) for path in candidate_rows]),
+            )
         side = "baseline" if baseline_rows else "candidate"
+        if (
+            key == "event_id"
+            and {"detector", "prefix", "asns_involved", "first_seen"} <= set(columns)
+            and baseline_relation
+            and candidate_relation
+        ):
+            near_matches = _near_match_diagnostic(
+                connection,
+                key,
+                baseline_relation=baseline_relation,
+                candidate_relation=candidate_relation,
+            )
         return {
             "paired": True,
             "paired_rows": 0,
@@ -351,6 +513,7 @@ def _profile_differences(
             "severity_changes": 0,
             "severity_rule_violations": 0,
             "explained_by_enrichment": False,
+            "near_matches": near_matches,
             "unpaired_baseline_samples": _samples_from_paths(baseline_rows, _MAX_SAMPLES)
             if side == "baseline"
             else [],
@@ -464,6 +627,19 @@ def _profile_differences(
         and severity_rule_violations in (None, 0)
         and all(group["explained_by_enrichment"] for group in groups)
     )
+    near_matches = {}
+    if (
+        key == "event_id"
+        and {"detector", "prefix", "asns_involved", "first_seen"} <= set(columns)
+        and baseline_relation
+        and candidate_relation
+    ):
+        near_matches = _near_match_diagnostic(
+            connection,
+            key,
+            baseline_relation=baseline_relation,
+            candidate_relation=candidate_relation,
+        )
     return {
         "paired": True,
         "paired_rows": paired_rows,
@@ -474,6 +650,7 @@ def _profile_differences(
         "severity_changes": severity_changes,
         "severity_rule_violations": severity_rule_violations,
         "explained_by_enrichment": explained,
+        "near_matches": near_matches,
         "unpaired_baseline_samples": _fetch_samples(
             connection, "diff_baseline", "diff_candidate", columns, key, _MAX_SAMPLES
         )
@@ -495,23 +672,16 @@ def _bucketed_differences(
     table: str,
     workspace: Path,
     target_rows: int,
-    day: str,
-    day_column: str | None,
     key: str,
     volatile: frozenset[str],
 ) -> dict[str, Any]:
     base_rows = _row_count(base_files)
     candidate_rows = _row_count(candidate_files)
-    where = _day_predicate(day_column, day) if day_column else None
-    excluded_dates: dict[str, int] = {}
     report: dict[str, Any] = {
         "baseline_only_rows": 0,
         "candidate_only_rows": 0,
         "bucket_count": 0,
         "largest_bucket_rows": 0,
-        "baseline_rows_compared": base_rows,
-        "baseline_rows_excluded": 0,
-        "baseline_excluded_dates": excluded_dates,
     }
     if not base_files:
         report["candidate_only_rows"] = candidate_rows
@@ -530,27 +700,8 @@ def _bucketed_differences(
     try:
         connection = _connection(stage_root / "duckdb-temp")
         try:
-            if where:
-                assert day_column is not None
-                filtered = connection.execute(
-                    f"SELECT count(*) FROM read_parquet(?) WHERE {where}",
-                    [[str(path) for path in base_files]],
-                ).fetchone()
-                assert filtered is not None
-                base_rows = int(filtered[0])
-                for day_value, count in connection.execute(
-                    f"""
-                    SELECT CAST({_quote_identifier(day_column)} AS DATE), count(*)
-                    FROM read_parquet(?) WHERE NOT ({where}) GROUP BY 1 ORDER BY 1
-                    """,
-                    [[str(path) for path in base_files]],
-                ).fetchall():
-                    excluded_dates[str(day_value)] = int(count)
-                report["baseline_rows_compared"] = base_rows
-                report["baseline_rows_excluded"] = sum(excluded_dates.values())
-
             base_buckets, base_bucket_rows = _write_buckets(
-                connection, base_files, columns, bucket_count, base_stage, where
+                connection, base_files, columns, bucket_count, base_stage
             )
             candidate_buckets, candidate_bucket_rows = _write_buckets(
                 connection, candidate_files, columns, bucket_count, candidate_stage
@@ -604,6 +755,16 @@ def _bucketed_differences(
                     "detail_limit_rows": _MAX_DETAIL_ROWS,
                 }
             elif baseline_only or candidate_only:
+                # Vues sur les tables complètes, pour rapprocher une ligne seule
+                # d'une ligne déjà appariée (re-détection datée autrement).
+                connection.execute(
+                    "CREATE VIEW full_baseline AS SELECT * FROM read_parquet("
+                    f"{_parquet_list_sql(base_files)})",
+                )
+                connection.execute(
+                    "CREATE VIEW full_candidate AS SELECT * FROM read_parquet("
+                    f"{_parquet_list_sql(candidate_files)})",
+                )
                 report["diagnosis"] = _profile_differences(
                     connection,
                     baseline_details,
@@ -611,6 +772,8 @@ def _bucketed_differences(
                     columns,
                     key=key,
                     volatile=volatile,
+                    baseline_relation="full_baseline",
+                    candidate_relation="full_candidate",
                 )
         finally:
             connection.close()
@@ -663,15 +826,15 @@ def compare(
         )
 
     for table, (base_files, candidate_files) in partitions.items():
+        selection: dict[str, Any] = {}
+        if table == "analytics/incidents":
+            base_files, selection = _select_incident_run(base_files, candidate_files)
         base_schema = _schema(base_files)
         candidate_schema = _schema(candidate_files)
         base_rows = _row_count(base_files)
         candidate_rows = _row_count(candidate_files)
         details: dict[str, Any] = {"bucket_count": 0, "largest_bucket_rows": 0}
         ignored = _COLONNES_IGNOREES.get(table, frozenset())
-        day_column = _COLONNES_JOUR.get(table)
-        if day_column is not None and (base_schema is None or day_column not in base_schema.names):
-            day_column = None
 
         if base_schema != candidate_schema:
             base_only = base_rows
@@ -699,8 +862,6 @@ def compare(
                 table=table,
                 workspace=temp_directory,
                 target_rows=bucket_target_rows,
-                day=day,
-                day_column=day_column,
                 key=_KEYS[table],
                 volatile=_COLONNES_VOLATILES.get(table, frozenset()),
             )
@@ -723,6 +884,7 @@ def compare(
             "candidate_only_rows": candidate_only,
             "schema_matches": base_schema == candidate_schema,
             **details,
+            **selection,
         }
 
     result = all(table["matches"] for table in tables.values())
