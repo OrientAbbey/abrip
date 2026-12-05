@@ -94,11 +94,11 @@ Aucune révision ultérieure ne modifie ces deux tables, y compris la publicatio
 2026-12-04 13:29 qui ne remplace que des partitions curées. Les tailles restent
 identiques jusqu'à la tête `c70ff09a`.
 
-**Révision de comparaison retenue : `ce2c71d21bb7`** (commit du manifeste à
-12:30:37, dernier commit de la publication de `47073105780`). Elle contient à la fois
-les sorties de détection publiées par ce run et les données curées exactes qu'il a
-consommées ; elle précède la re-publication `rrc19` du 2026-12-04, qui ne doit pas
-entrer dans la comparaison.
+**Révision de comparaison retenue : `ce2c71d21bb7dd1b6415f3dedf669228e1c0485a`**
+(commit du manifeste à 12:30:37, dernier commit de la publication de `47073105780`).
+Elle contient à la fois les sorties de détection publiées par ce run et les données
+curées exactes qu'il a consommées ; elle précède la re-publication `rrc19` du
+2026-12-04, qui ne doit pas entrer dans la comparaison.
 
 **Décision (mise à jour) :** les sorties de `47048512741` n'ont jamais été publiées.
 La comparaison exacte directe contre la référence est donc impossible. Deux preuves
@@ -240,3 +240,4 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Révision de comparaison | `ce2c71d21bb7` (manifeste du 12:30:37) : sorties de `47073105780` + curation exacte qu'il a consommée | Lancer `analytics,detect` avec `compare_detection_reference=true` |
 | 2026-12-04 | Amorçage corrigé | Premier dispatch annulé : recopier les événements de référence aurait masqué les suppressions (fusion par `event_id`). `amorcer_reference_detection.py` retire la journée de l'amorce et vide les incidents ; 6 tests | Relancer la comparaison |
 | 2026-12-04 | `run_id` exclu | `run_id` change à chaque run : le comparateur l'ignore pour les événements (3 tests ajoutés, 10 au total) | Relancer la comparaison |
+| 2026-12-05 | Comparaison lancée | Run [`47454274740`](https://github.com/OrientAbbey/abrip/actions/runs/47454274740) : `analytics,detect` sur `2026-11-20`, référence `ce2c71d21bb7…`, sans publication | Lire le rapport `comparison.json` |
