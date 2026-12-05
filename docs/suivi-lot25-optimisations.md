@@ -18,7 +18,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 0 | OOM, instrumentation et run de référence | **Run complet exécuté** au run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780), toutes phases vertes, sans OOM ; contrôle `detect` seul [`47109046647`](https://github.com/OrientAbbey/abrip/actions/runs/47109046647) vert. **Équivalence exacte des sorties non encore démontrée** : le total d’événements diffère d’une unité du run de référence ; voir § 6.3 |
 | 1 | Téléchargement HF | **Implémenté et mesuré** : 283–340 s pour 10,18 Go avec 16 workers ; option conservée. Reste le nettoyage de `collector_workers` |
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
-| 3 | O4 — parsing RIB en un seul parcours | À faire |
+| 3 | O4 - parsing RIB en un seul parcours | Implémenté : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; équivalence et panne testées, mesure cloud à faire |
 | 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
 | 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
@@ -200,19 +200,19 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 3.1 Conception et écriture sûre
 
-- [ ] Confirmer que les deux sorties actuelles (`bgp_elements` et `rib_snapshots`) peuvent être dérivées du même flux normalisé sans perte sémantique.
-- [ ] Faire un seul parcours du MRT RIB et alimenter deux writers distincts en streaming, sans construire de DataFrame global en mémoire.
-- [ ] Écrire les deux sorties dans des emplacements temporaires distincts ; ne publier les partitions qu'après réussite des deux écritures.
-- [ ] Définir le comportement de rollback/nettoyage si une écriture ou le renommage d'une des sorties échoue.
-- [ ] Maintenir l'idempotence d'un rejeu et l'enregistrement du catalogue par le processus parent uniquement.
+- [x] Confirmer que les deux sorties actuelles (`bgp_elements` et `rib_snapshots`) peuvent être dérivées du même flux normalisé sans perte sémantique : les enregistrements `A`/`R` des fichiers RIB sont déjà archivés dans `bgp_elements` (avec `source_file`), et la projection leur applique `snapshot_ts = coalesce(ts, début de journée)`.
+- [x] Faire un seul parcours du MRT RIB, sans construire de DataFrame global en mémoire : plus aucun second parcours, `rib_snapshots` est projeté en streaming depuis le curé par DuckDB (`COPY ... TO parquet`).
+- [x] Écrire la sortie RIB dans un dossier temporaire et ne la publier qu'après réussite complète de la projection.
+- [x] Définir le comportement de rollback/nettoyage si le renommage échoue : `_publier_partition` met l'ancienne partition de côté et la restaure en cas d'échec.
+- [x] Maintenir l'idempotence d'un rejeu et l'enregistrement du catalogue par le processus parent uniquement (inchangés).
 
 ### 3.2 Équivalence, panne et mesure
 
-- [ ] Étendre `tests/test_curate_rib.py` avec un MRT réel de test : colonnes, lignes, contenu et `snapshot_ts` identiques.
-- [ ] Ajouter un test d'échec simulé du second writer : aucune sortie partielle ne doit être considérée comme publiée.
-- [ ] Comparer des empreintes indépendantes de l'ordre et les nombres de lignes sur un RIB représentatif.
-- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 %.
-- [ ] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu.
+- [x] Étendre `tests/test_curate_rib.py` : pas de MRT réel dans le dépôt, l'équivalence projection/parsing historique est vérifiée sur une partition d'éléments synthétique et un parseur témoin (colonnes, lignes, contenu et `snapshot_ts` identiques, types compris).
+- [x] Ajouter un test d'échec simulé : aucune sortie partielle n'est publiée et l'ancienne partition est conservée.
+- [x] Comparer les contenus indépendamment de l'ordre : comparaison triée champ par champ, projection vs parsing historique.
+- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 % (mesure cloud à faire).
+- [x] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu : second appel de `_write_rib` et comparaison du contenu.
 
 ## Phase 4 — O2 : vectoriser `subhour_withdrawal` (P1)
 

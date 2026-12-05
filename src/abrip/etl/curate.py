@@ -543,6 +543,76 @@ def curate_day(
     return totals
 
 
+def _publier_partition(tmp: Path, target: Path) -> None:
+    """Remplace ``target`` par ``tmp`` avec retour arrière si le renommage échoue.
+
+    L'ancienne partition est d'abord mise de côté : un échec du remplacement la
+    restaure au lieu de laisser un trou entre deux exécutions.
+    """
+    sauvegarde = target.parent / f".{target.name}.old"
+    shutil.rmtree(sauvegarde, ignore_errors=True)
+    if target.exists():
+        target.replace(sauvegarde)
+    try:
+        tmp.replace(target)
+    except Exception:
+        if sauvegarde.exists():
+            sauvegarde.replace(target)
+        raise
+    shutil.rmtree(sauvegarde, ignore_errors=True)
+
+
+def _write_rib_depuis_elements(
+    settings: Settings,
+    elements_target: Path,
+    tmp: Path,
+    day: date,
+    collector: str,
+    rib_names: list[str],
+) -> int:
+    """Dérive ``rib_snapshots`` du curé déjà écrit : un seul parsing MRT (O4).
+
+    Les enregistrements RIB archivés dans ``bgp_elements`` sont exactement ceux
+    que le second parcours réécrivait, aux colonnes près. La seule perte
+    possible serait un v6 écarté par ``drop_ipv6`` : l'appelant se replie alors
+    sur le parsing historique.
+    """
+    import duckdb
+
+    snapshot = datetime.combine(day, datetime.min.time())
+    noms = ", ".join("'" + nom.replace("'", "''") + "'" for nom in sorted(set(rib_names)))
+    tmp.mkdir(parents=True, exist_ok=True)
+    destination = tmp / "part-00000.parquet"
+    requete = f"""
+        COPY (
+            SELECT
+                coalesce(ts, TIMESTAMP '{snapshot:%Y-%m-%d %H:%M:%S}') AS snapshot_ts,
+                collector,
+                CAST(peer_asn AS UINTEGER) AS peer_asn,
+                prefix,
+                CAST(prefix_ip_version AS UTINYINT) AS prefix_ip_version,
+                CAST(prefix_len AS UTINYINT) AS prefix_len,
+                CAST(origin_asn AS UINTEGER) AS origin_asn,
+                CAST(as_path_dedup AS UINTEGER[]) AS as_path_dedup,
+                CAST(as_path_len AS USMALLINT) AS as_path_len
+            FROM read_parquet(
+                '{elements_target / "*.parquet"!s}', union_by_name = true
+            )
+            WHERE elem_type IN ('A', 'R')
+              AND source_file IN ({noms})
+        ) TO '{destination!s}' (
+            FORMAT PARQUET,
+            COMPRESSION {settings.etl.compression.upper()}
+        )
+    """
+    with duckdb.connect() as connection:
+        connection.execute(requete)
+        rows = connection.execute(
+            f"SELECT count(*) FROM read_parquet('{destination!s}')"
+        ).fetchone()
+    return int(rows[0]) if rows is not None else 0
+
+
 def _write_rib(
     settings: Settings, day: date, collector: str, synthetic: bool
 ) -> _PartitionWrite | None:
@@ -569,7 +639,29 @@ def _write_rib(
     tmp = target.parent / f".{target.name}.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
 
-    if not synthetic and len(rib_files) > 1:
+    rows_written: int | None = None
+    if not synthetic:
+        # O4 : les éléments RIB sont déjà dans ``bgp_elements``. On les projette
+        # au lieu de reparcourir les MRT. ``drop_ipv6`` écarterait des v6 que le
+        # second parcours conservait : dans ce cas seulement, repli historique.
+        elements_target = partition_path(
+            settings.curated_dir, "bgp_elements", date=day.isoformat(), collector=collector
+        )
+        if (
+            not getattr(settings.etl, "drop_ipv6", False)
+            and rib_files
+            and any(elements_target.glob("*.parquet"))
+        ):
+            rows_written = _write_rib_depuis_elements(
+                settings,
+                elements_target,
+                tmp,
+                day,
+                collector,
+                [path.name for path, _ in rib_files],
+            )
+
+    if rows_written is None and not synthetic and len(rib_files) > 1:
         parser = _parser_for(settings, collector)
         snapshot = datetime.combine(day, datetime.min.time())
         taches = [
@@ -587,7 +679,7 @@ def _write_rib(
         ]
         with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
             rows_written = sum(pool.map(_worker_rib, taches))
-    else:
+    elif rows_written is None:
         with ParquetBatchWriter(
             tmp,
             RIB_SNAPSHOT_SCHEMA,
@@ -626,8 +718,7 @@ def _write_rib(
         shutil.rmtree(tmp, ignore_errors=True)
         return None
 
-    shutil.rmtree(target, ignore_errors=True)
-    tmp.replace(target)
+    _publier_partition(tmp, target)
     return _PartitionWrite(
         "rib_snapshots",
         target,
