@@ -222,22 +222,23 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
       borné). Chaque consommateur filtre ensuite (`origin_asn` non nul, `peers >= seuil`)
       sans refaire l'agrégation.
 - [x] Construire la base une seule fois, en conservant le pushdown lazy le plus longtemps
-      possible : `DetectionContext.announcement_base()` agrège `elements` en streaming
-      au premier accès, puis sert la même trame en mémoire.
-- [x] Faire consommer la base aux seuls détecteurs strictement équivalents :
-      `moas`, `subprefix`, `rpki_invalid`, `bogon`. MOAS n'agrège plus que son
-      échantillon de chemins, limité aux préfixes multi-origines ; bogon récupère les
-      collecteurs de la base au lieu d'une seconde passe. `churn_spike` garde son
-      agrégation horaire séparée.
+      possible (essai `DetectionContext.announcement_base()`, **retiré** après mesure).
+- [x] Faire consommer la base aux seuls détecteurs strictement équivalents (essai
+      `moas`, `subprefix`, `rpki_invalid`, `bogon`, **retiré** après mesure).
 - [x] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif
-      (synthétique : pic RSS 367 → 365 Mo, aucun surcoût ; run cloud à faire).
-- [x] Ajouter `tests/test_detection_base_partagee.py` et la comparaison
-      événement-par-événement (7 tests : agrégats identiques, cache unique, bogon,
-      MOAS, sous-préfixe, RPKI invalide, churn hors base).
-- [ ] Benchmark synthétique reproductible et mesure dans le run cloud :
-      `scripts/bench/benchmark_detection_base.py` donne un gain médian de `2,4` à `3,1`
-      sur l'agrégation d'annonces selon la taille ; la mesure de détection réelle
-      reste à faire dans un run cloud.
+      (synthétique : pic RSS 367 → 365 Mo, aucun surcoût).
+- [x] Ajouter les tests d'équivalence de la base (7 tests, verts) puis les retirer avec
+      l'essai.
+- [x] Benchmark synthétique reproductible et mesure dans le run cloud :
+      **échec du critère de performance**. Le benchmark synthétique montrait un gain
+      `2,4`–`3,1` sur l'agrégation seule, mais le run réel `47568080692` (même
+      équivalence, aucun écart nouveau) donne : `moas` 30 → 344 s, `bogon` 132 → 25 s,
+      `churn` 1 818 → 2 324 s, `visibility` 906 → 1 133 s. Total détection ~2 886 →
+      ~3 826 s, **~30 % plus lent**. La base agrège des colonnes coûteuses (listes de
+      collecteurs, annonces) pour tous les couples alors que MOAS ne faisait qu'un
+      comptage étroit par préfixe et bogon n'agrégeait les collecteurs que pour ses
+      rares candidats ; de plus elle reste en mémoire pendant le churn.
+      **O1 abandonné**, chemin de référence conservé (critère du plan).
 
 ## Critères d'acceptation et d'abandon
 
@@ -315,4 +316,5 @@ expliquées par l'enrichissement (colonnes volatiles ou rétrogradation document
 | 2026-12-05 | Échantillon de chemins rétabli | Le tri `unique().sort()` changeait l'échantillon de chemins, donc le verdict anycast : retour à l'échantillon de référence. Journal ciblé `ABRIP_MOAS_DEBUG_PREFIXES` (inactif par défaut) traçant origines, pairs et raison d'écartement. | Relancer la comparaison avec diagnostic |
 | 2026-12-05 | Verdict `47550711464` | Toujours `different` avec les mêmes 2 écarts : événements `522` paires (`dataplane_verdict` seul), incidents `2` paires. Diagnostic MOAS : `211.25.164.0/24` et `211.25.165.0/24` ont AS9930 (6 annonces, 1 pair) et AS65295 (6 annonces, 2 pairs). Le départage déterministe retient AS65295 comme habituelle, donc AS9930 (1 pair) est écartée par `min_peers` ; la référence retenait AS9930, donc AS65295 (2 pairs) passait. L'échantillon de chemins n'était pas la cause. | Trancher le départage |
 | 2026-12-05 | Décision départage MOAS | Départage `(annonces, pairs, origine)` conservé : déterministe, et il écarte le candidat le moins attesté, ce qui correspond à l'intention de `min_peers`. Les `2` incidents divergents (sur `1 922 471`) sont documentés comme écart assumé ; les `522` paires d'événements ne diffèrent que par `dataplane_verdict`, non reproductible par nature. | Figer la référence comme test de non-régression avec ces écarts connus |
-| 2026-12-05 | O1 : base partagée | `DetectionContext.announcement_base()` agrège une fois par `(préfixe, origine)` ; `moas`, `subprefix`, `rpki_invalid` et `bogon` la consomment, MOAS ne gardant que ses chemins sur les préfixes multi-origines. 7 tests d'équivalence ajoutés, benchmark synthétique `scripts/bench/benchmark_detection_base.py` : gain `2,4`–`3,1` sur l'agrégation, pic RSS inchangé (367 → 365 Mo). | Valider en CI (équivalence + durée réelle) |
+| 2026-12-05 | O1 : base partagée | `DetectionContext.announcement_base()` agrège une fois par `(préfixe, origine)` ; `moas`, `subprefix`, `rpki_invalid` et `bogon` la consomment, MOAS ne gardant que ses chemins sur les préfixes multi-origines. 7 tests d'équivalence ajoutés, benchmark synthétique : gain `2,4`–`3,1` sur l'agrégation, pic RSS inchangé (367 → 365 Mo). | Valider en CI (équivalence + durée réelle) |
+| 2026-12-05 | O1 mesuré en CI et abandonné | Run `47568080692` : équivalence conservée (mêmes écarts connus), mais `moas` 30 → 344 s, `bogon` 132 → 25 s, `churn` 1 818 → 2 324 s, `visibility` 906 → 1 133 s ; total ~2 886 → ~3 826 s (**~30 % plus lent**). La base paie des colonnes coûteuses pour tous les couples et reste en mémoire pendant le churn. | Revenir au chemin de référence (fait) |

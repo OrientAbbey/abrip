@@ -184,19 +184,24 @@ class MoasDetector(Detector):
 
     def detect(self, context: DetectionContext) -> list[Event]:
         min_peers = int(self.config.get("min_peers_per_origin", 2))
-        # O1 : les compteurs par (préfixe, origine) viennent de la base partagée.
-        base = context.announcement_base().filter(pl.col("origin_asn").is_not_null())
+        elements = context.elements.filter(
+            (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
+        )
 
         # Première passe volontairement étroite : seuls les préfixes annoncés
-        # par plusieurs origines peuvent produire un MOAS.
+        # par plusieurs origines peuvent produire un MOAS. Elle ne matérialise
+        # ni chemins ni listes de collecteurs, alors que l'agrégation complète
+        # sur toute la journée le faisait pour chaque couple (préfixe, origine),
+        # y compris ceux qui seront écartés juste après.
         log.info(
             "moas: préfixes multi-origines démarré",
             extra={"event": "moas_multi_prefixes_started"},
         )
         multi = (
-            base.group_by("prefix")
+            elements.group_by("prefix")
             .agg(origin_count=pl.col("origin_asn").n_unique())
             .filter(pl.col("origin_count") > 1)
+            .collect(engine="streaming")
         )
         log.info(
             "moas: préfixes multi-origines terminé (%d préfixes)",
@@ -206,20 +211,23 @@ class MoasDetector(Detector):
         if multi.is_empty():
             return []
 
-        # Seconde passe limitée aux préfixes retenus : seuls les chemins, dont
-        # MOAS seul a besoin, sont agrégés. Le semi-joint filtre avant le
+        # Seconde passe limitée aux préfixes retenus : les agrégations de
+        # listes (chemins, collecteurs) ne portent plus que sur les couples qui
+        # peuvent réellement devenir candidats. Le semi-joint filtre avant le
         # group_by, donc aucune ligne écartée n'est agrégée en mémoire.
         log.info(
             "moas: détail des couples démarré",
             extra={"event": "moas_details_started", "prefixes": multi.height},
         )
-        paths = (
-            context.elements.filter(
-                (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
-            )
-            .join(multi.lazy().select("prefix"), on="prefix", how="semi")
+        frame = (
+            elements.join(multi.lazy().select("prefix"), on="prefix", how="semi")
             .group_by(["prefix", "origin_asn"])
             .agg(
+                peers=pl.col("peer_asn").n_unique(),
+                collectors=pl.col("collector").unique(),
+                first_seen=pl.col("ts").min(),
+                last_seen=pl.col("ts").max(),
+                announcements=pl.len(),
                 # Chemins distincts, pour le filtre anycast (L6, filtre 3) :
                 # limité à quelques valeurs, la divergence se juge sur un
                 # échantillon, pas sur l'exhaustivité.
@@ -230,18 +238,16 @@ class MoasDetector(Detector):
             )
             .collect(engine="streaming")
         )
-        candidates = base.join(multi, on="prefix", how="inner").join(
-            paths, on=["prefix", "origin_asn"], how="left"
-        )
         log.info(
             "moas: détail des couples terminé (%d couples)",
-            candidates.height,
-            extra={"event": "moas_details_finished", "pairs": candidates.height},
+            frame.height,
+            extra={"event": "moas_details_finished", "pairs": frame.height},
         )
-        if candidates.is_empty():
+        if frame.is_empty():
             return []
 
         events: list[Event] = []
+        candidates = frame.join(multi, on="prefix", how="inner")
         # Diagnostic ciblé (comparaison de référence) : pour ces préfixes,
         # journaliser les origines agrégées et la décision prise pour chaque
         # challenger. Inactif par défaut.
@@ -430,7 +436,20 @@ class SubprefixDetector(Detector):
         min_extra = int(self.config.get("min_extra_specificity", 1))
         use_irr = bool(self.config.get("use_irr_fallback", True))
 
-        frame = context.announcement_base().filter(pl.col("origin_asn").is_not_null())
+        frame = (
+            context.elements.filter(
+                (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
+            )
+            .group_by(["prefix", "origin_asn"])
+            .agg(
+                peers=pl.col("peer_asn").n_unique(),
+                collectors=pl.col("collector").unique(),
+                first_seen=pl.col("ts").min(),
+                last_seen=pl.col("ts").max(),
+                announcements=pl.len(),
+            )
+            .collect(engine="streaming")
+        )
 
         events: list[Event] = []
         for row in frame.iter_rows(named=True):
@@ -561,8 +580,19 @@ class RpkiInvalidDetector(Detector):
             return []
         min_peers = int(self.config.get("min_peers", 3))
 
-        frame = context.announcement_base().filter(
-            pl.col("origin_asn").is_not_null() & (pl.col("peers") >= min_peers)
+        frame = (
+            context.elements.filter(
+                (pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null()
+            )
+            .group_by(["prefix", "origin_asn"])
+            .agg(
+                peers=pl.col("peer_asn").n_unique(),
+                collectors=pl.col("collector").unique(),
+                first_seen=pl.col("ts").min(),
+                last_seen=pl.col("ts").max(),
+            )
+            .filter(pl.col("peers") >= min_peers)
+            .collect(engine="streaming")
         )
 
         events: list[Event] = []
@@ -1276,9 +1306,16 @@ class BogonDetector(Detector):
     default_weight = 0.10
 
     def detect(self, context: DetectionContext) -> list[Event]:
-        # La base partagée porte déjà les collecteurs : plus de seconde passe
-        # sur les éléments pour les seuls candidats.
-        frame = context.announcement_base()
+        frame = (
+            context.elements.filter(pl.col("elem_type") == "A")
+            .group_by(["prefix", "origin_asn"])
+            .agg(
+                peers=pl.col("peer_asn").n_unique(),
+                first_seen=pl.col("ts").min(),
+                last_seen=pl.col("ts").max(),
+            )
+            .collect(engine="streaming")
+        )
 
         candidates: list[dict[str, Any]] = []
         for row in frame.iter_rows(named=True):
@@ -1297,16 +1334,45 @@ class BogonDetector(Detector):
                     "peers": int(row["peers"]),
                     "first_seen": row["first_seen"],
                     "last_seen": row["last_seen"],
-                    "collectors": sorted(set(row["collectors"])),
                     "reasons": reasons,
                 }
             )
         if not candidates:
             return []
 
+        # Les collecteurs ne sont récupérés que pour les candidats : les
+        # agrégats de tous les préfixes n'ont plus à porter une liste de
+        # collecteurs, qui gonflait inutilement la trame.
+        origin_key = pl.col("origin_asn").cast(pl.Utf8).fill_null("__null__")
+        keys = pl.DataFrame(
+            {
+                "prefix": [candidate["prefix"] for candidate in candidates],
+                "origin_key": [
+                    str(candidate["origin"]) if candidate["origin"] is not None else "__null__"
+                    for candidate in candidates
+                ],
+            }
+        )
+        collector_rows = (
+            context.elements.filter(pl.col("elem_type") == "A")
+            .with_columns(origin_key.alias("origin_key"))
+            .join(keys.lazy(), on=["prefix", "origin_key"], how="semi")
+            .group_by(["prefix", "origin_key"])
+            .agg(collectors=pl.col("collector").unique())
+            .collect(engine="streaming")
+        )
+        collectors_by_key = {
+            (row["prefix"], row["origin_key"]): sorted(set(row["collectors"]))
+            for row in collector_rows.iter_rows(named=True)
+        }
+
         events: list[Event] = []
         for candidate in candidates:
-            collectors = candidate["collectors"]
+            key = (
+                candidate["prefix"],
+                str(candidate["origin"]) if candidate["origin"] is not None else "__null__",
+            )
+            collectors = collectors_by_key.get(key, [])
             events.append(
                 self.build_event(
                     context=context,

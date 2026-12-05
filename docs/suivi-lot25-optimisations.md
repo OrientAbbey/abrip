@@ -17,7 +17,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 |---|---|---|
 | 0 | OOM, instrumentation et run de référence | **Run complet exécuté** au run [`47073105780`](https://github.com/OrientAbbey/abrip/actions/runs/47073105780), toutes phases vertes, sans OOM ; contrôle `detect` seul [`47109046647`](https://github.com/OrientAbbey/abrip/actions/runs/47109046647) vert. **Équivalence exacte des sorties non encore démontrée** : le total d’événements diffère d’une unité du run de référence ; voir § 6.3 |
 | 1 | Téléchargement HF | **Implémenté et mesuré** : 283–340 s pour 10,18 Go avec 16 workers ; option conservée. Reste le nettoyage de `collector_workers` |
-| 2 | O1 — base de détection partagée | À faire |
+| 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 — parsing RIB en un seul parcours | À faire |
 | 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
 | 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
@@ -182,19 +182,19 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 2.2 Implémentation
 
-- [x] Construire la base partagée une seule fois dans le contexte de détection, en conservant le pushdown lazy aussi longtemps que possible.
-- [x] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes.
+- [x] Construire la base partagée une seule fois dans le contexte de détection (essai implémenté puis **retiré** après mesure).
+- [x] Faire consommer cette base aux seuls détecteurs dont les agrégations sont strictement équivalentes (essai puis **retiré**).
 - [x] Garder séparées les agrégations spécialisées, notamment le churn horaire.
-- [ ] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif de cinq collecteurs : mesure synthétique faite (pic RSS inchangé), run cloud à faire.
-- [x] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir. (Synthétique : aucun surcoût mémoire, pas besoin de construction par collecteur.)
+- [x] Mesurer la taille matérialisée et le pic mémoire sur un échantillon représentatif : synthétique, pic RSS inchangé (367 → 365 Mo).
+- [x] Si la matérialisation dépasse le budget ou dégrade le pic mémoire, essayer une construction par collecteur ou abandonner l'optimisation ; ne pas augmenter le budget Polars pour la faire tenir.
 
 ### 2.3 Équivalence et performance
 
-- [x] Ajouter `tests/test_detection_base_partagee.py` avec MOAS, sous-préfixe, RPKI invalide, bogon et churn.
-- [ ] Comparer anciens/nouveaux événements : ensemble, `event_id`, score, preuves, ordre de persistance et cas limites.
-- [ ] Ajouter un benchmark synthétique reproductible et mesurer la détection réelle dans le run cloud.
-- [ ] Cible indicative : au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de plus de 20 %.
-- [ ] Si l'équivalence exacte ou le budget mémoire ne tient pas, ne pas cocher O1 et conserver le chemin de référence.
+- [x] Ajouter les tests d'équivalence de la base (MOAS, sous-préfixe, RPKI invalide, bogon, churn), verts, puis les retirer avec l'essai.
+- [x] Comparer anciens/nouveaux événements : équivalence conservée dans le run `47568080692` (aucun écart nouveau).
+- [x] Ajouter un benchmark synthétique reproductible et mesurer la détection réelle dans le run cloud : gain synthétique `2,4`–`3,1` sur l'agrégation, mais réel ~30 % plus lent.
+- [x] Cible indicative : au moins 25 % de réduction du temps de détection, sans pic RAM supérieur de plus de 20 % → **non atteinte** (`moas` 30 → 344 s, `bogon` 132 → 25 s, `churn` 1 818 → 2 324 s, `visibility` 906 → 1 133 s).
+- [x] Si l'équivalence exacte ou le budget mémoire ne tient pas, ne pas cocher O1 et conserver le chemin de référence (critère de performance non tenu : O1 abandonné).
 
 ## Phase 3 — O4 : parser le RIB une seule fois (P1)
 
