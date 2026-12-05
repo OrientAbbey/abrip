@@ -211,7 +211,7 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 - [x] Étendre `tests/test_curate_rib.py` : pas de MRT réel dans le dépôt, l'équivalence projection/parsing historique est vérifiée sur une partition d'éléments synthétique et un parseur témoin (colonnes, lignes, contenu et `snapshot_ts` identiques, types compris).
 - [x] Ajouter un test d'échec simulé : aucune sortie partielle n'est publiée et l'ancienne partition est conservée.
 - [x] Comparer les contenus indépendamment de l'ordre : comparaison triée champ par champ, projection vs parsing historique.
-- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 % (mesure cloud à faire).
+- [ ] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 % (mesure cloud à faire : les MRT bruts des journées déjà curées ne sont plus conservés, il faut une journée fraîche ; base legacy mesurée le 2026-11-28 sur rrc19 : `rib_s=322,885 s`).
 - [x] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu : second appel de `_write_rib` et comparaison du contenu.
 
 ## Phase 4 — O2 : vectoriser `subhour_withdrawal` (P1)

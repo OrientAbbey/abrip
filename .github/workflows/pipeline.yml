@@ -56,6 +56,11 @@ on:
         description: "Préfixes MOAS à journaliser en détail (séparés par des virgules, diagnostic)"
         required: false
         default: ""
+      rib_measure_legacy:
+        description: "Mesurer O4 : rejouer aussi le second parcours MRT et comparer durées/contenu"
+        required: false
+        type: boolean
+        default: false
 
 # Deux déclenchements rapprochés (cron + manuel) ne doivent pas se chevaucher :
 # ils écriraient les mêmes partitions du dataset HF.
@@ -433,6 +438,7 @@ jobs:
       COMPARE_DETECTION_REFERENCE: ${{ inputs.compare_detection_reference }}
       DETECTION_REFERENCE_REVISION: ${{ inputs.detection_reference_revision }}
       ABRIP_MOAS_DEBUG_PREFIXES: ${{ inputs.moas_debug_prefixes }}
+      ABRIP_RIB_MEASURE_LEGACY: ${{ inputs.rib_measure_legacy }}
     steps:
       - uses: actions/checkout@v7
 

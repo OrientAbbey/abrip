@@ -8,6 +8,7 @@ autorise à relancer le pipeline sans réfléchir après un incident.
 from __future__ import annotations
 
 import gc
+import os
 import shutil
 import time
 from collections import defaultdict
@@ -613,6 +614,127 @@ def _write_rib_depuis_elements(
     return int(rows[0]) if rows is not None else 0
 
 
+def _ecrire_rib_historique(
+    settings: Settings,
+    rib_files: list[tuple[Path, str]],
+    collector: str,
+    day: date,
+    tmp: Path,
+    synthetic: bool,
+) -> int:
+    """Second parcours MRT historique de ``rib_snapshots`` (référence de mesure)."""
+    if not synthetic and len(rib_files) > 1:
+        parser = _parser_for(settings, collector)
+        snapshot = datetime.combine(day, datetime.min.time())
+        taches = [
+            (
+                path,
+                collecteur,
+                parser,
+                tmp,
+                index,
+                min(settings.etl.batch_rows, _BATCH_WORKER),
+                settings.etl.compression,
+                snapshot,
+            )
+            for index, (path, collecteur) in enumerate(rib_files)
+        ]
+        with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
+            return sum(pool.map(_worker_rib, taches))
+
+    with ParquetBatchWriter(
+        tmp,
+        RIB_SNAPSHOT_SCHEMA,
+        batch_rows=settings.etl.batch_rows,
+        compression=settings.etl.compression,
+    ) as writer:
+        if synthetic:
+            from abrip.demo.generator import generate_rib
+
+            for hour in (0, 8, 16):
+                snapshot = datetime.combine(day, datetime.min.time()) + timedelta(hours=hour)
+                writer.extend(generate_rib(collector, snapshot))
+        else:
+            parser = _parser_for(settings, collector)
+            for path, _ in rib_files:
+                snapshot = datetime.combine(day, datetime.min.time())
+                for record in parser.parse(path, collector):
+                    if record["elem_type"] not in ("A", "R"):
+                        continue
+                    writer.add(
+                        {
+                            "snapshot_ts": record["ts"] or snapshot,
+                            "collector": collector,
+                            "peer_asn": record["peer_asn"],
+                            "prefix": record["prefix"],
+                            "prefix_ip_version": record["prefix_ip_version"],
+                            "prefix_len": record["prefix_len"],
+                            "origin_asn": record["origin_asn"],
+                            "as_path_dedup": record["as_path_dedup"],
+                            "as_path_len": record["as_path_len"],
+                        }
+                    )
+    return writer.rows_written
+
+
+def _empreinte_rib(path: Path) -> tuple[int, int]:
+    """Empreinte indépendante de l'ordre : nombre de lignes et somme des hash de ligne."""
+    import duckdb
+
+    motif = str(path / "*.parquet")
+    with duckdb.connect() as connection:
+        row = connection.execute(
+            f"""
+            SELECT count(*),
+                   coalesce(sum(hash(
+                       snapshot_ts, collector, peer_asn, prefix, prefix_ip_version,
+                       prefix_len, origin_asn, as_path_dedup, as_path_len
+                   )), 0)
+            FROM read_parquet('{motif}')
+            """
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), int(row[1])
+
+
+def _mesurer_rib_historique(
+    settings: Settings,
+    rib_files: list[tuple[Path, str]],
+    collector: str,
+    day: date,
+    tmp: Path,
+    target: Path,
+    *,
+    projection_seconds: float,
+    projection_rows: int,
+) -> None:
+    """Rejoue le chemin historique et journalise durées, lignes et empreintes."""
+    legacy_tmp = target.parent / f".{target.name}.legacy"
+    shutil.rmtree(legacy_tmp, ignore_errors=True)
+    depart = time.perf_counter()
+    legacy_rows = _ecrire_rib_historique(settings, rib_files, collector, day, legacy_tmp, False)
+    duree = time.perf_counter() - depart
+    projete = _empreinte_rib(tmp)
+    historique = _empreinte_rib(legacy_tmp)
+    shutil.rmtree(legacy_tmp, ignore_errors=True)
+    log.info(
+        "rib: mesure projection=%.3f s (%d lignes) historique=%.3f s (%d lignes) identique=%s",
+        projection_seconds,
+        projection_rows,
+        duree,
+        legacy_rows,
+        projete == historique,
+        extra={
+            "event": "rib_measurement",
+            "projection_seconds": round(projection_seconds, 3),
+            "projection_rows": projete[0],
+            "legacy_seconds": round(duree, 3),
+            "legacy_rows": legacy_rows,
+            "identical": projete == historique,
+        },
+    )
+
+
 def _write_rib(
     settings: Settings, day: date, collector: str, synthetic: bool
 ) -> _PartitionWrite | None:
@@ -652,6 +774,7 @@ def _write_rib(
             and rib_files
             and any(elements_target.glob("*.parquet"))
         ):
+            projection_depart = time.perf_counter()
             rows_written = _write_rib_depuis_elements(
                 settings,
                 elements_target,
@@ -660,59 +783,25 @@ def _write_rib(
                 collector,
                 [path.name for path, _ in rib_files],
             )
+            projection_seconds = time.perf_counter() - projection_depart
 
-    if rows_written is None and not synthetic and len(rib_files) > 1:
-        parser = _parser_for(settings, collector)
-        snapshot = datetime.combine(day, datetime.min.time())
-        taches = [
-            (
-                path,
-                collecteur,
-                parser,
-                tmp,
-                index,
-                min(settings.etl.batch_rows, _BATCH_WORKER),
-                settings.etl.compression,
-                snapshot,
-            )
-            for index, (path, collecteur) in enumerate(rib_files)
-        ]
-        with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
-            rows_written = sum(pool.map(_worker_rib, taches))
-    elif rows_written is None:
-        with ParquetBatchWriter(
+    projete = rows_written is not None
+    if rows_written is None:
+        rows_written = _ecrire_rib_historique(settings, rib_files, collector, day, tmp, synthetic)
+
+    # Mesure A/B explicite (comparaison de référence) : rejouer le second
+    # parcours MRT sur la même entrée pour comparer durées et contenu.
+    if projete and os.environ.get("ABRIP_RIB_MEASURE_LEGACY", "").lower() in {"1", "true", "yes"}:
+        _mesurer_rib_historique(
+            settings,
+            rib_files,
+            collector,
+            day,
             tmp,
-            RIB_SNAPSHOT_SCHEMA,
-            batch_rows=settings.etl.batch_rows,
-            compression=settings.etl.compression,
-        ) as writer:
-            if synthetic:
-                from abrip.demo.generator import generate_rib
-
-                for hour in (0, 8, 16):
-                    snapshot = datetime.combine(day, datetime.min.time()) + timedelta(hours=hour)
-                    writer.extend(generate_rib(collector, snapshot))
-            else:
-                parser = _parser_for(settings, collector)
-                for path, _ in rib_files:
-                    snapshot = datetime.combine(day, datetime.min.time())
-                    for record in parser.parse(path, collector):
-                        if record["elem_type"] not in ("A", "R"):
-                            continue
-                        writer.add(
-                            {
-                                "snapshot_ts": record["ts"] or snapshot,
-                                "collector": collector,
-                                "peer_asn": record["peer_asn"],
-                                "prefix": record["prefix"],
-                                "prefix_ip_version": record["prefix_ip_version"],
-                                "prefix_len": record["prefix_len"],
-                                "origin_asn": record["origin_asn"],
-                                "as_path_dedup": record["as_path_dedup"],
-                                "as_path_len": record["as_path_len"],
-                            }
-                        )
-        rows_written = writer.rows_written
+            target,
+            projection_seconds=projection_seconds,
+            projection_rows=rows_written,
+        )
 
     if not rows_written:
         shutil.rmtree(tmp, ignore_errors=True)

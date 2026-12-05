@@ -214,6 +214,31 @@ def test_projection_egale_le_parsing_historique(tmp_path, monkeypatch):
     assert par_projection.equals(par_parsing)
 
 
+def test_mesure_ab_rejoue_l_historique_et_compare(tmp_path, monkeypatch, caplog):
+    settings = _settings_rib(tmp_path, drop_ipv6=False)
+    _raw_rib_file(settings)
+    records = [{**_element(source_file=_RIB_FILE), "elem_type": "A"}]
+    _write_elements(settings, records)
+    appels: list[Any] = []
+
+    class _Temoin:
+        def parse(self, path: Any, collector: str) -> Any:
+            appels.append(path)
+            yield from records
+
+    # Le chemin O4 n'appelle pas le parseur ; seule la mesure doit le réveiller.
+    monkeypatch.setattr(curate_module, "_parser_for", lambda *_: _Temoin())
+    monkeypatch.setenv("ABRIP_RIB_MEASURE_LEGACY", "true")
+
+    with caplog.at_level("INFO"):
+        write = _write_rib(settings, _DAY, "rrc00", synthetic=False)
+
+    assert write is not None
+    assert appels, "le second parcours MRT aurait dû être rejoué pour la mesure"
+    mesures = [r for r in caplog.records if getattr(r, "event", None) == "rib_measurement"]
+    assert mesures and mesures[0].identical is True
+
+
 def test_publier_partition_conserve_l_ancienne_en_cas_d_echec(tmp_path):
     target = tmp_path / "part"
     target.mkdir()
