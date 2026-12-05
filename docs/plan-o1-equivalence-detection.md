@@ -137,8 +137,20 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
 
 **Conséquence du stockage à plat :** `events` étant cumulatif, la comparaison n'est
 valide que si le run candidat démarre du **même instantané d'événements** que la
-référence ; sinon la différence refléterait l'historique, pas le code. `incidents`
-étant réécrit à chaque run, sa comparaison est directement celle du run.
+référence ; sinon la différence refléterait l'historique, pas le code.
+
+`incidents` est réécrit **localement** à chaque run, mais la publication HF utilise
+`upload_folder` sans préfixe de remplacement : la table distante est l'**union de
+toutes les journées déjà publiées** (fichiers horodatés par un jeton de run). Le
+comparateur ne retient donc de la référence que les incidents dont `first_seen` tombe
+le jour comparé, et consigne les lignes écartées avec leur date.
+
+Deux colonnes d'événements ne sont pas reproductibles : `dataplane_verdict` et
+`dataplane_evidence`. Elles viennent de sources externes vivantes — `connectivity_ratio`
+de RIPE Atlas est interrogé **sans fenêtre temporelle** — et un verdict `contradicted`
+rétrograde un `critical` en `watch`. Le comparateur profile donc chaque écart : paires
+expliquées par l'enrichissement (colonnes volatiles ou rétrogradation documentée),
+écarts réels, et lignes non appariées.
 
 ## Étape 2 — Exécution CI et verdict
 
@@ -203,10 +215,14 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 - Les événements sont cumulatifs et fusionnés par `event_id` : comparer le fichier
   complet n'a de sens que si le run candidat part du même instantané initial ; sinon
   il faut isoler les événements du jour par `first_seen`/`run_id`.
-- Les incidents sont réécrits à chaque run : la révision de référence peut contenir
-  les incidents d'une **autre journée** si un run ultérieur a relancé la détection.
-  L'inventaire doit dater la dernière modification de `analytics/incidents` avant de
-  retenir une révision.
+- Les incidents sont réécrits **localement** à chaque run mais **fusionnés** dans HF :
+  la révision de référence contient donc les incidents de toutes les journées déjà
+  publiées. Le comparateur les cadre par `first_seen` ; un incident du même jour laissé
+  par un ancien run resterait visible comme ligne exclusive.
+- L'enrichissement `dataplane` n'est pas reproductible : RIPE Atlas mesure la
+  connectivité au moment de l'appel, IODA/Cloudflare peuvent être indisponibles. Un
+  verdict `contradicted` rétrograde un `critical` en `watch`, ce qui peut déplacer des
+  incidents. Ces écarts doivent être prouvés champ par champ, pas supposés.
 - Un run `analytics,detect` complet reste long (environ 1 h 20 pour l'agrégation) et
   peut dépasser les timeouts si le périmètre est élargi.
 
@@ -241,3 +257,8 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Amorçage corrigé | Premier dispatch annulé : recopier les événements de référence aurait masqué les suppressions (fusion par `event_id`). `amorcer_reference_detection.py` retire la journée de l'amorce et vide les incidents ; 6 tests | Relancer la comparaison |
 | 2026-12-04 | `run_id` exclu | `run_id` change à chaque run : le comparateur l'ignore pour les événements (3 tests ajoutés, 10 au total) | Relancer la comparaison |
 | 2026-12-05 | Comparaison lancée | Run [`47454274740`](https://github.com/OrientAbbey/abrip/actions/runs/47454274740) : `analytics,detect` sur `2026-11-20`, référence `ce2c71d21bb7…`, sans publication | Lire le rapport `comparison.json` |
+| 2026-12-05 | Verdict brut | `different` : événements `486` de référence seuls / `488` candidats seuls ; incidents `12 635` / `4` | Diagnostiquer les deux écarts séparément |
+| 2026-12-05 | Écart incidents expliqué | `1 935 103 − 1 922 471 = 12 632` = incidents du run du **2026-11-18** (`46292062928`, 13 815 événements / 12 632 incidents). `analytics/incidents` est **fusionné** dans HF (`upload_folder` sans remplacement) : 40 fichiers de référence contre 39 candidats. Aucun écart de détection. | Cadrer la référence incidents par `first_seen` |
+| 2026-12-05 | Écart événements expliqué en partie | Les deux runs enrichissent exactement **500** événements (`dataplane_max_events=500`) et subissent des échecs IODA (404/503). `connectivity_ratio` de RIPE Atlas est interrogé **sans fenêtre** : l'évidence, le verdict et parfois la sévérité (`contradicted` → `critical` devient `watch`) varient entre le 2026-12-03 et le 2026-12-05. | Profiler les 486 paires et identifier les 2 événements non appariés |
+| 2026-12-05 | Comparateur enrichi | Cadrage des incidents par journée, profil des colonnes divergentes, classification « enrichissement seul » / « rétrogradation documentée », échantillons des lignes non appariées ; 8 tests ajoutés (18 au total), `ruff` et `mypy` verts | Relancer la comparaison pour prouver champ par champ |
+

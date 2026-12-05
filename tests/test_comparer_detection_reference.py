@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -252,3 +253,259 @@ def test_comparaison_refuse_un_manifeste_d_une_autre_journee(tmp_path, module):
             manifest_path=manifest,
             temp_directory=tmp_path / "duckdb-temp",
         )
+
+
+def test_comparaison_incidents_ne_compare_que_la_journee(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    schema = pa.schema([("incident_id", pa.string()), ("first_seen", pa.timestamp("us"))])
+    pq.write_table(
+        pa.table(
+            {
+                "incident_id": ["i1", "old"],
+                "first_seen": [
+                    datetime(2026, 11, 20, 1, 0),
+                    datetime(2026, 11, 18, 1, 0),
+                ],
+            },
+            schema=schema,
+        ),
+        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {"incident_id": ["i1"], "first_seen": [datetime(2026, 11, 20, 1, 0)]},
+            schema=schema,
+        ),
+        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/incidents"]
+    assert report["result"] == "identical"
+    assert table["baseline_rows"] == 2
+    assert table["baseline_rows_compared"] == 1
+    assert table["baseline_rows_excluded"] == 1
+    assert table["baseline_excluded_dates"] == {"2026-11-18": 1}
+
+
+def test_comparaison_incidents_signale_un_manque_du_jour(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    schema = pa.schema([("incident_id", pa.string()), ("first_seen", pa.timestamp("us"))])
+    pq.write_table(
+        pa.table(
+            {
+                "incident_id": ["i1", "i2", "old"],
+                "first_seen": [
+                    datetime(2026, 11, 20, 1, 0),
+                    datetime(2026, 11, 20, 2, 0),
+                    datetime(2026, 11, 18, 1, 0),
+                ],
+            },
+            schema=schema,
+        ),
+        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {"incident_id": ["i1"], "first_seen": [datetime(2026, 11, 20, 1, 0)]},
+            schema=schema,
+        ),
+        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/incidents"]
+    assert report["result"] == "different"
+    assert table["baseline_rows_excluded"] == 1
+    assert table["baseline_only_rows"] == 1
+    assert table["candidate_only_rows"] == 0
+
+
+def test_comparaison_explique_un_ecart_d_enrichissement(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "dataplane_verdict": ["inconclusive"],
+                "dataplane_evidence": ['{"atlas_connected_ratio": 0.9}'],
+            }
+        ),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "dataplane_verdict": ["inconclusive"],
+                "dataplane_evidence": ['{"atlas_connected_ratio": 0.3}'],
+            }
+        ),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/events"]
+    assert report["result"] == "different"
+    assert report["explained_by_enrichment"] is True
+    diagnosis = table["diagnosis"]
+    assert diagnosis["paired"] is True
+    assert diagnosis["column_differences"] == {"dataplane_evidence": 1}
+    assert diagnosis["unpaired_baseline_rows"] == 0
+    assert diagnosis["unpaired_candidate_rows"] == 0
+    assert diagnosis["explained_by_enrichment"] is True
+
+
+def test_comparaison_explique_la_retrogradation_documentee(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "severity": ["watch"],
+                "dataplane_verdict": ["contradicted"],
+                "dataplane_evidence": ["{}"],
+            }
+        ),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "severity": ["critical"],
+                "dataplane_verdict": ["confirmed"],
+                "dataplane_evidence": ["{}"],
+            }
+        ),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert report["explained_by_enrichment"] is True
+    assert diagnosis["severity_changes"] == 1
+    assert diagnosis["severity_rule_violations"] == 0
+    assert diagnosis["explained_by_enrichment"] is True
+
+
+def test_comparaison_signale_une_ligne_non_appariee(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.5]}),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"event_id": ["e1", "e2"], "score": [0.5, 0.7]}),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert report["result"] == "different"
+    assert report["explained_by_enrichment"] is False
+    assert diagnosis["unpaired_candidate_rows"] == 1
+    assert diagnosis["unpaired_baseline_rows"] == 0
+    assert [sample["event_id"] for sample in diagnosis["unpaired_candidate_samples"]] == ["e2"]
+
+
+def test_comparaison_signale_un_ecart_non_explique(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.5]}),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.6]}),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert report["explained_by_enrichment"] is False
+    assert diagnosis["column_differences"] == {"score": 1}
+    assert diagnosis["difference_groups"] == [
+        {"columns": ["score"], "rows": 1, "explained_by_enrichment": False}
+    ]
+
+
+def test_comparaison_gere_les_colonnes_listes(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    schema = pa.schema(
+        [
+            ("event_id", pa.string()),
+            ("asns_involved", pa.list_(pa.uint32())),
+            ("collectors", pa.list_(pa.string())),
+            ("dataplane_evidence", pa.string()),
+        ]
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "asns_involved": [[1, 2]],
+                "collectors": [["rrc19"]],
+                "dataplane_evidence": ['{"atlas_connected_ratio": 0.9}'],
+            },
+            schema=schema,
+        ),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": ["e1"],
+                "asns_involved": [[1, 2]],
+                "collectors": [["rrc19"]],
+                "dataplane_evidence": ['{"atlas_connected_ratio": 0.4}'],
+            },
+            schema=schema,
+        ),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    diagnosis = report["tables"]["analytics/events"]["diagnosis"]
+    assert report["explained_by_enrichment"] is True
+    assert diagnosis["column_differences"] == {"dataplane_evidence": 1}
+
+
+def test_comparaison_n_explique_pas_un_ecart_hors_enrichissement(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "dataplane_evidence": ["{}"]}),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "dataplane_evidence": ['{"a": 1}']}),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"incident_id": ["i1"]}),
+        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
+    )
+    pq.write_table(
+        pa.table({"incident_id": []}),
+        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    assert report["tables"]["analytics/events"]["diagnosis"]["explained_by_enrichment"] is True
+    assert report["tables"]["analytics/incidents"]["matches"] is False
+    assert report["explained_by_enrichment"] is False
