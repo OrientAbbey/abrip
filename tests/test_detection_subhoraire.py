@@ -147,12 +147,26 @@ def test_vectorisation_equivaut_a_la_boucle_de_reference():
     context = _contexte(scenarios)
     detector = SubHourWithdrawalDetector(CONFIG)
 
-    assert _empreinte(detector.detect(context)) == _empreinte(_reference(detector, context))
+    obtenus = _empreinte(detector.detect(context))
+    assert obtenus, "le scénario aléatoire doit produire des incidents (non-vacuité)"
+    assert obtenus == _empreinte(_reference(detector, context))
 
 
 def test_vectorisation_equivaut_sur_origine_nulle_et_donnees_vides():
     detector = SubHourWithdrawalDetector(CONFIG)
-    vide = DetectionContext(start=JOUR, end=JOUR, elements=pl.DataFrame({"elem_type": []}).lazy())
+    vide = DetectionContext(
+        start=JOUR,
+        end=JOUR,
+        elements=pl.DataFrame(
+            {
+                "ts": pl.Series([], dtype=pl.Datetime("us")),
+                "prefix": pl.Series([], dtype=pl.String),
+                "origin_asn": pl.Series([], dtype=pl.UInt32),
+                "peer_asn": pl.Series([], dtype=pl.UInt32),
+                "elem_type": pl.Series([], dtype=pl.String),
+            }
+        ).lazy(),
+    )
     assert detector.detect(vide) == []
 
     rows = []

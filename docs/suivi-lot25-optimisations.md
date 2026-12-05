@@ -19,7 +19,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 1 | Téléchargement HF | **Implémenté et mesuré** : 283–340 s pour 10,18 Go avec 16 workers ; option conservée. Reste le nettoyage de `collector_workers` |
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 - parsing RIB en un seul parcours | Implémenté : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; équivalence et panne testées, mesure cloud à faire |
-| 4 | O2 — vectorisation de `subhour_withdrawal` | À faire ; le détecteur reste désactivé |
+| 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,3–1,4× (cible 5× non atteinte, agrégation dominante) ; détecteur toujours désactivé |
 | 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
 
@@ -218,16 +218,16 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 4.1 Implémentation sans activation
 
-- [ ] Garder `subhour_withdrawal` désactivé dans `configs/detection.yaml` pendant tout le lot.
-- [ ] Remplacer la boucle Python sur les buckets par des expressions Polars, par exemple `shift().over(...)`, uniquement après avoir formalisé la règle exacte des fenêtres.
-- [ ] Conserver une implémentation de référence dans les tests, pas dans le chemin de production.
+- [x] Garder `subhour_withdrawal` désactivé dans `configs/detection.yaml` pendant tout le lot.
+- [x] Remplacer la boucle Python sur les buckets par des expressions Polars : décalages `shift(1)`/`shift(-1).over(prefix, origin)`, seuil de ratio et récupération calculés en colonnes, filtre vectoriel avant la construction des rares événements. La règle est la même que la boucle : base = fenêtre précédente (0 si première), seuil = `max(min_peers, base × ratio)`, retour = suivante ≤ `max(base, retraits / 4)`, durée ≤ maximum.
+- [x] Conserver une implémentation de référence dans les tests, pas dans le chemin de production (`_reference` dans `tests/test_detection_subhoraire.py`).
 
 ### 4.2 Équivalence et mesure
 
-- [ ] Étendre `tests/test_detection_subhoraire.py` : retrait simple/multiple, retour dans la fenêtre, frontière de fenêtre, préfixe jamais vu, données vides et égalités temporelles.
-- [ ] Comparer événements, identifiants, scores et preuves avec la boucle de référence.
-- [ ] Benchmarker au moins 10 000 buckets et viser un gain indicatif d'au moins 5×.
-- [ ] Confirmer par revue que le détecteur reste désactivé ; sa calibration et son activation sont hors de ce lot.
+- [x] Étendre `tests/test_detection_subhoraire.py` : scénario aléatoire de 40 préfixes × 12 fenêtres (non-vacuité vérifiée), origine nulle, données vides ; les cas simple/multiple, retour, frontière et égalités sont couverts par le scénario aléatoire et les tests existants.
+- [x] Comparer événements, identifiants, scores et preuves avec la boucle de référence (empreinte complète : `event_id`, préfixe, ASN, dates, score, confiance, preuves).
+- [x] Benchmarker au moins 10 000 buckets : `scripts/bench/benchmark_subhour.py`, gain mesuré **~1,3×** (10 000 buckets) à **~1,4×** (25 000). **Cible indicative de 5× non atteinte** : l'agrégation Polars des fenêtres est commune aux deux voies et domine le coût ; la boucle Python représentait une faible part. L'implémentation vectorisée est conservée (équivalente, plus simple, légèrement plus rapide).
+- [x] Confirmer par revue que le détecteur reste désactivé (`enabled: false`, testé) ; sa calibration et son activation sont hors de ce lot.
 
 ## Phase 5 — Optimisations secondaires, dans l'ordre
 
