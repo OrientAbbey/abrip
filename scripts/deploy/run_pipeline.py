@@ -131,10 +131,7 @@ def _publier_avec_remplacement(
         )
 
     stale_paths = remote_paths - local_paths
-    operations = [
-        operation_delete(path_in_repo=path)
-        for path in sorted(stale_paths)
-    ]
+    operations = [operation_delete(path_in_repo=path) for path in sorted(stale_paths)]
     operations.extend(
         operation_add(
             path_in_repo=path.relative_to(root).as_posix(),
@@ -248,7 +245,9 @@ def etape_analytics(data_dir: Path, jour: str, collecteurs: list[str], **_contex
     run("analytics", "compute", "--from", jour, "--to", jour)
 
 
-def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> None:
+def telecharger_cache_stable_pairs(
+    data_dir: Path, repo_id: str, token: str, revision: str | None = None
+) -> None:
     """Récupère les petits caches journaliers avant la détection.
 
     Les runners GitHub sont éphémères : sans ce téléchargement, la fenêtre
@@ -257,6 +256,11 @@ def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> 
     (jour, préfixe, origine, collecteur), soit quelques dizaines de mégaoctets
     par jour — sans commune mesure avec les ``bgp_elements`` qu'il remplace. Un
     échec réseau ne doit jamais bloquer la détection.
+
+    ``revision`` épingle le cache à un commit HF explicite : sans cela on
+    téléchargerait la **tête** du dataset, qui bouge entre deux runs et rendrait
+    la détection non reproductible. Les appelants de comparaison épinglent la
+    révision de référence.
     """
     try:
         from huggingface_hub import snapshot_download
@@ -267,6 +271,7 @@ def telecharger_cache_stable_pairs(data_dir: Path, repo_id: str, token: str) -> 
             local_dir=str(data_dir),
             allow_patterns=["analytics/stable_pairs/**"],
             token=token,
+            revision=revision,
         )
     except Exception as exc:  # réseau, jeton, dépôt vide : la détection continue
         print(f"cache stable_pairs indisponible: {exc}", flush=True)
@@ -292,11 +297,24 @@ def etape_detect(
     token: str,
     **_contexte: object,
 ) -> None:
-    telecharger_cache_stable_pairs(data_dir, repo_id, token)
+    telecharger_cache_stable_pairs(
+        data_dir,
+        repo_id,
+        token,
+        revision=(os.environ.get("DETECTION_REFERENCE_REVISION") or None)
+        if os.environ.get("COMPARE_DETECTION_REFERENCE") == "true"
+        else None,
+    )
     # La fenêtre de 14 jours du run suivant doit contenir la veille : on
     # mémorise la journée qui vient d'être curée. Réservé aux journées complètes,
     # sinon le cache partiel serait réutilisé à tort par un run sans filtre.
     chauffer = [] if collecteurs else ["--warm-stable-pairs"]
+    if os.environ.get("COMPARE_DETECTION_REFERENCE") == "true":
+        # Mode comparaison : neutraliser le filtre stable-pairs des deux côtés.
+        # La référence a été produite sans cache `stable_pairs`, filtre inactif ;
+        # le candidat ne doit pas, lui, filtrer sur son cache local ou HF.
+        os.environ["ABRIP_MOAS_DISABLE_STABLE_ORIGINS"] = "true"
+        chauffer = []
     run("detect", "run", "--from", jour, "--to", jour, *notifier, *chauffer)
 
 

@@ -277,6 +277,11 @@ def _compute_stable_pairs(
     """
     if not moas_config.get("ignore_stable_origins", True):
         return frozenset()
+    # Neutralisation explicite (tests d'équivalence déterministes) : aucune
+    # paire « stable », donc le filtre L6 est inactif. `ignore_stable_origins`
+    # reste vrai dans la configuration, `is_stable_origin` rend simplement faux.
+    if os.environ.get("ABRIP_MOAS_DISABLE_STABLE_ORIGINS", "").lower() in {"1", "true", "yes"}:
+        return frozenset()
     lookback_days = int(moas_config.get("stability_lookback_days", 14))
     min_days = int(moas_config.get("stability_min_days_seen", 3))
     lookback_end = start - timedelta(days=1)

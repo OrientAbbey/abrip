@@ -374,6 +374,29 @@ def _fetch_samples(
     ]
 
 
+def _fetch_paired_difference_samples(
+    connection: duckdb.DuckDBPyConnection,
+    join: str,
+    columns: list[str],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Échantillon des paires appariées dont au moins une colonne diverge."""
+    differing = " OR ".join(
+        f"b.{_quote_identifier(column)} IS DISTINCT FROM c.{_quote_identifier(column)}"
+        for column in columns
+    )
+    selected_b = ", ".join(f"b.{_quote_identifier(column)}" for column in columns)
+    selected_c = ", ".join(f"c.{_quote_identifier(column)}" for column in columns)
+    query = f"SELECT {selected_b}, {selected_c} FROM {join} WHERE {differing} LIMIT {limit}"
+    rows = connection.execute(query).fetchall()
+    names_b = [f"baseline_{column}" for column in columns]
+    names_c = [f"candidate_{column}" for column in columns]
+    names = names_b + names_c
+    return [
+        {name: _jsonable(value) for name, value in zip(names, row, strict=True)} for row in rows
+    ]
+
+
 def _samples_from_paths(paths: list[Path], limit: int) -> list[dict[str, Any]]:
     if not paths:
         return []
@@ -650,6 +673,9 @@ def _profile_differences(
         "severity_changes": severity_changes,
         "severity_rule_violations": severity_rule_violations,
         "explained_by_enrichment": explained,
+        "difference_samples": _fetch_paired_difference_samples(
+            connection, join, columns, _MAX_SAMPLES
+        ),
         "near_matches": near_matches,
         "unpaired_baseline_samples": _fetch_samples(
             connection, "diff_baseline", "diff_candidate", columns, key, _MAX_SAMPLES
