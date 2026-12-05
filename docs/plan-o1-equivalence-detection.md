@@ -123,6 +123,8 @@ Réutiliser l'approche streaming de `scripts/deploy/comparer_curation_reference.
       de chaque table :
       - ensembles complets de lignes (donc `event_id` / `incident_id` inclus) ;
       - tous les champs métier (score, confiance, preuves, dates, collecteurs, type) ;
+      - `run_id` exclu des événements : métadonnée d'exécution, elle change à chaque
+        run sans changer l'événement (les incidents n'en ont pas) ;
       - comptages et lignes exclusives de chaque côté ;
       - `EXCEPT ALL` par lots après dispatch par hash de ligne, avec validation
         SHA-256 quand les fichiers sont identiques.
@@ -237,3 +239,4 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Inventaire HF | 118 commits ; `analytics/events`/`incidents` changent à `cef1e4ee7baf` (2026-12-03 12:29:45), publication de `47073105780` ; plus aucun changement ensuite | Retenir `ce2c71d21bb7` comme référence |
 | 2026-12-04 | Révision de comparaison | `ce2c71d21bb7` (manifeste du 12:30:37) : sorties de `47073105780` + curation exacte qu'il a consommée | Lancer `analytics,detect` avec `compare_detection_reference=true` |
 | 2026-12-04 | Amorçage corrigé | Premier dispatch annulé : recopier les événements de référence aurait masqué les suppressions (fusion par `event_id`). `amorcer_reference_detection.py` retire la journée de l'amorce et vide les incidents ; 6 tests | Relancer la comparaison |
+| 2026-12-04 | `run_id` exclu | `run_id` change à chaque run : le comparateur l'ignore pour les événements (3 tests ajoutés, 10 au total) | Relancer la comparaison |

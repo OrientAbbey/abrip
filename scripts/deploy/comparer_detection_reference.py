@@ -10,6 +10,10 @@ stockées à plat (``analytics/events/*.parquet``) et non partitionnées par dat
 ``events`` est un fichier cumulatif fusionné par ``event_id``, ``incidents`` est
 réécrit à chaque exécution. La comparaison porte donc sur l'ensemble des fichiers de
 chaque table ; la date sert uniquement de libellé et de contrôle du manifeste.
+
+``run_id`` est une métadonnée d'exécution, pas un champ métier : deux runs corrects
+produisent des identifiants de run différents pour des événements identiques. La
+colonne est donc exclue de la comparaison des événements (les incidents n'en ont pas).
 """
 
 from __future__ import annotations
@@ -34,6 +38,8 @@ import pyarrow.parquet as pq
 
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TABLES = ("analytics/events", "analytics/incidents")
+# Colonnes d'exécution : elles changent à chaque run sans changer l'événement.
+_COLONNES_IGNOREES = {"analytics/events": frozenset({"run_id"})}
 _MEMORY_LIMIT = "4GB"
 _TEMP_LIMIT = "4GB"
 _TEMP_LIMIT_BYTES = 4 * 1024**3
@@ -310,6 +316,7 @@ def compare(
         base_rows = _row_count(base_files)
         candidate_rows = _row_count(candidate_files)
         details = {"bucket_count": 0, "largest_bucket_rows": 0}
+        ignored = _COLONNES_IGNOREES.get(table, frozenset())
 
         if base_schema != candidate_schema:
             base_only = base_rows
@@ -325,7 +332,11 @@ def compare(
             base_only, candidate_only = base_rows, 0
             method = "bucketed_except_all"
         else:
-            columns = list(pq.ParquetFile(base_files[0]).schema_arrow.names)
+            columns = [
+                name
+                for name in pq.ParquetFile(base_files[0]).schema_arrow.names
+                if name not in ignored
+            ]
             base_only, candidate_only, details = _bucketed_differences(
                 base_files,
                 candidate_files,
@@ -339,6 +350,7 @@ def compare(
         tables[table] = {
             "matches": base_schema == candidate_schema and base_only == candidate_only == 0,
             "method": method,
+            "ignored_columns": sorted(ignored),
             "baseline_files": len(base_files),
             "candidate_files": len(candidate_files),
             "baseline_bytes": _size(base_files),

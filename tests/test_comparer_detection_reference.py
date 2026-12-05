@@ -178,6 +178,65 @@ def test_comparaison_detecte_un_champ_modifie(tmp_path, module):
     assert table["candidate_only_rows"] == 1
 
 
+def test_comparaison_ignore_le_run_id_des_evenements(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.5], "run_id": ["run-a"]}),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.5], "run_id": ["run-b"]}),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/events"]
+    assert report["result"] == "identical"
+    assert table["ignored_columns"] == ["run_id"]
+    assert table["method"] == "bucketed_except_all"
+
+
+def test_comparaison_detecte_un_champ_modifie_malgre_run_id_ignore(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.5], "run_id": ["run-a"]}),
+        _table(baseline, "analytics/events") / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table({"event_id": ["e1"], "score": [0.6], "run_id": ["run-b"]}),
+        _table(candidate, "analytics/events") / "part-00000.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/events"]
+    assert report["result"] == "different"
+    assert table["baseline_only_rows"] == 1
+    assert table["candidate_only_rows"] == 1
+
+
+def test_comparaison_ne_met_pas_run_id_hors_jeu_pour_les_incidents(tmp_path, module):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    pq.write_table(
+        pa.table({"incident_id": ["i1"], "run_id": ["run-a"]}),
+        _table(baseline, "analytics/incidents") / "incidents-a.parquet",
+    )
+    pq.write_table(
+        pa.table({"incident_id": ["i1"], "run_id": ["run-b"]}),
+        _table(candidate, "analytics/incidents") / "incidents-b.parquet",
+    )
+
+    report = _compare(module, baseline, candidate)
+
+    table = report["tables"]["analytics/incidents"]
+    assert report["result"] == "different"
+    assert table["ignored_columns"] == []
+
+
 def test_comparaison_refuse_un_manifeste_d_une_autre_journee(tmp_path, module):
     baseline = tmp_path / "baseline"
     candidate = tmp_path / "candidate"
