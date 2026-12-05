@@ -483,21 +483,9 @@ jobs:
       - name: "0/4c Amorcer les événements de référence"
         if: ${{ inputs.compare_detection_reference }}
         run: |
-          set -euo pipefail
-          REFERENCE="$RUNNER_TEMP/detection-reference/analytics"
-          DATA="$ABRIP_DATA_DIR/analytics"
-          if [ -z "$(find "$REFERENCE/events" -maxdepth 1 -name '*.parquet' -print -quit)" ]; then
-            echo "Aucun événement de référence téléchargé : comparaison impossible."
-            exit 1
-          fi
-          # Événements : fichier cumulatif, on part exactement de la référence.
-          rm -rf "$DATA/events"
-          mkdir -p "$DATA/events"
-          cp "$REFERENCE/events/"*.parquet "$DATA/events/"
-          # Incidents : réécrits à chaque run, on part d'un répertoire vide.
-          rm -rf "$DATA/incidents"
-          mkdir -p "$DATA/incidents"
-          echo "Événements de référence amorcés : $(find "$DATA/events" -name '*.parquet' | wc -l) fichier(s)."
+          uv run --locked python scripts/deploy/amorcer_reference_detection.py \
+            --reference-root "$RUNNER_TEMP/detection-reference" \
+            --destination-root "$ABRIP_DATA_DIR" --date "$JOUR"
 
       - name: "1/4 Indicateurs"
         if: ${{ contains(env.STAGES, 'analytics') }}

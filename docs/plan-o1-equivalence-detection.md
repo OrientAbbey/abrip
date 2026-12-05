@@ -148,10 +148,14 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
       (`--revision`) : le run candidat rejoue ainsi la curation, les référentiels et
       l'historique analytics exactement tels que publiés, sans dépendre de la tête HF.
 - [ ] Télécharger la référence analytics/détection de la révision retenue.
-- [ ] Amorcer le run candidat avec les **événements** de référence (fichier cumulatif)
-      et vider `analytics/incidents` avant détection (fichier réécrit) : sinon la
-      comparaison mesurerait l'historique, ou passerait à tort si la détection
-      produisait zéro incident.
+- [ ] Amorcer le run candidat avec les **événements** de référence **privés de la
+      journée comparée** : la fusion par `event_id` conserve les événements de
+      référence non reproduits, donc recopier la journée telle quelle masquerait les
+      suppressions (le sens même de l'écart connu). Après détection, le fichier vaut
+      `(référence − jour) ∪ (jour recalculé)` et la comparaison avec la référence
+      complète détecte ajouts, modifications et **manques**. Vider `analytics/incidents`
+      avant détection (fichier réécrit) : sinon la comparaison mesurerait l'historique,
+      ou passerait à tort si la détection produisait zéro incident.
 - [ ] Rejouer `analytics,detect` sur `2026-11-20` avec la curation exacte.
 - [ ] Produire et conserver le rapport de comparaison en artefact.
 - [ ] Verdict :
@@ -211,6 +215,7 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 - `tests/test_inventorier_reference_detection.py` (tests de l'inventaire, livrés)
 - `scripts/deploy/comparer_detection_reference.py` (livré)
 - `scripts/deploy/telecharger_reference_detection.py` (livré)
+- `scripts/deploy/amorcer_reference_detection.py` (livré)
 - `scripts/deploy/telecharger_reference_curation.py` (réutilisé ou étendu)
 - `.github/workflows/pipeline.yml` (mode de comparaison)
 - `tests/test_comparer_detection_reference.py` (livré)
@@ -231,3 +236,4 @@ référence ; sinon la différence refléterait l'historique, pas le code. `inci
 | 2026-12-04 | Fusion #78 | `main` à `9e0fc51` ; CI verte ; outils de comparaison et mode CI disponibles | Inventaire HF sur 118 commits |
 | 2026-12-04 | Inventaire HF | 118 commits ; `analytics/events`/`incidents` changent à `cef1e4ee7baf` (2026-12-03 12:29:45), publication de `47073105780` ; plus aucun changement ensuite | Retenir `ce2c71d21bb7` comme référence |
 | 2026-12-04 | Révision de comparaison | `ce2c71d21bb7` (manifeste du 12:30:37) : sorties de `47073105780` + curation exacte qu'il a consommée | Lancer `analytics,detect` avec `compare_detection_reference=true` |
+| 2026-12-04 | Amorçage corrigé | Premier dispatch annulé : recopier les événements de référence aurait masqué les suppressions (fusion par `event_id`). `amorcer_reference_detection.py` retire la journée de l'amorce et vide les incidents ; 6 tests | Relancer la comparaison |

@@ -244,8 +244,10 @@ def test_reference_detection_est_opt_in_et_sans_publication():
     assert "telecharger_reference_detection.py" in telechargement["run"]
     assert "--max-gib 10" in telechargement["run"]
     assert telechargement["timeout-minutes"] == 30
-    assert 'rm -rf "$DATA/events"' in amorcage["run"]
-    assert 'rm -rf "$DATA/incidents"' in amorcage["run"]
+    assert "amorcer_reference_detection.py" in amorcage["run"]
+    assert '--date "$JOUR"' in amorcage["run"]
+    assert "--reference-root" in amorcage["run"]
+    assert "--destination-root" in amorcage["run"]
     assert "comparer_detection_reference.py" in comparaison["run"]
     assert comparaison["timeout-minutes"] == 45
     assert "--stage publish" not in comparaison["run"]
