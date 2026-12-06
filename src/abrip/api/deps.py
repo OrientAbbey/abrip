@@ -159,6 +159,9 @@ class DataAccess:
         con = getattr(self._local, "con", None)
         if con is None:
             con = duckdb.connect(database=":memory:")
+            # Par défaut DuckDB réclame ~80 % de la RAM : sur un hébergeur à
+            # 512 Mo, une requête distante tuait le processus (OOM Render).
+            con.execute("SET memory_limit = ?", [self.settings.api.duckdb_memory_limit])
             if self.remote_base is not None:
                 con.execute("INSTALL httpfs")
                 con.execute("LOAD httpfs")

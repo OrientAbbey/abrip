@@ -64,6 +64,15 @@ class TestCSP:
         assert response.status_code == 200
         assert "content-security-policy" not in response.headers
 
+    def test_head_sur_la_racine_repond_200(self, client_avec_spa):
+        # Render sonde le port avec un HEAD / : un 405 est un faux signal.
+        response = client_avec_spa.head("/")
+        assert response.status_code == 200
+        assert response.content == b""
+
+    def test_head_sur_une_route_api_inconnue_repond_404(self, client_avec_spa):
+        assert client_avec_spa.head("/api/inconnue").status_code == 404
+
 
 class TestCleApi:
     @pytest.fixture

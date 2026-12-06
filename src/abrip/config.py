@@ -163,6 +163,9 @@ class ApiSettings(BaseModel):
     # un peu plus long.
     prewarm: bool = False
     static_dir: str = "frontend/dist"
+    # Mémoire DuckDB par connexion de l'API. Sur un hébergeur à 512 Mo, une
+    # requête doit déborder sur disque plutôt que faire tuer le processus.
+    duckdb_memory_limit: str = "256MB"
 
 
 class AlertSettings(BaseModel):

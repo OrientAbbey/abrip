@@ -28,9 +28,16 @@ router = APIRouter(tags=["système"])
 @router.get("/health", response_model=Health, summary="État du service et fraîcheur des données")
 def health(data: DataAccess = Depends(get_data_access)) -> Health:
     layers: list[LayerStatus] = []
+    # En mode distant, compter les lignes ouvrirait des milliers de fichiers HF
+    # à chaque sonde (l'hébergeur appelle /api/health toutes les 30 s) : le
+    # manifeste suffit à dire qu'une couche est présente.
+    distant = data.remote_base is not None
     for table in ("bgp_elements", "rib_snapshots", "events", "metric_visibility", "ref_asn"):
         if not data.exists(table):
             layers.append(LayerStatus(name=table, present=False))
+            continue
+        if distant:
+            layers.append(LayerStatus(name=table, present=True))
             continue
         source = data.table(table)
         rows = data.scalar(f"SELECT count(*) FROM {source}")

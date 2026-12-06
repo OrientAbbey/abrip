@@ -182,6 +182,8 @@ Si tu lances manuellement le workflow, les champs `from` et `to` sont facultatif
 
 `ABRIP_API__RATE_LIMIT_PER_MINUTE=120` et `ABRIP_LOG_LEVEL=INFO` sont déjà positionnés par le blueprint.
 
+Sur 512 Mo, l'API borne DuckDB : `ABRIP_API__DUCKDB_MEMORY_LIMIT` (défaut `256MB`) fait déborder les requêtes sur disque au lieu de tuer le processus. `/api/health` est volontairement léger en mode distant (présence des couches d'après le manifeste, sans compter les lignes) : l'hébergeur l'appelle toutes les 30 s, et compter les lignes ouvrirait des milliers de fichiers HF.
+
 ### 9.4 Premier remplissage du dataset
 
 1. GitHub → onglet **Actions** → workflow **Pipeline données** → **Run workflow**. Laisse les dates vides pour les 7 derniers jours, ou saisis une plage.

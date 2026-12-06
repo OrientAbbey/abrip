@@ -320,10 +320,13 @@ def _mount_frontend(app: FastAPI, settings: Settings) -> None:
 
     root = static_dir.resolve()
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    async def spa(full_path: str):
+    async def spa(full_path: str, request: Request) -> Response:
         if full_path.startswith("api"):
             return _error(404, "not_found", f"Route inconnue : /{full_path}")
+        if request.method == "HEAD":
+            # Sonde de port de l'hébergeur (Render fait un HEAD /) : un 200
+            # vide suffit, sans ouvrir de fichier.
+            return Response(status_code=200)
         # C1 — la route SPA ne sert jamais de fichier hors de frontend/dist : on
         # résout le chemin (le `..` décodé par Starlette est normalisé ici) puis
         # on vérifie le confinement avant de mettre un fichier en réponse.
@@ -331,6 +334,8 @@ def _mount_frontend(app: FastAPI, settings: Settings) -> None:
         if full_path and root in candidate.parents and candidate.is_file():
             return _spa_file(candidate)
         return _spa_file(index)
+
+    app.add_api_route("/{full_path:path}", spa, methods=["GET", "HEAD"], include_in_schema=False)
 
     log.info("frontend servi depuis %s", static_dir)
 

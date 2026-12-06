@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 from abrip.analytics.precompute import ASN_PREFIX_STATS
 from abrip.api.deps import DataAccess, DataUnavailable
@@ -95,3 +96,50 @@ def test_mode_local_reste_identique():
     data = DataAccess(settings)
     assert data.remote_base is None
     assert data.table("bgp_elements").startswith("read_parquet('")
+
+
+def _mib(valeur: str) -> float:
+    nombre, unite = valeur.split()
+    facteurs = {"B": 1 / 1024**2, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}
+    return float(nombre) * facteurs[unite]
+
+
+def test_connexion_bornee_en_memoire():
+    settings = get_settings().model_copy(deep=True)
+    settings.api.duckdb_memory_limit = "64MB"
+    data = DataAccess(settings)
+
+    limite = data._connection().execute("SELECT current_setting('memory_limit')").fetchone()
+
+    assert limite is not None
+    assert _mib(limite[0]) <= 128
+
+
+def test_sante_distante_ne_lit_aucun_fichier():
+    from abrip.api.routers.system import health
+
+    settings = get_settings().model_copy(deep=True)
+    settings.remote_data_url = BASE
+    data = DataAccess(
+        settings,
+        manifest={
+            "bgp_elements": [f"{BASE}/curated/bgp_elements/date=2026-11-20/part-00000.parquet"],
+            "events": [f"{BASE}/analytics/events/part-00000.parquet"],
+        },
+    )
+
+    def _interdit(*_: Any, **__: Any) -> Any:
+        raise AssertionError("la sonde de santé ne doit pas interroger le stockage distant")
+
+    data.query = _interdit
+    data.scalar = _interdit
+
+    resultat = health(data)
+
+    assert resultat.status == "ok"
+    couches = {couche.name: couche for couche in resultat.layers}
+    assert couches["bgp_elements"].present
+    assert couches["bgp_elements"].rows is None
+    assert couches["events"].present
+    assert couches["events"].rows is None
+    assert not couches["rib_snapshots"].present
