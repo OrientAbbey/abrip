@@ -31,6 +31,22 @@ jobs:
       - name: Installer le projet
         run: uv sync --locked
 
+      - name: Télécharger les derniers fichiers CAIDA
+        # AS2Org (organisations) et AS Relationships sont publics sur
+        # publicdata.caida.org ; la synchronisation lit le fichier le plus récent
+        # déposé dans _staging.
+        run: |
+          mkdir -p "$ABRIP_DATA_DIR/reference/_staging/as-rel" "$ABRIP_DATA_DIR/reference/_staging/as-org"
+          AS_REL=$(curl -fsSL https://publicdata.caida.org/datasets/as-relationships/serial-2/ \
+            | grep -oE '[0-9]{8}\.as-rel2\.txt\.bz2' | sort -u | tail -1)
+          curl -fsSL "https://publicdata.caida.org/datasets/as-relationships/serial-2/$AS_REL" \
+            -o "$ABRIP_DATA_DIR/reference/_staging/as-rel/$AS_REL"
+          AS_ORG=$(curl -fsSL https://publicdata.caida.org/datasets/as-organizations/ \
+            | grep -oE '[0-9]{8}\.as-org2info\.txt\.gz' | sort -u | tail -1)
+          curl -fsSL "https://publicdata.caida.org/datasets/as-organizations/$AS_ORG" \
+            -o "$ABRIP_DATA_DIR/reference/_staging/as-org/$AS_ORG"
+          echo "as-rel=$AS_REL as-org=$AS_ORG"
+
       - name: Synchroniser les référentiels
         run: |
           uv run --locked abrip reference sync --sources "${{ inputs.sources }}"
