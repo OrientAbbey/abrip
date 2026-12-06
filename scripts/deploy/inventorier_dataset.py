@@ -114,9 +114,29 @@ def inventorier(repo: str, token: str) -> dict[str, Any]:
     return resumer(fichiers)
 
 
+def inventorier_compte(token: str) -> list[dict[str, Any]]:
+    """Taille de chaque dépôt du compte : le quota privé est global au compte."""
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    nom = api.whoami()["name"]
+    depots: list[dict[str, Any]] = []
+    for repo in api.list_datasets(author=nom):
+        try:
+            info = api.dataset_info(repo.id, files_metadata=True)
+            octets = sum(int(frere.size or 0) for frere in info.siblings)
+            depots.append({"repo": repo.id, "prive": bool(info.private), "octets": octets})
+        except Exception as exc:  # un dépôt inaccessible ne bloque pas l'inventaire
+            depots.append({"repo": repo.id, "erreur": type(exc).__name__})
+    return sorted(depots, key=lambda depot: -depot.get("octets", 0))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
+    parser.add_argument(
+        "--compte", action="store_true", help="inventorier aussi tous les dépôts du compte"
+    )
     parser.add_argument("--report", type=Path, default=Path("inventaire-dataset.json"))
     args = parser.parse_args()
     token = os.environ.get("HF_TOKEN")
@@ -124,10 +144,19 @@ def main() -> int:
         parser.error("HF_TOKEN doit être défini")
     try:
         rapport = inventorier(_validate_repo(args.repo), token)
+        if args.compte:
+            rapport["compte"] = inventorier_compte(token)
     except Exception as exc:  # le jeton n'est jamais affiché
         print(f"Inventaire impossible : {type(exc).__name__}", file=sys.stderr)
         return 1
     imprimer(rapport)
+    if rapport.get("compte"):
+        print("\nDépôts du compte :")
+        for depot in rapport["compte"]:
+            if "erreur" in depot:
+                print(f"  {depot['repo']:<45} erreur {depot['erreur']}")
+            else:
+                print(f"  {depot['repo']:<45} {_mo(depot['octets']):>10}  privé={depot['prive']}")
     args.report.write_text(json.dumps(rapport, indent=2, ensure_ascii=False), encoding="utf-8")
     return 0
 

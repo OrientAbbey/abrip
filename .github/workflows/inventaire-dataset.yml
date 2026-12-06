@@ -6,6 +6,11 @@ name: Inventaire dataset
 # dataset privé, l'inventaire tourne donc en CI.
 on:
   workflow_dispatch:
+    inputs:
+      compte:
+        description: "Inventorier aussi tous les dépôts du compte (quota global)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -24,8 +29,10 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
         run: |
+          ARGS=()
+          if [[ "${{ inputs.compte }}" == "true" ]]; then ARGS+=(--compte); fi
           uv run --with "huggingface_hub==2.5.0" python scripts/deploy/inventorier_dataset.py \
-            --repo "$HF_DATASET_REPO" \
+            --repo "$HF_DATASET_REPO" "${ARGS[@]}" \
             --report "$RUNNER_TEMP/inventaire-dataset.json"
 
       - name: Conserver l'inventaire
