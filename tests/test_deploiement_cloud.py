@@ -520,6 +520,9 @@ def test_publication_remplace_les_parquet_obsoletes_dans_un_seul_commit(
     target.mkdir(parents=True)
     current_file = target / "part-00000.parquet"
     current_file.write_bytes(b"new partition")
+    brut = root / "raw" / "rrc19" / "updates" / "date=2026-11-20" / "updates.0000.gz"
+    brut.parent.mkdir(parents=True)
+    brut.write_bytes(b"mrt brut re-telechargeable")
     prefix = "curated/bgp_elements/date=2026-11-20/collector=rrc19/"
 
     class Operation:

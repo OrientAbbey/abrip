@@ -96,12 +96,14 @@ def _publier_avec_remplacement(
     parent_commit = api.repo_info(  # type: ignore[attr-defined]
         repo_id=repo_id, repo_type="dataset"
     ).sha
+    # Le brut n'est jamais publié : il est volumineux, re-téléchargeable, et
+    # aucun consommateur ne le lit depuis HF (l'ingestion repart des miroirs).
     local_files = [
         path
         for path in sorted(root.rglob("*"))
         if path.is_file()
         and not path.is_symlink()
-        and not any(part in {".cache", ".git"} for part in path.relative_to(root).parts)
+        and not any(part in {".cache", ".git", "raw"} for part in path.relative_to(root).parts)
     ]
     local_paths = {path.relative_to(root).as_posix() for path in local_files}
 
@@ -186,6 +188,7 @@ def publier(
                     folder_path=str(data_dir),
                     repo_id=repo_id,
                     repo_type="dataset",
+                    ignore_patterns=["raw/**"],
                     commit_message="Mise à jour automatique du pipeline ABRIP",
                 )
             return
