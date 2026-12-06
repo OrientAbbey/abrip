@@ -107,6 +107,8 @@ def imprimer(rapport: dict[str, Any]) -> None:
                 f"  {entree['extension']:<18} {_mo(entree['octets']):>10}  "
                 f"{entree['fichiers']} fichiers"
             )
+            for exemple in entree["exemples"]:
+                print(f"      ex. {exemple}")
 
 
 def inventorier(repo: str, token: str) -> dict[str, Any]:
@@ -122,14 +124,25 @@ def inventorier(repo: str, token: str) -> dict[str, Any]:
     # Tous fichiers confondus : d'éventuels blobs non-Parquet peuvent peser
     # autant que les tables, donc l'inventaire doit les nommer par extension.
     extensions: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    exemples: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for frere in info.siblings:
         suffixe = Path(frere.rfilename).suffix or "(sans extension)"
+        taille = int(frere.size or 0)
         extensions[suffixe][0] += 1
-        extensions[suffixe][1] += int(frere.size or 0)
+        extensions[suffixe][1] += taille
+        exemples[suffixe].append((taille, frere.rfilename))
+    for suffixe, entrees in exemples.items():
+        entrees.sort(reverse=True)
+        exemples[suffixe] = entrees[:5]
     rapport["total_tous_fichiers_octets"] = sum(valeurs[1] for valeurs in extensions.values())
     rapport["par_extension"] = sorted(
         (
-            {"extension": ext, "fichiers": valeurs[0], "octets": valeurs[1]}
+            {
+                "extension": ext,
+                "fichiers": valeurs[0],
+                "octets": valeurs[1],
+                "exemples": [chemin for _, chemin in exemples[ext]],
+            }
             for ext, valeurs in extensions.items()
         ),
         key=lambda entree: -entree["octets"],
