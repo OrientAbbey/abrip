@@ -11,6 +11,10 @@ on:
         description: "Inventorier aussi tous les dépôts du compte (quota global)"
         type: boolean
         default: true
+      tester_ecriture:
+        description: "Tester si le quota autorise une écriture minuscule (fichier puis suppression)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +38,34 @@ jobs:
           uv run --with "huggingface_hub==2.5.0" python scripts/deploy/inventorier_dataset.py \
             --repo "$HF_DATASET_REPO" "${ARGS[@]}" \
             --report "$RUNNER_TEMP/inventaire-dataset.json"
+
+      - name: Tester une écriture minuscule
+        if: inputs.tester_ecriture
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo = os.environ["HF_DATASET_REPO"]
+          api.upload_file(
+              path_or_fileobj=b"ok",
+              path_in_repo=".quota-test",
+              repo_id=repo,
+              repo_type="dataset",
+              commit_message="Test de quota",
+          )
+          api.delete_file(
+              path_in_repo=".quota-test",
+              repo_id=repo,
+              repo_type="dataset",
+              commit_message="Retrait du test de quota",
+          )
+          print("ECRITURE OK : le quota autorise des commits")
+          PY
 
       - name: Conserver l'inventaire
         if: always()
