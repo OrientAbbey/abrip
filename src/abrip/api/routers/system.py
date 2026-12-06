@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from abrip import __version__
 from abrip.api.deps import DataAccess, get_data_access
@@ -37,7 +37,20 @@ def health(data: DataAccess = Depends(get_data_access)) -> Health:
             layers.append(LayerStatus(name=table, present=False))
             continue
         if distant:
-            layers.append(LayerStatus(name=table, present=True))
+            # Bornes à la journée depuis le manifeste (aucune lecture de
+            # données) : le sélecteur de dates du frontend en a besoin.
+            try:
+                jours = sorted(data.partition_values(table, "date"))
+            except HTTPException:
+                jours = []
+            layers.append(
+                LayerStatus(
+                    name=table,
+                    present=True,
+                    oldest=f"{jours[0]}T00:00:00" if jours else None,
+                    newest=f"{jours[-1]}T23:59:59" if jours else None,
+                )
+            )
             continue
         source = data.table(table)
         rows = data.scalar(f"SELECT count(*) FROM {source}")

@@ -14,6 +14,7 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -103,6 +104,8 @@ class DataAccess:
             if manifest is not None
             else (load_manifest(self.remote_base, self.remote_token) if self.remote_base else None)
         )
+        if self._manifest and settings.api.max_days > 0:
+            self._manifest = limiter_manifeste(self._manifest, settings.api.max_days)
         # Une base DuckDB unique, un curseur par thread : les curseurs sont
         # indépendants mais partagent le cache de fichiers distants et le
         # gestionnaire mémoire. Une connexion complète par thread multipliait
@@ -230,6 +233,43 @@ class DataAccess:
 @functools.lru_cache(maxsize=1)
 def get_data_access() -> DataAccess:
     return DataAccess(get_settings())
+
+
+_DATE_DANS_CHEMIN = re.compile(r"date=(\d{4}-\d{2}-\d{2})")
+
+
+def limiter_manifeste(manifest: dict[str, list[str]], max_days: int) -> dict[str, list[str]]:
+    """Ne garde que les ``max_days`` derniers jours du manifeste (0 = tout).
+
+    Les chemins sans partition datée (tables à plat : événements, incidents)
+    sont conservés : ils couvrent déjà tout l'historique utile.
+    """
+    if max_days <= 0:
+        return manifest
+    jours = sorted(
+        {
+            match.group(1)
+            for chemins in manifest.values()
+            for chemin in chemins
+            for match in [_DATE_DANS_CHEMIN.search(chemin)]
+            if match
+        }
+    )
+    if not jours:
+        return manifest
+    from datetime import date, timedelta
+
+    coupure = (date.fromisoformat(jours[-1]) - timedelta(days=max_days - 1)).isoformat()
+    limite: dict[str, list[str]] = {}
+    for table, chemins in manifest.items():
+        gardes = [
+            chemin
+            for chemin in chemins
+            if (match := _DATE_DANS_CHEMIN.search(chemin)) is None or match.group(1) >= coupure
+        ]
+        if gardes:
+            limite[table] = gardes
+    return limite
 
 
 def _temp_dir() -> str:

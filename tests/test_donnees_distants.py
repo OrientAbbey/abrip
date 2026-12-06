@@ -98,6 +98,53 @@ def test_mode_local_reste_identique():
     assert data.table("bgp_elements").startswith("read_parquet('")
 
 
+def test_limiter_manifeste_a_la_fenetre_recente():
+    from abrip.api.deps import limiter_manifeste
+
+    manifeste = {
+        "bgp_elements": [
+            f"{BASE}/curated/bgp_elements/date=2026-11-20/part.parquet",
+            f"{BASE}/curated/bgp_elements/date=2026-12-04/part.parquet",
+            f"{BASE}/curated/bgp_elements/date=2026-12-05/part.parquet",
+        ],
+        "events": [f"{BASE}/analytics/events/part.parquet"],
+    }
+
+    limite = limiter_manifeste(manifeste, 2)
+
+    assert [chemin.split("/date=")[1][:10] for chemin in limite["bgp_elements"]] == [
+        "2026-12-04",
+        "2026-12-05",
+    ]
+    # Les tables à plat restent entières.
+    assert limite["events"] == manifeste["events"]
+
+
+def test_limiter_manifeste_sans_borne_ou_sans_date():
+    from abrip.api.deps import limiter_manifeste
+
+    manifeste = {"events": [f"{BASE}/analytics/events/part.parquet"]}
+    assert limiter_manifeste(manifeste, 7) == manifeste
+    assert limiter_manifeste(manifeste, 0) == manifeste
+
+
+def test_max_days_s_applique_au_manifeste_distant():
+    settings = get_settings().model_copy(deep=True)
+    settings.remote_data_url = BASE
+    settings.api.max_days = 1
+    data = DataAccess(
+        settings,
+        manifest={
+            "bgp_elements": [
+                f"{BASE}/curated/bgp_elements/date=2026-12-04/part.parquet",
+                f"{BASE}/curated/bgp_elements/date=2026-12-05/part.parquet",
+            ]
+        },
+    )
+
+    assert data.partition_values("bgp_elements", "date") == {"2026-12-05"}
+
+
 def _mib(valeur: str) -> float:
     nombre, unite = valeur.split()
     facteurs = {"B": 1 / 1024**2, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}

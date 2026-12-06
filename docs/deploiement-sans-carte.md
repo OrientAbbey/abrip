@@ -116,6 +116,10 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 5. Ajouter le workflow de réveil, puis mesurer le trafic HF au réveil ; basculer vers la variante B si le téléchargement devient gênant.
 6. Si une carte physique devient disponible plus tard, migrer vers Oracle Cloud : le dataset HF sert alors d'amorçage du volume bloc.
 
+### Fenêtre servie (serving view, 2026-12-06)
+
+Plutôt que de dupliquer un « serving dataset », l'API borne sa vue du manifeste : `api.max_days` (Render : `ABRIP_API__MAX_DAYS=14`) ne garde que les 14 derniers jours de partitions datées. Aucune donnée n'est recopiée ni republiée, et les pages de détail (`bgp_elements`) restent servies sur cette fenêtre. Le sélecteur de dates reçoit ses bornes à la journée depuis le manifeste (`/api/health`), sans lire de données. Les pages de liste s'appuient sur `daily_prefix_origin` dès qu'elle existe (en distant, le manifeste regénéré fait foi).
+
 ### Points ouverts (2026-12-06)
 
 - **Stockage privé HF plein** : la publication échouait (`Private storage limit reached for user …`). Diagnostic : 33 Go de MRT bruts avaient été publiés sous `raw/` (82,7 Go au total). Les 5 736 fichiers bruts ont été supprimés (workflow **Purger dataset**), ramenant le dépôt à 49,7 Go, et une écriture de contrôle a été acceptée. `run_pipeline` n'exclut désormais plus jamais `raw/`. Prévenir la reprise : appliquer une rétention (`--avant`) ou purger les anciens runs d'incidents.

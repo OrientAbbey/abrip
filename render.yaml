@@ -23,3 +23,6 @@ services:
         value: "120"
       - key: ABRIP_LOG_LEVEL
         value: INFO
+      # Fenêtre servie : 14 derniers jours du manifeste (détail compris).
+      - key: ABRIP_API__MAX_DAYS
+        value: "14"

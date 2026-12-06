@@ -166,6 +166,10 @@ class ApiSettings(BaseModel):
     # Mémoire DuckDB par connexion de l'API. Sur un hébergeur à 512 Mo, une
     # requête doit déborder sur disque plutôt que faire tuer le processus.
     duckdb_memory_limit: str = "256MB"
+    # Fenêtre servie en mode distant : ne garder que les N derniers jours du
+    # manifeste (0 = tout). Borne la lecture sans dupliquer de données ; les
+    # pages de détail restent servies sur cette fenêtre.
+    max_days: int = 0
 
 
 class AlertSettings(BaseModel):

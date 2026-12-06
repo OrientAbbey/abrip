@@ -34,6 +34,18 @@ from abrip.config import get_settings
 router = APIRouter(tags=["exploration"])
 
 
+def _journalier_disponible(data: DataAccess) -> bool:
+    """La table journalière peut-elle servir cette requête ?
+
+    En distant, il n'y a pas de dates de modification locales à comparer : le
+    manifeste est regénéré après la matrice journalière, sa présence fait donc
+    foi (même raisonnement que pour `asn_prefix_stats` dans `asn_detail`).
+    """
+    return data.exists(PREFIX_ORIGIN) and (
+        data.remote_base is not None or summary_is_current(data.settings, PREFIX_ORIGIN)
+    )
+
+
 @router.get(
     "/asns/names",
     response_model=AsnNames,
@@ -87,7 +99,7 @@ def list_asns(
         "r.country_iso2, r.is_african" if ref else "NULL AS country_iso2, false AS is_african"
     )
 
-    if data.exists(PREFIX_ORIGIN) and summary_is_current(data.settings, PREFIX_ORIGIN):
+    if _journalier_disponible(data):
         # Même agrégat depuis la table journalière (0,6 s -> 0,05 s à 50 M de lignes) :
         # `updates` y est la somme annonces + retraits + RIB, comme le count(*) d'origine.
         base = f"""
@@ -245,7 +257,7 @@ def list_prefixes(
 ) -> Page[PrefixSummary]:
     limit = clamp_limit(limit)
     params: list[object] = []
-    if data.exists(PREFIX_ORIGIN) and summary_is_current(data.settings, PREFIX_ORIGIN):
+    if _journalier_disponible(data):
         # Depuis la table journalière : quelques centaines de milliers de lignes au lieu
         # de tout bgp_elements (4,8 s à 50 M de lignes, voir docs/performances.md).
         conditions = ["TRUE"]
