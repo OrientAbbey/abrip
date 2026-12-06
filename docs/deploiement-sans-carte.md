@@ -118,8 +118,8 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 
 ### Points ouverts (2026-12-06)
 
-- **Stockage privé HF plein** : la publication échoue (`Private storage limit reached for user …`). Le workflow manuel **Inventaire dataset** (`.github/workflows/inventaire-dataset.yml`) mesure l'occupation par couche, table, jour et run d'incidents pour cibler une purge.
-- **`reference/` absent du manifeste** : la santé du service déployé montre `ref_asn` absent, et aucun Parquet `reference/` n'est publié. À traiter après le stockage (les référentiels sont petits mais l'upload échouera tant que la limite est atteinte).
+- **Stockage privé HF plein** : la publication échouait (`Private storage limit reached for user …`). Diagnostic : 33 Go de MRT bruts avaient été publiés sous `raw/` (82,7 Go au total). Les 5 736 fichiers bruts ont été supprimés (workflow **Purger dataset**), ramenant le dépôt à 49,7 Go, et une écriture de contrôle a été acceptée. `run_pipeline` n'exclut désormais plus jamais `raw/`. Prévenir la reprise : appliquer une rétention (`--avant`) ou purger les anciens runs d'incidents.
+- **`reference/` absent du manifeste** : la santé du service déployé montre `ref_asn` absent, et aucun Parquet `reference/` n'est publié. À traiter ensuite (les référentiels sont petits ; il faut les synchroniser en CI puis les publier).
 
 ## 8. Licence du dataset
 
