@@ -214,6 +214,23 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 - [x] Mesurer avant/après sur un collecteur RIB lourd ; viser au moins 30 % de gain sur la partie RIB, sans hausse de pic mémoire supérieure à 20 % : run `47586098013` (rrc19, 2026-12-05, même entrée de `34 982 539` lignes RIB) → projection **7,206 s** contre historique **330,361 s** (**~46×**), contenu **identique** (empreinte par ligne). Cible largement dépassée ; la projection lit le Parquet déjà écrit au lieu de reparcourir les MRT. En production (run complet `47592191556`) : `rib_s` = 6,5 s (rrc19, 35 M lignes), 29,9 s (route-views2, 224 M), 35,5 s (rrc00, 173 M), 46,3 s (napafrica, 322 M) — le coût reste quasi indépendant du nombre de lignes comparé au second parcours.
 - [x] Vérifier l'absence de doublons ou de désynchronisation entre les deux partitions après rejeu : second appel de `_write_rib` et comparaison du contenu.
 
+### 3.3 Mesure parse/écriture et communautés (2026-12-06)
+
+La ligne « parsing, normalisation et écriture » fusionnait trois coûts. `_Chrono` sépare désormais le temps de production des enregistrements (lecture MRT, décompression, normalisation) du temps d'encodage Parquet, par collecteur et dans le pool parallèle (`_EcritureMesure`, journal `parse_s` / `écriture_s`).
+
+A/B sur rrc19 au 2026-12-05 (même entrée) :
+
+| | Avant `47592191556` | Après `47639780958` |
+|---|---|---|
+| Parse + écriture (mur) | 542,8 s | **367,4 s (−32 %)** |
+| Tri | 60,9 s | 40,8 s |
+| RIB | 6,5 s | 5,3 s |
+| Ventilation CPU | non mesurée | parse 683 s / écriture 558 s (~55/45) |
+
+- **`communities` désactivé** (`ABRIP_ETL__KEEP_COMMUNITIES=false`) : aucun consommateur aval, et l'encodage zstd de cette liste de chaînes pesait lourd (synthétique : 48,2 s → 1,5 s pour 2 M lignes, taille quasi identique). Le tri baisse aussi, sur moins de données.
+- **Limite** : un run par variante, variabilité du runner comprise ; l'écart (−32 %) dépasse l'ordre de grandeur du bruit observé (~20 %). La mesure est ponctuelle : à confirmer au prochain run complet.
+- L'écriture reste ~45 % du CPU après ce changement : une compression plus légère (`lz4`) serait le levier suivant, au prix de fichiers ~4× plus gros.
+
 ## Phase 4 — O2 : vectoriser `subhour_withdrawal` (P1)
 
 ### 4.1 Implémentation sans activation
