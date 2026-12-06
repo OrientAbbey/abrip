@@ -1,0 +1,58 @@
+name: Référentiels
+
+# Synchronise les référentiels datés (ASN, RPKI, relations, AS2Org, IRR,
+# PeeringDB, anycast) et les publie dans le dataset HF, puis régénère le
+# manifeste. Sans cela, la détection et l'API n'ont aucun référentiel : les
+# noms d'AS, les pays, RPKI et IRR restent vides.
+on:
+  workflow_dispatch:
+    inputs:
+      sources:
+        description: "Sources à synchroniser (ordre important : caida avant peeringdb)"
+        required: false
+        default: "afrinic,rpki,caida,as2org,irr,peeringdb,anycast"
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ABRIP_DATA_DIR: ${{ github.workspace }}/.data
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Installer le projet
+        run: uv sync --locked
+
+      - name: Synchroniser les référentiels
+        run: |
+          uv run --locked abrip reference sync --sources "${{ inputs.sources }}"
+
+      - name: Publier reference/ dans le dataset
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path=os.path.join(os.environ["ABRIP_DATA_DIR"], "reference"),
+              path_in_repo="reference",
+              repo_id=os.environ["HF_DATASET_REPO"],
+              repo_type="dataset",
+              commit_message="Publication des référentiels",
+          )
+          print("reference/ publié")
+          PY
+
+      - name: Régénérer le manifeste
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python scripts/deploy/finalize_dataset.py \
+            --hf-repo "$HF_DATASET_REPO"
