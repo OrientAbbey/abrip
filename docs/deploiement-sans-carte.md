@@ -116,6 +116,11 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 5. Ajouter le workflow de réveil, puis mesurer le trafic HF au réveil ; basculer vers la variante B si le téléchargement devient gênant.
 6. Si une carte physique devient disponible plus tard, migrer vers Oracle Cloud : le dataset HF sert alors d'amorçage du volume bloc.
 
+### Points ouverts (2026-12-06)
+
+- **Stockage privé HF plein** : la publication échoue (`Private storage limit reached for user …`). Le workflow manuel **Inventaire dataset** (`.github/workflows/inventaire-dataset.yml`) mesure l'occupation par couche, table, jour et run d'incidents pour cibler une purge.
+- **`reference/` absent du manifeste** : la santé du service déployé montre `ref_asn` absent, et aucun Parquet `reference/` n'est publié. À traiter après le stockage (les référentiels sont petits mais l'upload échouera tant que la limite est atteinte).
+
 ## 8. Licence du dataset
 
 ABRIP ne peut pas relicencier librement les données d'origine : **RouteViews** est en CC BY 4.0 (avec conditions commerciales séparées), **RIPE RIS** exige attribution et a des conditions d'usage commercial, **CAIDA AS Relationships** est soumis à un *Acceptable Use Agreement* avec citation obligatoire. Les données AFRINIC/RPKI/IRR/PeeringDB ont leurs propres conditions.

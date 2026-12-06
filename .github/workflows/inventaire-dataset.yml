@@ -1,0 +1,38 @@
+name: Inventaire dataset
+
+# Outil de diagnostic en lecture seule : mesure l'occupation du dataset HF
+# (par couche, table, jour et run d'incidents) pour cibler une purge quand la
+# limite de stockage privé est atteinte. Le jeton local n'a pas accès au
+# dataset privé, l'inventaire tourne donc en CI.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventaire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Inventorier le dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python scripts/deploy/inventorier_dataset.py \
+            --repo "$HF_DATASET_REPO" \
+            --report "$RUNNER_TEMP/inventaire-dataset.json"
+
+      - name: Conserver l'inventaire
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inventaire-dataset
+          path: ${{ runner.temp }}/inventaire-dataset.json
+          if-no-files-found: warn
+          retention-days: 7
