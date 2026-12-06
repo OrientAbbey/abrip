@@ -267,9 +267,13 @@ def list_prefixes(
         if origin_asn is not None:
             conditions.append("origin_asn = ?")
             params.append(origin_asn)
+        # La sous-requête a déjà une ligne par (préfixe, origine) : le nombre
+        # d'origines distinctes est simplement son nombre de lignes. Éviter
+        # `count(DISTINCT)` retire l'état d'agrégation que DuckDB ne sait pas
+        # déborder sur disque (cause du 500 observé à 320 Mo).
         base = f"""
             SELECT prefix, arg_max(origin_asn, upd) FILTER (WHERE origin_asn IS NOT NULL) AS origin_asn,
-                   sum(upd) AS updates, count(DISTINCT origin_asn) AS distinct_origins
+                   sum(upd) AS updates, count(*) AS distinct_origins
             FROM (SELECT prefix, origin_asn, sum(announcements + withdrawals) AS upd
                   FROM {data.table(PREFIX_ORIGIN)} WHERE {" AND ".join(conditions)}
                   GROUP BY 1, 2)
