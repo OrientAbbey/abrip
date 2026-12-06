@@ -100,6 +100,13 @@ def imprimer(rapport: dict[str, Any]) -> None:
     print(f"\nRuns d'incidents : {rapport['runs_incidents']}")
     for entree in rapport["incidents_par_run"]:
         print(f"  {entree['cle']:<34} {_mo(entree['octets']):>10}  {entree['fichiers']} fichiers")
+    if "par_extension" in rapport:
+        print(f"\nTous fichiers : {_mo(rapport['total_tous_fichiers_octets'])} par extension :")
+        for entree in rapport["par_extension"]:
+            print(
+                f"  {entree['extension']:<18} {_mo(entree['octets']):>10}  "
+                f"{entree['fichiers']} fichiers"
+            )
 
 
 def inventorier(repo: str, token: str) -> dict[str, Any]:
@@ -111,7 +118,23 @@ def inventorier(repo: str, token: str) -> dict[str, Any]:
         for frere in info.siblings
         if frere.rfilename.endswith(".parquet")
     ]
-    return resumer(fichiers)
+    rapport = resumer(fichiers)
+    # Tous fichiers confondus : d'éventuels blobs non-Parquet peuvent peser
+    # autant que les tables, donc l'inventaire doit les nommer par extension.
+    extensions: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for frere in info.siblings:
+        suffixe = Path(frere.rfilename).suffix or "(sans extension)"
+        extensions[suffixe][0] += 1
+        extensions[suffixe][1] += int(frere.size or 0)
+    rapport["total_tous_fichiers_octets"] = sum(valeurs[1] for valeurs in extensions.values())
+    rapport["par_extension"] = sorted(
+        (
+            {"extension": ext, "fichiers": valeurs[0], "octets": valeurs[1]}
+            for ext, valeurs in extensions.items()
+        ),
+        key=lambda entree: -entree["octets"],
+    )
+    return rapport
 
 
 def inventorier_compte(token: str) -> list[dict[str, Any]]:
