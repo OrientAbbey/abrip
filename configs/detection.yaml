@@ -29,6 +29,7 @@ detectors:
     min_peers: 2
     ignore_unknown_relationships: true
     min_sources_for_critical: 2       # L3 — une seule source (CAIDA) plafonne en watch
+    path_cache_size: 100000           # O6 — cache LRU des classifications de chemins (0 = désactivé)
     score_weight: 0.15
   churn_spike:
     enabled: true

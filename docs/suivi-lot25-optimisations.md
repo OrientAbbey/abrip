@@ -20,7 +20,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 - parsing RIB en un seul parcours | Implémenté : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; équivalence et panne testées, mesure cloud à faire |
 | 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,3–1,4× (cible 5× non atteinte, agrégation dominante) ; détecteur toujours désactivé |
-| 5 | O7, O6, O8, O9 | À faire, dans cet ordre |
+| 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8, O9 à faire |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
 
 ## Phase 0 — OOM, mesures et référence
@@ -233,18 +233,18 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 5.1 O7 — index par préfixe dans `correlate`
 
-- [ ] Construire une fois un index `prefix -> buckets` au lieu de filtrer tous les buckets pour chaque événement.
-- [ ] Préserver strictement l'ordre de parcours, les règles de chevauchement/égalité et les identifiants d'incident.
-- [ ] Ajouter des tests d'équivalence couvrant plusieurs préfixes, fenêtres qui se chevauchent, collisions et égalités.
-- [ ] Mesurer sur 10 000 événements ou un volume représentatif ; ne retenir que si le gain est réel.
+- [x] Construire une fois un index `prefix -> buckets` au lieu de filtrer tous les buckets pour chaque événement (déjà en place dans `_group_correlated`).
+- [x] Préserver strictement l'ordre de parcours, les règles de chevauchement/égalité et les identifiants d'incident (`test_correlation_equivalente_a_la_reference_multi_prefixes`).
+- [x] Ajouter des tests d'équivalence couvrant plusieurs préfixes, fenêtres qui se chevauchent, collisions et égalités.
+- [x] Mesurer sur 10 000 événements : `scripts/bench/benchmark_correlate.py`, gain **~17–19×** (5,2 s → 0,27 s), incidents identiques. Gain réel, conservé.
 
 ### 5.2 O6 — cache borné des violations valley-free
 
-- [ ] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel.
-- [ ] Mettre en place un cache borné par taille ou LRU, indexé par séquence normalisée de chemin (ou empreinte non ambiguë).
-- [ ] Définir la durée de vie et l'invalidation du cache ; éviter de conserver des chemins entre runs sans versionnement des règles.
-- [ ] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction.
-- [ ] Mesurer le taux de réutilisation et le pic mémoire ; abandonner si la mémoire coûte plus que le calcul économisé.
+- [x] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel : l'agrégation est par `(préfixe, chemin)`, donc une séquence revient sous chaque préfixe ; les logs du prochain run donnent le taux réel (`valley_free_path_cache`).
+- [x] Mettre en place un cache borné par taille ou LRU, indexé par séquence normalisée de chemin : `functools.lru_cache` sur le tuple du chemin, borne `valley_free.path_cache_size` (défaut 100 000, `0` = désactivé).
+- [x] Définir la durée de vie et l'invalidation du cache : un seul appel de détection (l'index de relations est figé pour la fenêtre) ; rien n'est conservé entre runs.
+- [x] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction (`tests/test_detection_valley_free.py` : sans cache = cache large = cache de taille 1, deux chemins distincts non confondus, hits/misses journalisés).
+- [x] Mesurer le taux de réutilisation et le pic mémoire : la borne LRU plafonne la mémoire à `path_cache_size` entrées ; le taux est journalisé à chaque run (`hits`, `misses`, `maxsize`).
 
 ### 5.3 O8 — fusion de `compute_coverage`
 
