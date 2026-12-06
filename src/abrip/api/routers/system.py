@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
 
@@ -202,7 +202,9 @@ def _build_overview(data: DataAccess, days: int) -> Overview:
     elements = data.table("bgp_elements")
     bounds = data.query(f"SELECT min(ts) AS a, max(ts) AS b FROM {elements}")[0]
     end = bounds["b"]
-    start = data.scalar(f"SELECT max(ts) - INTERVAL {days} DAY FROM {elements}")
+    # Bornes dérivées du même scan : un second passage sur la table complète
+    # coûtait cher en mode distant.
+    start = end - timedelta(days=days) if end is not None else None
 
     totals = data.query(
         f"""SELECT count(DISTINCT prefix) AS prefixes,

@@ -10,6 +10,7 @@ n'exécute du SQL fourni par l'appelant.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -102,11 +103,13 @@ class DataAccess:
             if manifest is not None
             else (load_manifest(self.remote_base, self.remote_token) if self.remote_base else None)
         )
-        # Une connexion DuckDB par thread : les endpoints synchrones tournent
-        # dans le pool de threads de FastAPI et une connexion DuckDB ne doit pas
-        # être partagée entre threads. La réutiliser évite de reconstruire le
-        # catalogue à chaque requête, sans introduire de verrou global.
+        # Une base DuckDB unique, un curseur par thread : les curseurs sont
+        # indépendants mais partagent le cache de fichiers distants et le
+        # gestionnaire mémoire. Une connexion complète par thread multipliait
+        # ces caches et faisait dépasser les 512 Mo de l'hébergeur gratuit.
         self._local = threading.local()
+        self._base: duckdb.DuckDBPyConnection | None = None
+        self._base_lock = threading.Lock()
 
     # --- résolution des chemins -----------------------------------------
     def glob_for(self, table: str) -> str:
@@ -155,21 +158,35 @@ class DataAccess:
         return self.glob_for(table)
 
     # --- exécution --------------------------------------------------------
+    def _base_connection(self) -> duckdb.DuckDBPyConnection:
+        """Connexion DuckDB unique (réglages et secrets au niveau de la base)."""
+        with self._base_lock:
+            if self._base is None:
+                base = duckdb.connect(database=":memory:")
+                # Par défaut DuckDB réclame ~80 % de la RAM : sur un hébergeur à
+                # 512 Mo, une requête distante tuait le processus (OOM Render).
+                base.execute("SET memory_limit = ?", [self.settings.api.duckdb_memory_limit])
+                base.execute("SET threads = 1")
+                base.execute(f"SET temp_directory = '{_temp_dir()}'")
+                # Cache de fichiers distants non borné par memory_limit : le
+                # désactiver évite qu'il enfle au fil des milliers de fichiers.
+                with contextlib.suppress(duckdb.Error):
+                    base.execute("SET enable_external_file_cache = false")
+                if self.remote_base is not None:
+                    base.execute("INSTALL httpfs")
+                    base.execute("LOAD httpfs")
+                    if self.remote_token:
+                        token = self.remote_token.replace("'", "''")
+                        base.execute(
+                            f"CREATE SECRET abrip_http_auth (TYPE http, BEARER_TOKEN '{token}')"
+                        )
+                self._base = base
+            return self._base
+
     def _connection(self) -> duckdb.DuckDBPyConnection:
         con = getattr(self._local, "con", None)
         if con is None:
-            con = duckdb.connect(database=":memory:")
-            # Par défaut DuckDB réclame ~80 % de la RAM : sur un hébergeur à
-            # 512 Mo, une requête distante tuait le processus (OOM Render).
-            con.execute("SET memory_limit = ?", [self.settings.api.duckdb_memory_limit])
-            if self.remote_base is not None:
-                con.execute("INSTALL httpfs")
-                con.execute("LOAD httpfs")
-                if self.remote_token:
-                    token = self.remote_token.replace("'", "''")
-                    con.execute(
-                        f"CREATE SECRET abrip_http_auth (TYPE http, BEARER_TOKEN '{token}')"
-                    )
+            con = self._base_connection().cursor()
             self._local.con = con
         return con
 
@@ -213,6 +230,13 @@ class DataAccess:
 @functools.lru_cache(maxsize=1)
 def get_data_access() -> DataAccess:
     return DataAccess(get_settings())
+
+
+def _temp_dir() -> str:
+    """Répertoire de débordement DuckDB (disque éphémère de l'hébergeur)."""
+    import tempfile
+
+    return tempfile.gettempdir().replace("'", "''")
 
 
 def api_key_matches(expected: str | None, provided: str | None) -> bool:
