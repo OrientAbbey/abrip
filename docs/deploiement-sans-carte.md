@@ -118,7 +118,7 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 
 ### Fenêtre servie (serving view, 2026-12-06)
 
-Plutôt que de dupliquer un « serving dataset », l'API borne sa vue du manifeste : `api.max_days` (Render : `ABRIP_API__MAX_DAYS=14`) ne garde que les 14 derniers jours de partitions datées. Aucune donnée n'est recopiée ni republiée, et les pages de détail (`bgp_elements`) restent servies sur cette fenêtre. Le sélecteur de dates reçoit ses bornes à la journée depuis le manifeste (`/api/health`), sans lire de données. Les pages de liste s'appuient sur `daily_prefix_origin` dès qu'elle existe (en distant, le manifeste regénéré fait foi).
+Plutôt que de dupliquer un « serving dataset », l'API borne sa vue du manifeste : `api.max_days` (Render : `ABRIP_API__MAX_DAYS=7`) ne garde que les 7 derniers jours de partitions datées (le débit HF depuis Render Free est ~2 Mo/s ; 14 jours de table journalière prenaient déjà plusieurs minutes). Aucune donnée n'est recopiée ni republiée, et les pages de détail (`bgp_elements`) restent servies sur cette fenêtre. Le sélecteur de dates reçoit ses bornes à la journée depuis le manifeste (`/api/health`), sans lire de données. Les pages de liste s'appuient sur `daily_prefix_origin` dès qu'elle existe (en distant, le manifeste regénéré fait foi).
 
 ### Points ouverts (2026-12-06)
 
