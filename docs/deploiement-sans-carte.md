@@ -119,7 +119,7 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 ### Points ouverts (2026-12-06)
 
 - **Stockage privé HF plein** : la publication échouait (`Private storage limit reached for user …`). Diagnostic : 33 Go de MRT bruts avaient été publiés sous `raw/` (82,7 Go au total). Les 5 736 fichiers bruts ont été supprimés (workflow **Purger dataset**), ramenant le dépôt à 49,7 Go, et une écriture de contrôle a été acceptée. `run_pipeline` n'exclut désormais plus jamais `raw/`. Prévenir la reprise : appliquer une rétention (`--avant`) ou purger les anciens runs d'incidents.
-- **`reference/` absent du manifeste** : la santé du service déployé montre `ref_asn` absent, et aucun Parquet `reference/` n'est publié. À traiter ensuite (les référentiels sont petits ; il faut les synchroniser en CI puis les publier).
+- **`reference/` absent du manifeste** : résolu en grande partie. Le workflow **Référentiels** (`referentiels.yml`) télécharge les fichiers publics CAIDA, lance `abrip reference sync` puis publie `reference/**` et régénère le manifeste. Publiés le 2026-12-06 : `ref_asn` (120 734), `ref_roa` (1 043 808), `ref_as_rel` (745 427), `ref_as_org` (123 113), `ref_as_rel_evidence` (200), `ref_anycast` (6 418). Reste **`ref_irr_route`** : la synchronisation IRR interroge les préfixes curés les plus récents (300 max) et exige donc une journée curée présente dans le job.
 
 ## 8. Licence du dataset
 
