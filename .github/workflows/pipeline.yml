@@ -136,6 +136,9 @@ jobs:
     env:
       ABRIP_DATA_DIR: ${{ github.workspace }}/.data
       ABRIP_LOG_LEVEL: INFO
+      # Communautés non lues par les détecteurs ni les métriques : l'encodage
+      # zstd de cette liste de chaînes domine l'écriture (mesure O2 curation).
+      ABRIP_ETL__KEEP_COMMUNITIES: "false"
       # Tri Polars activé : pic RAM mesuré à 1,8 Go sur 60 M lignes avec 1 Gio.
       ABRIP_ETL__SORT_PARTITIONS: "true"
       ABRIP_ETL__SORT_ENGINE: polars

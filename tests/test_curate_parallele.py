@@ -103,7 +103,9 @@ def test_worker_elements_ecrit_un_fragment_parquet(tmp_path):
     )
 
     fragments = sorted(cible.glob("*.parquet"))
-    assert lignes == 2
+    assert lignes.rows == 2
+    assert lignes.parse_seconds >= 0.0
+    assert lignes.write_seconds >= 0.0
     assert [f.name for f in fragments] == ["part-00003-00000.parquet"]
     assert pl.read_parquet(fragments).height == 2
 
@@ -119,7 +121,7 @@ def test_curate_day_utilise_le_pool_au_dela_de_deux_fichiers(tmp_path, monkeypat
 
     def faux_pool(liste):
         taches.append(liste)
-        return [1] * len(liste)
+        return [curate._EcritureMesure(1, 0.1, 0.2) for _ in liste]
 
     monkeypatch.setattr(curate, "_parallele", faux_pool)
     catalog = _Catalog()

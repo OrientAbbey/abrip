@@ -89,9 +89,40 @@ _SEUIL_PARALLELE = 2
 _BATCH_WORKER = 200_000
 
 
+class _Chrono:
+    """Itérateur qui accumule le temps passé à produire ses éléments (lecture/parse).
+
+    L'écriture est alors ``durée totale - temps de production`` : ParquetBatchWriter
+    consomme l'itérateur et encode des lots, sans étape intermédiaire.
+    """
+
+    def __init__(self, source: Iterator[dict]) -> None:
+        self._source = source
+        self.seconds = 0.0
+
+    def __iter__(self) -> _Chrono:
+        return self
+
+    def __next__(self) -> dict:
+        depart = time.perf_counter()
+        try:
+            return next(self._source)
+        finally:
+            self.seconds += time.perf_counter() - depart
+
+
+@dataclass
+class _EcritureMesure:
+    """Lignes écrites et temps séparés entre production et écriture."""
+
+    rows: int
+    parse_seconds: float
+    write_seconds: float
+
+
 def _worker_elements(
     tache: tuple[Path, str, MRTParser, Path, int, bool, bool, int, str],
-) -> int:
+) -> _EcritureMesure:
     """Cure un fichier dans un fragment Parquet distinct (processus isolé)."""
     (
         chemin,
@@ -108,6 +139,7 @@ def _worker_elements(
         Any,
         SimpleNamespace(etl=SimpleNamespace(drop_ipv6=drop_v6, keep_communities=keep_communities)),
     )
+    chrono = _Chrono(curate_file(chemin, collecteur, settings, parser))
     with ParquetBatchWriter(
         dossier,
         BGP_ELEMENTS_SCHEMA,
@@ -115,8 +147,10 @@ def _worker_elements(
         compression=compression,
         prefix=f"part-{index:05d}",
     ) as writer:
-        writer.extend(curate_file(chemin, collecteur, settings, parser))
-    return writer.rows_written
+        depart = time.perf_counter()
+        writer.extend(chrono)
+        total = time.perf_counter() - depart
+    return _EcritureMesure(writer.rows_written, chrono.seconds, total - chrono.seconds)
 
 
 def _worker_rib(
@@ -150,7 +184,7 @@ def _worker_rib(
     return writer.rows_written
 
 
-def _parallele(taches: list) -> list[int]:
+def _parallele(taches: list) -> list[_EcritureMesure]:
     with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
         return list(pool.map(_worker_elements, taches))
 
@@ -224,9 +258,25 @@ def _write_elements_parallele(
             )
     if not taches:
         return counts
+    parse_seconds = 0.0
+    write_seconds = 0.0
     with ProcessPoolExecutor(max_workers=min(_PARALLELE_MAX, len(taches))) as pool:
-        for tache, rows in zip(taches, pool.map(_worker_elements, taches), strict=True):
-            counts[tache[1]] += rows
+        for tache, mesure in zip(taches, pool.map(_worker_elements, taches), strict=True):
+            counts[tache[1]] += mesure.rows
+            parse_seconds += mesure.parse_seconds
+            write_seconds += mesure.write_seconds
+    log.info(
+        "curation: détail du temps fichiers=%d parse_s=%.3f écriture_s=%.3f",
+        len(taches),
+        parse_seconds,
+        write_seconds,
+        extra={
+            "event": "curation_parse_write_split",
+            "fichiers": len(taches),
+            "parse_seconds": round(parse_seconds, 3),
+            "write_seconds": round(write_seconds, 3),
+        },
+    )
     return counts
 
 
@@ -419,18 +469,10 @@ def curate_day(
                     )
                     for index, (path, _file_type) in enumerate(entries)
                 ]
-                rows_written = sum(_parallele(taches))
-                log.info(
-                    "curation parallèle: collecteur=%s fichiers=%d éléments=%d",
-                    collector,
-                    len(taches),
-                    rows_written,
-                    extra={
-                        "collecteur": collector,
-                        "fichiers": len(taches),
-                        "elements": rows_written,
-                    },
-                )
+                mesures = _parallele(taches)
+                rows_written = sum(mesure.rows for mesure in mesures)
+                detail_parse = sum(mesure.parse_seconds for mesure in mesures)
+                detail_write = sum(mesure.write_seconds for mesure in mesures)
             else:
                 with ParquetBatchWriter(
                     target,
@@ -438,6 +480,8 @@ def curate_day(
                     batch_rows=settings.etl.batch_rows,
                     compression=settings.etl.compression,
                 ) as writer:
+                    detail_parse = 0.0
+                    detail_write = 0.0
                     for path, _file_type in entries:
                         if synthetic:
                             from abrip.demo.generator import generate_day
@@ -445,25 +489,35 @@ def curate_day(
                             writer.extend(
                                 generate_day(collector, datetime.combine(day, datetime.min.time()))
                             )
-                        else:
-                            writer.extend(curate_file(path, collector, settings, parser))
+                            continue
+                        chrono = _Chrono(curate_file(path, collector, settings, parser))
+                        depart = time.perf_counter()
+                        writer.extend(chrono)
+                        total = time.perf_counter() - depart
+                        detail_parse += chrono.seconds
+                        detail_write += total - chrono.seconds
                         gc.collect()  # liberation explicite entre fichiers
                 rows_written = writer.rows_written
             parse_seconds = time.perf_counter() - parse_started
             totals["elements"] += rows_written
             log.info(
                 "curation: parsing, normalisation et écriture terminés "
-                "collecteur=%s duration_s=%.3f fichiers=%d éléments=%d",
+                "collecteur=%s duration_s=%.3f fichiers=%d éléments=%d "
+                "parse_s=%.3f écriture_s=%.3f",
                 collector,
                 parse_seconds,
                 len(entries),
                 rows_written,
+                detail_parse,
+                detail_write,
                 extra={
                     "event": "curation_parse_write_finished",
                     "collector": collector,
                     "duration_s": round(parse_seconds, 3),
                     "input_files": len(entries),
                     "elements": rows_written,
+                    "parse_seconds": round(detail_parse, 3),
+                    "write_seconds": round(detail_write, 3),
                 },
             )
 
