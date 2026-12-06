@@ -534,12 +534,44 @@ def compute_coverage(
 
     allocated = african.group_by("country_iso2").agg(asns_allocated=pl.col("asn").n_unique())
 
+    # O8 : la table journalière `daily_prefix_origin` contient déjà une ligne
+    # par (jour, préfixe, origine) ; en dériver les origines observées évite de
+    # relire bgp_elements. Elle n'a pas de colonne collecteur et peut être
+    # absente ou périmée : dans ces cas on retombe sur le scan direct.
+    origins: pl.LazyFrame | None = None
+    if not collectors:
+        from abrip.analytics.daily import PREFIX_ORIGIN, summary_is_current
+
+        days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+        if summary_is_current(settings, PREFIX_ORIGIN, [day.isoformat() for day in days]):
+            fichiers = [
+                str(path)
+                for day in days
+                for path in sorted(
+                    (settings.analytics_dir / PREFIX_ORIGIN / f"date={day.isoformat()}").glob(
+                        "*.parquet"
+                    )
+                )
+            ]
+            if fichiers:
+                # Même ensemble que le scan : la table agrège toutes les lignes
+                # (annonces, retraits, RIB) par origine, comme `_elements`.
+                origins = (
+                    pl.scan_parquet(fichiers)
+                    .select(pl.col("origin_asn").cast(pl.UInt32).alias("asn"))
+                    .filter(pl.col("asn").is_not_null())
+                    .unique()
+                )
+    if origins is None:
+        origins = (
+            _elements(settings, start, end, collectors)
+            .filter(pl.col("origin_asn").is_not_null())
+            .select(pl.col("origin_asn").cast(pl.UInt32).alias("asn"))
+            .unique()
+        )
+
     observed = (
-        _elements(settings, start, end, collectors)
-        .filter(pl.col("origin_asn").is_not_null())
-        .select(pl.col("origin_asn").cast(pl.UInt32).alias("asn"))
-        .unique()
-        .join(african.lazy(), on="asn", how="inner")
+        origins.join(african.lazy(), on="asn", how="inner")
         .group_by("country_iso2")
         .agg(asns_observed=pl.col("asn").n_unique())
         .collect(engine="streaming")

@@ -20,7 +20,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 - parsing RIB en un seul parcours | **Implémenté et mesuré** : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; run `47586098013` : 7,2 s contre 330,4 s (~46×), contenu identique |
 | 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,3–1,4× (cible 5× non atteinte, agrégation dominante) ; détecteur toujours désactivé |
-| 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8, O9 à faire |
+| 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8 couverture servie par `daily_prefix_origin` avec repli exact ; O9 à faire |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
 
 ## Phase 0 — OOM, mesures et référence
@@ -248,11 +248,11 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 5.3 O8 — fusion de `compute_coverage`
 
-- [ ] Auditer les tables journalières et `metric_churn_asn` utilisées comme source potentielle.
-- [ ] Garantir la définition actuelle : la couverture compte les AS observés, pas le volume d'annonces.
-- [ ] Garder un repli sur le scan direct si la table source est absente ou incomplète.
-- [ ] Tester l'équivalence des tables `metric_*` et `daily_*`, des journées vides et des données historiques incomplètes.
-- [ ] Vérifier que la partition recalculée et les valeurs publiées sont identiques avant/après.
+- [x] Auditer les tables journalières et `metric_churn_asn` utilisées comme source potentielle : `daily_prefix_origin` (jour, préfixe, origine) suffit à la couverture ; `metric_churn_asn` ne porte pas l'ensemble des origines, donc non retenu.
+- [x] Garantir la définition actuelle : la couverture compte les AS observés, pas le volume d'annonces (test explicite sur les valeurs).
+- [x] Garder un repli sur le scan direct si la table source est absente ou incomplète : repli aussi si un jour manque, si la table est plus ancienne que la curation (`summary_is_current`) ou si un filtre collecteur est demandé (la table n'a pas de collecteur).
+- [x] Tester l'équivalence des tables `metric_*` et `daily_*`, des journées vides et des données historiques incomplètes (`tests/test_coverage_source_journaliere.py`, 5 tests).
+- [x] Vérifier que la partition recalculée et les valeurs publiées sont identiques avant/après : même DataFrame que le scan direct dans tous les cas testés.
 
 ### 5.4 O9 — projections explicites de colonnes
 
