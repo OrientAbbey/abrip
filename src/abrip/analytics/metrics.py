@@ -172,6 +172,8 @@ def _churn_par_collecteur(
         )
         lazy = (
             _elements(settings, start, end, [collecteur])
+            # O9 : projection explicite au début du scan.
+            .select(["collector", "prefix", "ts", "elem_type", "peer_asn", "origin_asn"])
             .filter(pl.col("elem_type") != "R")
             .with_columns(pl.col("ts").dt.truncate(every).alias("window_start"))
         )
@@ -249,7 +251,7 @@ def compute_visibility(
         date_from=start.isoformat(),
         date_to=end.isoformat(),
         collectors=collectors,
-    )
+    ).select(["snapshot_ts", "collector", "peer_asn", "prefix", "origin_asn", "as_path_len"])
     if ts_from is not None:
         lazy = lazy.filter(pl.col("snapshot_ts") >= ts_from)
     if ts_to is not None:
@@ -323,7 +325,19 @@ def compute_aspath_lazy(
     ts_to: datetime | None = None,
 ) -> pl.LazyFrame:
     every = _window(window)
-    lazy = _elements(settings, start, end, collectors)
+    # O9 : projection explicite des colonnes lues par cette métrique.
+    lazy = _elements(settings, start, end, collectors).select(
+        [
+            "ts",
+            "elem_type",
+            "origin_asn",
+            "prefix",
+            "as_path_dedup",
+            "as_path_len",
+            "has_as_set",
+            "peer_asn",
+        ]
+    )
     if ts_from is not None:
         lazy = lazy.filter(pl.col("ts") >= ts_from)
     if ts_to is not None:
@@ -380,6 +394,8 @@ def compute_upstream(
     every = _window(window)
     lazy = (
         _elements(settings, start, end, collectors)
+        # O9 : projection explicite des colonnes lues par cette métrique.
+        .select(["ts", "elem_type", "as_path_len", "as_path_dedup", "origin_asn", "peer_asn"])
         .filter((pl.col("elem_type") == "A") & (pl.col("as_path_len") >= 2))
         .with_columns(
             pl.col("as_path_dedup").list.get(-2, null_on_oob=True).alias("upstream_asn"),
@@ -565,8 +581,9 @@ def compute_coverage(
     if origins is None:
         origins = (
             _elements(settings, start, end, collectors)
-            .filter(pl.col("origin_asn").is_not_null())
+            # O9 : seule l'origine est lue.
             .select(pl.col("origin_asn").cast(pl.UInt32).alias("asn"))
+            .filter(pl.col("asn").is_not_null())
             .unique()
         )
 
@@ -619,6 +636,8 @@ def compute_rpki_coverage(
 
     announced = (
         _elements(settings, start, end, collectors)
+        # O9 : projection explicite des colonnes lues par cette métrique.
+        .select(["elem_type", "origin_asn", "prefix"])
         .filter((pl.col("elem_type") == "A") & pl.col("origin_asn").is_not_null())
         .select(
             pl.col("prefix"),

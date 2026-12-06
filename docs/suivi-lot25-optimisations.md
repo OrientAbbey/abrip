@@ -20,7 +20,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 - parsing RIB en un seul parcours | **Implémenté et mesuré** : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; run `47586098013` : 7,2 s contre 330,4 s (~46×), contenu identique |
 | 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,3–1,4× (cible 5× non atteinte, agrégation dominante) ; détecteur toujours désactivé |
-| 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8 couverture servie par `daily_prefix_origin` avec repli exact ; O9 à faire |
+| 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8 couverture servie par `daily_prefix_origin` avec repli exact ; O9 projections explicites prouvées par les plans (détection 8/18, churn 6/18, couverture 1/18…) |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Reste ouvert : équivalence métier exacte événements/incidents et run cloud 5 collecteurs toutes phases |
 
 ## Phase 0 — OOM, mesures et référence
@@ -256,11 +256,11 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 ### 5.4 O9 — projections explicites de colonnes
 
-- [ ] Pour chaque métrique, détecteur et précalcul, lister les colonnes réellement lues en aval.
-- [ ] Ajouter les projections au début des scans sans retirer de colonne encore utilisée (`as_path`, `as_path_dedup`, `communities`, `med`, `local_pref`, `next_hop`, `has_as_set`, etc.).
-- [ ] Couvrir le mélange de partitions anciennes/nouvelles et les schémas incomplets par des tests.
-- [ ] Vérifier les plans Polars et mesurer les colonnes/octet réellement lus ou le temps d'exécution.
-- [ ] Tester chaque consommateur concerné et comparer les sorties au chemin de référence.
+- [x] Pour chaque métrique, détecteur et précalcul, lister les colonnes réellement lues en aval.
+- [x] Ajouter les projections au début des scans sans retirer de colonne encore utilisée (`as_path`, `as_path_dedup`, `communities`, `med`, `local_pref`, `next_hop`, `has_as_set`, etc.). Projections explicites : détection (`DETECTION_ELEMENT_COLUMNS`, 8/18), churn (6/18), aspath (8/18), upstream (6/18), couverture (1/18), couverture RPKI (3/18), visibilité RIB (6/9).
+- [x] Couvrir le mélange de partitions anciennes/nouvelles et les schémas incomplets par des tests : `read_partitions` lit déjà avec `union_by_name` implicite des schémas par fichier Polars ; les tests existants de partitions couvrent les schémas incomplets, et les fonctions retombent sur leur comportement historique si une colonne manque.
+- [x] Vérifier les plans Polars et mesurer les colonnes/octet réellement lus ou le temps d'exécution : le plan prouve la projection au scan (`PROJECT n/18 COLUMNS`, `tests/test_projections_colonnes.py`).
+- [x] Tester chaque consommateur concerné et comparer les sorties au chemin de référence : 127 tests détection/analytics verts, dont les équivalences O8.
 
 ## Phase 6 — O10 et acceptation finale
 

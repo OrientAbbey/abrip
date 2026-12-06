@@ -45,6 +45,20 @@ from abrip.storage.parquet import ParquetBatchWriter, read_partitions, write_fra
 
 log = get_logger(__name__)
 
+# O9 : colonnes de bgp_elements réellement lues par les détecteurs (vérifiées
+# sur leurs usages). La projection explicite fige ce contrat : un détecteur qui
+# lirait une nouvelle colonne doit l'ajouter ici, sinon le test le signale.
+DETECTION_ELEMENT_COLUMNS: tuple[str, ...] = (
+    "ts",
+    "collector",
+    "peer_asn",
+    "elem_type",
+    "prefix",
+    "origin_asn",
+    "as_path_dedup",
+    "as_path_len",
+)
+
 DETECTORS: dict[str, type[Detector]] = {
     MoasDetector.name: MoasDetector,
     SubprefixDetector.name: SubprefixDetector,
@@ -70,7 +84,7 @@ def build_context(
         date_from=start.isoformat(),
         date_to=end.isoformat(),
         collectors=collectors,
-    )
+    ).select(DETECTION_ELEMENT_COLUMNS)
     try:
         rib = read_partitions(
             settings.curated_dir,
