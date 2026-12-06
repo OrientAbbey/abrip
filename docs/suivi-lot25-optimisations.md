@@ -19,7 +19,7 @@ Ce document est la **check-list opérationnelle** du lot unique couvrant le corr
 | 1 | Téléchargement HF | **Implémenté et mesuré** : 283–340 s pour 10,18 Go avec 16 workers ; option conservée. Reste le nettoyage de `collector_workers` |
 | 2 | O1 — base de détection partagée | **Abandonné après mesure** : équivalence conservée mais détection ~30 % plus lente en réel (run `47568080692`) ; chemin de référence conservé |
 | 3 | O4 - parsing RIB en un seul parcours | **Implémenté et mesuré** : `rib_snapshots` projeté depuis `bgp_elements`, plus de second parcours MRT ; run `47586098013` : 7,2 s contre 330,4 s (~46×), contenu identique |
-| 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,3–1,4× (cible 5× non atteinte, agrégation dominante) ; détecteur toujours désactivé |
+| 4 | O2 - vectorisation de `subhour_withdrawal` | Vectorisé et équivalent à l'oracle ; gain mesuré ~1,5–1,6× (cible 5× non atteinte : construction d'événements et agrégation communes dominent) ; détecteur toujours désactivé |
 | 5 | O7, O6, O8, O9 | O7 vérifié et mesuré (~17–19× sur 10 000 événements, incidents identiques) ; O6 cache LRU borné des chemins valley-free (taux journalisé) ; O8 couverture servie par `daily_prefix_origin` avec repli exact ; O9 projections explicites prouvées par les plans (détection 8/18, churn 6/18, couverture 1/18…) |
 | 6 | O10, validation finale et livraison | **Livré pour le périmètre validé** : CI verte, validation locale couverte par la CI, publication et manifeste verts, PR #75 fusionnée (`ece05dc`), parité exacte `rrc19` au 2026-11-20 démontrée (§ 6.5). Comparaison métier exacte désormais faite : aucun écart non expliqué (dataplane non reproductible ; 2 incidents liés au départage MOAS déterministe). Run cloud final 5 collecteurs toutes phases `47592191556` (2026-12-05) : **vert** en 185 min, 5 collecteurs curés, détection 1 680 625 événements / 1 598 887 incidents, manifeste 17 330 Parquet |
 
@@ -226,7 +226,7 @@ Dépend de la phase 0.3. Comparer au run de référence, sur la même journée e
 
 - [x] Étendre `tests/test_detection_subhoraire.py` : scénario aléatoire de 40 préfixes × 12 fenêtres (non-vacuité vérifiée), origine nulle, données vides ; les cas simple/multiple, retour, frontière et égalités sont couverts par le scénario aléatoire et les tests existants.
 - [x] Comparer événements, identifiants, scores et preuves avec la boucle de référence (empreinte complète : `event_id`, préfixe, ASN, dates, score, confiance, preuves).
-- [x] Benchmarker au moins 10 000 buckets : `scripts/bench/benchmark_subhour.py`, gain mesuré **~1,3×** (10 000 buckets) à **~1,4×** (25 000). **Cible indicative de 5× non atteinte** : l'agrégation Polars des fenêtres est commune aux deux voies et domine le coût ; la boucle Python représentait une faible part. L'implémentation vectorisée est conservée (équivalente, plus simple, légèrement plus rapide).
+- [x] Benchmarker au moins 10 000 buckets : `scripts/bench/benchmark_subhour.py`, gain mesuré **~1,5×** (10 000 buckets) à **~1,6×** (25 000) après extraction par colonnes. **Cible indicative de 5× non atteinte** : le profil montre `build_event` ~60 % et l'agrégation Polars ~20 % du temps, tous deux communs aux deux voies ; seuls les ~10 % de boucle diffèrent. L'implémentation vectorisée est conservée (équivalente, plus simple, plus rapide).
 - [x] Confirmer par revue que le détecteur reste désactivé (`enabled: false`, testé) ; sa calibration et son activation sont hors de ce lot.
 
 ## Phase 5 — Optimisations secondaires, dans l'ordre

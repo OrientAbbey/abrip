@@ -70,14 +70,35 @@ class SubHourWithdrawalDetector(Detector):
             .collect(engine="streaming")
         )
 
+        # Extraction par colonnes : ~3 fois plus rapide que `iter_rows(named=True)`
+        # sur les lignes retenues (profil O2).
+        colonnes = frame.select(
+            "prefix",
+            "origin_asn",
+            "baseline",
+            "duration_us",
+            "bucket",
+            "following_bucket",
+            "peers",
+            "withdrawals",
+        ).to_dict(as_series=False)
+
         events: list[Event] = []
-        for row in frame.iter_rows(named=True):
-            prefix, asn = row["prefix"], row["origin_asn"]
-            baseline = int(row["baseline"])
-            duration = row["duration_us"] / 60_000_000
-            start = row["bucket"]
-            end = min(row["following_bucket"], start + timedelta(minutes=max_duration))
-            score = min(1.0, 0.35 + 0.5 * row["peers"] / min_peers)
+        for prefix, asn, baseline, duration_us, start, following, peers, withdrawals in zip(
+            colonnes["prefix"],
+            colonnes["origin_asn"],
+            colonnes["baseline"],
+            colonnes["duration_us"],
+            colonnes["bucket"],
+            colonnes["following_bucket"],
+            colonnes["peers"],
+            colonnes["withdrawals"],
+            strict=True,
+        ):
+            baseline = int(baseline)
+            duration = duration_us / 60_000_000
+            end = min(following, start + timedelta(minutes=max_duration))
+            score = min(1.0, 0.35 + 0.5 * peers / min_peers)
             events.append(
                 self.build_event(
                     context=context,
@@ -86,17 +107,17 @@ class SubHourWithdrawalDetector(Detector):
                     first_seen=start,
                     last_seen=end,
                     score=score,
-                    confidence=confidence_from_peers(row["peers"]),
+                    confidence=confidence_from_peers(peers),
                     evidence={
                         "window_minutes": window,
-                        "withdrawals": row["withdrawals"],
+                        "withdrawals": withdrawals,
                         "baseline_withdrawals": baseline,
-                        "peers": row["peers"],
+                        "peers": peers,
                         "duration_minutes": round(duration, 1),
                     },
                     explanation=(
                         f"Retraits massifs sur {prefix or 'un préfixe'} en {window} min "
-                        f"({row['withdrawals']} retraits, {row['peers']} peers, "
+                        f"({withdrawals} retraits, {peers} peers, "
                         f"contre {baseline} juste avant), puis retour à la normale "
                         f"en {duration:.0f} min."
                     ),
