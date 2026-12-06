@@ -151,6 +151,7 @@ jobs:
       STAGES: ${{ inputs.stages || 'ingest,curate,analytics,detect,precompute,publish' }}
       PRESERVE_CURATION_REFERENCE: ${{ inputs.preserve_curation_reference }}
       COMPARE_CURATION_REFERENCE: ${{ inputs.compare_curation_reference }}
+      ABRIP_RIB_MEASURE_LEGACY: ${{ inputs.rib_measure_legacy }}
     steps:
       - uses: actions/checkout@v7
 
@@ -438,7 +439,6 @@ jobs:
       COMPARE_DETECTION_REFERENCE: ${{ inputs.compare_detection_reference }}
       DETECTION_REFERENCE_REVISION: ${{ inputs.detection_reference_revision }}
       ABRIP_MOAS_DEBUG_PREFIXES: ${{ inputs.moas_debug_prefixes }}
-      ABRIP_RIB_MEASURE_LEGACY: ${{ inputs.rib_measure_legacy }}
     steps:
       - uses: actions/checkout@v7
 
