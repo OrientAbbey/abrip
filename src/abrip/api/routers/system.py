@@ -199,19 +199,51 @@ def warm_overview(data: DataAccess) -> None:
 
 
 def _build_overview(data: DataAccess, days: int) -> Overview:
-    elements = data.table("bgp_elements")
-    bounds = data.query(f"SELECT min(ts) AS a, max(ts) AS b FROM {elements}")[0]
-    end = bounds["b"]
-    # Bornes dérivées du même scan : un second passage sur la table complète
-    # coûtait cher en mode distant.
-    start = end - timedelta(days=days) if end is not None else None
-
-    totals = data.query(
-        f"""SELECT count(DISTINCT prefix) AS prefixes,
-                   count(DISTINCT origin_asn) AS asns
-            FROM {elements} WHERE ts >= ?""",
-        [start],
-    )[0]
+    # O8-like : la table journalière résume déjà les éléments (une ligne par
+    # jour, préfixe et origine). Sur elle, la synthèse ne lit que quelques
+    # centaines de Mo au lieu des dizaines de Go de bgp_elements, qui suffisaient
+    # à dépasser la mémoire d'un hébergeur gratuit.
+    daily = data.optional_table("daily_prefix_origin")
+    if daily is not None:
+        bounds = data.query(f"SELECT min(day) AS a, max(day) AS b FROM {daily}")[0]
+        end = bounds["b"]
+        start = end - timedelta(days=days) if end is not None else None
+        totals = data.query(
+            f"""SELECT count(DISTINCT prefix) AS prefixes,
+                       count(DISTINCT origin_asn) AS asns
+                FROM {daily} WHERE day >= ?""",
+            [start],
+        )[0]
+        top = data.query(
+            f"""SELECT prefix,
+                       sum(announcements) + sum(withdrawals) AS updates,
+                       count(DISTINCT origin_asn) AS origins,
+                       sum(withdrawals) AS withdrawals
+                FROM {daily} WHERE day >= ?
+                GROUP BY 1 ORDER BY updates DESC LIMIT 10""",
+            [start],
+        )
+    else:
+        elements = data.table("bgp_elements")
+        bounds = data.query(f"SELECT min(ts) AS a, max(ts) AS b FROM {elements}")[0]
+        end = bounds["b"]
+        # Bornes dérivées du même scan : un second passage sur la table
+        # complète coûtait cher en mode distant.
+        start = end - timedelta(days=days) if end is not None else None
+        totals = data.query(
+            f"""SELECT count(DISTINCT prefix) AS prefixes,
+                       count(DISTINCT origin_asn) AS asns
+                FROM {elements} WHERE ts >= ?""",
+            [start],
+        )[0]
+        top = data.query(
+            f"""SELECT prefix, count(*) AS updates,
+                       count(DISTINCT origin_asn) AS origins,
+                       sum(CASE WHEN elem_type = 'W' THEN 1 ELSE 0 END) AS withdrawals
+                FROM {elements} WHERE ts >= ? AND elem_type <> 'R'
+                GROUP BY 1 ORDER BY updates DESC LIMIT 10""",
+            [start],
+        )
 
     countries = 0
     if data.exists("ref_asn"):
@@ -246,15 +278,6 @@ def _build_overview(data: DataAccess, days: int) -> Overview:
                 [start],
             )
         }
-
-    top = data.query(
-        f"""SELECT prefix, count(*) AS updates,
-                   count(DISTINCT origin_asn) AS origins,
-                   sum(CASE WHEN elem_type = 'W' THEN 1 ELSE 0 END) AS withdrawals
-            FROM {elements} WHERE ts >= ? AND elem_type <> 'R'
-            GROUP BY 1 ORDER BY updates DESC LIMIT 10""",
-        [start],
-    )
 
     return Overview(
         window_from=str(start) if start else None,
