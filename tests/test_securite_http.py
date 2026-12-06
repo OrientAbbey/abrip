@@ -101,6 +101,19 @@ class TestCleApi:
         assert protege.get("/api/metrics").status_code == 401
         assert protege.get("/api/metrics", headers={"x-api-key": "cle-de-test"}).status_code == 200
 
+    def test_frontend_statique_non_protege(self, tmp_path, monkeypatch):
+        # La page statique doit se charger sans clé : c'est elle qui sert à la
+        # saisir. Seules les routes /api/* (hors santé) sont protégées.
+        (tmp_path / "index.html").write_text("<html></html>", "utf-8")
+        settings = get_settings().model_copy(deep=True)
+        settings.api.api_key = "cle-de-test"
+        settings.api.static_dir = str(tmp_path)
+        monkeypatch.setattr(deps, "get_settings", lambda: settings)
+        client = TestClient(create_app(settings))
+
+        assert client.get("/").status_code == 200
+        assert client.get("/api/openapi.json").status_code == 401
+
     def test_documentation_est_aussi_protegee(self, protege):
         assert protege.get("/api/openapi.json").status_code == 401
         assert (

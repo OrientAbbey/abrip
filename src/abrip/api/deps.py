@@ -238,7 +238,10 @@ _CHEMINS_SANS_CLE = frozenset({"/api/health"})
 
 def verify_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """Clé API optionnelle. Désactivée par défaut, pour ne pas gêner l'usage local."""
-    if request.url.path in _CHEMINS_SANS_CLE:
+    chemin = request.url.path
+    # Seule l'API est protégée : le frontend statique ne contient aucune donnée,
+    # et le protéger empêcherait même de charger la page où saisir la clé.
+    if chemin in _CHEMINS_SANS_CLE or not chemin.startswith("/api"):
         return
     if not api_key_matches(get_settings().api.api_key, x_api_key):
         raise HTTPException(
