@@ -58,17 +58,17 @@ class TestSante:
 
 
 class TestCleApi:
-    def test_cle_configuree_protege_toutes_les_routes(self, monkeypatch):
+    def test_cle_configuree_protege_les_routes_sauf_la_sante(self, monkeypatch):
         settings = get_settings()
         monkeypatch.setattr(settings.api, "api_key", "secret-de-test")
         client = TestClient(create_app())
 
-        assert client.get("/api/health").status_code == 401
+        # La sonde de santé de l'hébergeur (Render) ne peut pas envoyer d'en-tête.
+        assert client.get("/api/health").status_code == 200
         assert client.get("/api/openapi.json").status_code == 401
         assert client.get("/api/docs").status_code == 401
 
-        ok = client.get("/api/health", headers={"X-API-Key": "secret-de-test"})
-        assert ok.status_code == 200
+        assert client.get("/api/health", headers={"X-API-Key": "secret-de-test"}).status_code == 200
         assert (
             client.get("/api/openapi.json", headers={"X-API-Key": "secret-de-test"}).status_code
             == 200

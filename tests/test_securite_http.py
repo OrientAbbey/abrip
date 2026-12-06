@@ -73,16 +73,20 @@ class TestCleApi:
         monkeypatch.setattr(deps, "get_settings", lambda: settings)
         return TestClient(create_app(settings))
 
-    def test_sans_cle_est_refuse(self, protege):
-        assert protege.get("/api/health").status_code == 401
+    def test_sante_accessibles_sans_cle(self, protege):
+        # La sonde de santé de l'hébergeur ne peut pas envoyer d'en-tête.
+        assert protege.get("/api/health").status_code == 200
 
     def test_mauvaise_cle_est_refusee(self, protege):
-        response = protege.get("/api/health", headers={"x-api-key": "mauvaise"})
+        response = protege.get("/api/openapi.json", headers={"x-api-key": "mauvaise"})
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "unauthorized"
 
     def test_bonne_cle_est_acceptee(self, protege):
-        assert protege.get("/api/health", headers={"x-api-key": "cle-de-test"}).status_code == 200
+        assert (
+            protege.get("/api/openapi.json", headers={"x-api-key": "cle-de-test"}).status_code
+            == 200
+        )
 
     def test_metriques_sont_aussi_protegees(self, protege):
         assert protege.get("/api/metrics").status_code == 401

@@ -19,7 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 import duckdb
-from fastapi import Header, HTTPException, status
+from fastapi import Header, HTTPException, Request, status
 
 from abrip.config import Settings, get_settings
 from abrip.logging_conf import get_logger
@@ -227,8 +227,16 @@ def api_key_matches(expected: str | None, provided: str | None) -> bool:
     return hmac.compare_digest(digest(provided), digest(expected))
 
 
-def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
+# Chemins joignables sans clé : la sonde de santé de l'hébergeur (Render,
+# Kubernetes…) ne peut pas envoyer d'en-tête, et `/api/health` n'expose que la
+# présence des couches, jamais une donnée.
+_CHEMINS_SANS_CLE = frozenset({"/api/health"})
+
+
+def verify_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """Clé API optionnelle. Désactivée par défaut, pour ne pas gêner l'usage local."""
+    if request.url.path in _CHEMINS_SANS_CLE:
+        return
     if not api_key_matches(get_settings().api.api_key, x_api_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
