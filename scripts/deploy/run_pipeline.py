@@ -194,7 +194,10 @@ def publier(
             return
         except HfHubHTTPError as exc:
             status = getattr(exc.response, "status_code", None)
-            if status not in {409, 429, 500, 502, 503, 504} or tentative == 3:
+            # 412 = référence parente périmée : un autre job de la matrice a
+            # commité entre notre lecture et notre écriture. Nouvel essai après
+            # relecture de la tête.
+            if status not in {409, 412, 429, 500, 502, 503, 504} or tentative == 3:
                 raise
             print(
                 f"publication: conflit HTTP {status}, nouvelle tentative {tentative + 1}/3",

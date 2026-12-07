@@ -590,6 +590,64 @@ def test_publication_remplace_les_parquet_obsoletes_dans_un_seul_commit(
     ]
 
 
+def test_publication_reessaie_apres_reference_perimee(module, tmp_path, monkeypatch):
+    """412 = un autre job a commité entre la lecture et l'écriture : on réessaie."""
+    root = tmp_path / "data"
+    target = root / "curated" / "bgp_elements" / "date=2026-11-20" / "collector=rrc19"
+    target.mkdir(parents=True)
+    (target / "part-00000.parquet").write_bytes(b"partition")
+    prefix = "curated/bgp_elements/date=2026-11-20/collector=rrc19/"
+    appels = {"create": 0, "repo_info": 0}
+
+    class Operation:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeApi:
+        def __init__(self, token):
+            pass
+
+        def create_repo(self, **kwargs):
+            pass
+
+        def repo_info(self, **kwargs):
+            appels["repo_info"] += 1
+            return types.SimpleNamespace(sha=f"parent-{appels['repo_info']}")
+
+        def list_repo_tree(self, **kwargs):
+            return []
+
+        def create_commit(self, **kwargs):
+            appels["create"] += 1
+            if appels["create"] == 1:
+                erreur = errors.HfHubHTTPError("référence périmée")
+                erreur.response = types.SimpleNamespace(status_code=412)
+                raise erreur
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = FakeApi  # type: ignore[attr-defined]
+    hub.CommitOperationAdd = Operation  # type: ignore[attr-defined]
+    hub.CommitOperationDelete = Operation  # type: ignore[attr-defined]
+    errors = types.ModuleType("huggingface_hub.errors")
+    errors.EntryNotFoundError = type("EntryNotFoundError", (Exception,), {})  # type: ignore[attr-defined]
+    errors.HfHubHTTPError = type("HfHubHTTPError", (Exception,), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+
+    module.publier(
+        root,
+        "compte/abrip-data",
+        "secret-test-token",
+        prive=True,
+        replacement_prefixes=(prefix,),
+    )
+
+    assert appels["create"] == 2
+    # Chaque tentative relit la tête pour repartir d'une référence fraîche.
+    assert appels["repo_info"] == 2
+
+
 def test_publication_refuse_un_prefix_de_suppression_hors_partition(module):
     with pytest.raises(ValueError, match="préfixe"):
         module._validate_replacement_prefix("curated/../manifest.json")
