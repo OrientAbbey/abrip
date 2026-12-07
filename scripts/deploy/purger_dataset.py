@@ -105,6 +105,21 @@ def purger(repo: str, token: str, fichiers: list[tuple[str, int]]) -> int:
     return len(chemins)
 
 
+def recreer(repo: str, token: str, *, prive: bool = True) -> None:
+    """Supprime puis recrée le dépôt vide.
+
+    Le quota de stockage privé compte aussi l'historique des blobs : purger des
+    fichiers ne le libère pas, seule la suppression du dépôt le fait. Opération
+    irréversible, donc réservée à ``--apply`` et à une décision explicite.
+    """
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    api.delete_repo(repo_id=repo, repo_type="dataset", missing_ok=True)
+    api.create_repo(repo_id=repo, repo_type="dataset", private=prive, exist_ok=True)
+    print(f"dépôt recréé vide : {repo} (privé={prive})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
@@ -114,12 +129,26 @@ def main() -> int:
     parser.add_argument("--avant", help="supprimer les partitions date=… antérieures (AAAA-MM-JJ)")
     parser.add_argument("--incidents-jeton", help="ne garder que les incidents de ce run")
     parser.add_argument(
+        "--recreer",
+        action="store_true",
+        help="supprimer puis recréer le dépôt vide (réinitialise l'historique et le quota)",
+    )
+    parser.add_argument("--public", action="store_true", help="recréer en dépôt public")
+    parser.add_argument(
         "--apply", action="store_true", help="supprimer réellement (défaut : simulation)"
     )
     args = parser.parse_args()
     token = os.environ.get("HF_TOKEN")
     if not token:
         parser.error("HF_TOKEN doit être défini")
+
+    if args.recreer:
+        if not args.apply:
+            print(f"Simulation : --recreer supprimerait puis recréerait {args.repo} vide.")
+            print("Attention : tout l'historique et les fichiers actuels seraient perdus.")
+            return 0
+        recreer(_validate_repo(args.repo), token, prive=not args.public)
+        return 0
 
     try:
         repo = _validate_repo(args.repo)
