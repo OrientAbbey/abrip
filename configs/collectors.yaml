@@ -17,12 +17,27 @@ collectors:
     project: routeviews
     location: "Nairobi, KE"
     role: local
-    enabled: false
+    enabled: true
+  - name: route-views.mwix
+    project: routeviews
+    location: "Malawi (MWIX)"
+    role: local
+    enabled: true
+  - name: ixpn.los
+    project: routeviews
+    location: "Lagos, NG (IXPN)"
+    role: local
+    enabled: true
+  - name: decix.jhb
+    project: routeviews
+    location: "Johannesburg, ZA (DE-CIX)"
+    role: local
+    enabled: true
   - name: route-views.gixa
     project: routeviews
     location: "Accra, GH"
     role: local
-    enabled: false
+    enabled: false  # aucun fichier publié au 2026-12-05 vérifié
   - name: rrc19
     project: riperis
     location: "Johannesburg, ZA"
