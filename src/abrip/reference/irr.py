@@ -192,7 +192,8 @@ class RadbWhoisClient:
         self, prefix: str, sources: tuple[str, ...] = ()
     ) -> list[tuple[str, int, str]]:
         """Objets ``route``/``route6`` exacts de ``prefix`` (source ignorée : RADB mirrorise tout)."""
-        return _parse_whois_routes(self._query(f"-T route {prefix}"))
+        type_filter = "route6" if ":" in prefix else "route"
+        return _parse_whois_routes(self._query(f"-T {type_filter} {prefix}"))
 
     def close(self) -> None:
         """Rien à libérer : une connexion par requête."""

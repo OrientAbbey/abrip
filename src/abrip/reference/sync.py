@@ -8,6 +8,7 @@ des faits : écraser le référentiel rendrait toute enquête a posteriori fauss
 from __future__ import annotations
 
 import json
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,24 @@ def _download(url: str, destination: Path, settings: Settings) -> Path:
     return destination
 
 
+def _download_avec_reessai(
+    url: str, destination: Path, settings: Settings, essais: int = 3
+) -> Path:
+    """Télécharge en réessayant : une RIR lente ne doit pas amputer ``ref_asn`` en silence."""
+    for tentative in range(1, essais + 1):
+        try:
+            return _download(url, destination, settings)
+        except Exception as exc:
+            if tentative == essais:
+                raise
+            log.warning(
+                "téléchargement en échec, nouvel essai",
+                extra={"url": url, "tentative": tentative, "error": str(exc)},
+            )
+            time.sleep(2 * tentative)
+    return destination  # inatteignable : la dernière tentative rend ou lève
+
+
 def sync_rir(settings: Settings, snapshot: date) -> int:
     """Construit ``ref_asn`` à partir des fichiers delegated-extended des RIR."""
     staging = settings.reference_dir / "_staging" / snapshot.isoformat()
@@ -51,7 +70,7 @@ def sync_rir(settings: Settings, snapshot: date) -> int:
         if not url:
             continue
         try:
-            files[rir] = _download(url, staging / f"delegated-{rir}.txt", settings)
+            files[rir] = _download_avec_reessai(url, staging / f"delegated-{rir}.txt", settings)
         except Exception as exc:
             log_http_error(log, "source RIR indisponible", exc, rir=rir, url=url)
 
@@ -146,7 +165,7 @@ def sync_irr(settings: Settings, snapshot: date, prefixes: list[str] | None = No
     ``docs/limites-et-remediations.md``.
     """
     if prefixes is None:
-        prefixes = _recent_curated_prefixes(settings)
+        prefixes = _recent_curated_prefixes(settings, limit=settings.enrichment.irr_max_prefixes)
     if not prefixes:
         log.warning("aucun préfixe à interroger sur l'IRR — curer des données d'abord")
         return 0

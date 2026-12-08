@@ -197,6 +197,9 @@ class EnrichmentSettings(BaseModel):
     """
 
     request_timeout: float = 15.0
+    # Nombre de préfixes récents interrogés sur l'IRR (RADB ~0,7 s par requête) :
+    # borne la durée de la synchronisation tout en élargissant la couverture.
+    irr_max_prefixes: int = 2000
 
     # L1 — confirmation par le plan de données (IODA, RIPE Atlas probes).
     dataplane_enabled: bool = True

@@ -9,6 +9,7 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
+from abrip.config import get_settings
 from abrip.models import Relationship, RpkiStatus
 from abrip.reference.history import classify_presence
 from abrip.reference.relationships import (
@@ -116,6 +117,67 @@ class TestClassificationPresence:
         assert classify_presence([], []) == "stable"
 
 
+class TestSynchronisation:
+    def test_telechargement_reessaie_avant_d_echouer(self, tmp_path, monkeypatch):
+        from abrip.reference import sync as sync_module
+
+        appels: list[str] = []
+
+        def _faux(url, destination, settings):
+            appels.append(url)
+            if len(appels) < 3:
+                raise RuntimeError("coupure réseau")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text("ok", encoding="utf-8")
+            return destination
+
+        monkeypatch.setattr(sync_module, "_download", _faux)
+        monkeypatch.setattr(sync_module.time, "sleep", lambda _: None)
+        settings = get_settings().model_copy(deep=True)
+
+        resultat = sync_module._download_avec_reessai(
+            "https://exemple/delegated.txt", tmp_path / "delegated.txt", settings
+        )
+
+        assert resultat.exists()
+        assert len(appels) == 3
+
+    def test_telechargement_echoue_apres_trois_essais(self, tmp_path, monkeypatch):
+        from abrip.reference import sync as sync_module
+
+        appels: list[str] = []
+
+        def _faux(url, destination, settings):
+            appels.append(url)
+            raise RuntimeError("toujours coupé")
+
+        monkeypatch.setattr(sync_module, "_download", _faux)
+        monkeypatch.setattr(sync_module.time, "sleep", lambda _: None)
+        settings = get_settings().model_copy(deep=True)
+
+        with pytest.raises(RuntimeError):
+            sync_module._download_avec_reessai("https://exemple/x", tmp_path / "x", settings)
+        assert len(appels) == 3
+
+    def test_irr_utilise_le_plafond_configure(self, monkeypatch):
+        from datetime import date
+
+        from abrip.reference import sync as sync_module
+
+        vus: dict[str, int] = {}
+
+        def _prefixes(settings, limit=300):
+            vus["limit"] = limit
+            return []
+
+        monkeypatch.setattr(sync_module, "_recent_curated_prefixes", _prefixes)
+        settings = get_settings().model_copy(deep=True)
+        settings.enrichment.irr_max_prefixes = 42
+
+        assert sync_module.sync_irr(settings, date(2026, 12, 8)) == 0
+        assert vus["limit"] == 42
+
+
 class TestRadbWhois:
     def test_parse_des_objets_route(self):
         from abrip.reference.irr import _parse_whois_routes
@@ -146,11 +208,14 @@ class TestRadbWhois:
 
         def _faux(requete: str) -> str:
             requetes.append(requete)
+            if "route6" in requete:
+                return "route6: 2001:db8::/32\norigin: AS37000\nsource: RADB\n"
             return "route: 41.0.0.0/8\norigin: AS37000\nsource: RADB\n"
 
         client = RadbWhoisClient(query=_faux)
         assert client.lookup_routes("41.0.0.0/8") == [("41.0.0.0/8", 37000, "radb")]
-        assert requetes == ["-T route 41.0.0.0/8"]
+        assert client.lookup_routes("2001:db8::/32") == [("2001:db8::/32", 37000, "radb")]
+        assert requetes == ["-T route 41.0.0.0/8", "-T route6 2001:db8::/32"]
 
 
 class TestValleyFree:
