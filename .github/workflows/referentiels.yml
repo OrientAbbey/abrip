@@ -11,6 +11,10 @@ on:
         description: "Sources à synchroniser (ordre important : caida avant peeringdb)"
         required: false
         default: "afrinic,rpki,caida,as2org,irr,peeringdb,anycast"
+      jour_curation:
+        description: "Journée curée à télécharger pour l'IRR (AAAA-MM-JJ ; vide = pas d'IRR)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -46,6 +50,27 @@ jobs:
           curl -fsSL "https://publicdata.caida.org/datasets/as-organizations/$AS_ORG" \
             -o "$ABRIP_DATA_DIR/reference/_staging/as-org/$AS_ORG"
           echo "as-rel=$AS_REL as-org=$AS_ORG"
+
+      - name: Télécharger la journée curée (IRR)
+        # La synchronisation IRR interroge les préfixes annoncés les plus
+        # récents : sans donnée curée, elle ne peut rien interroger.
+        if: inputs.jour_curation != ''
+        env:
+          JOUR: ${{ inputs.jour_curation }}
+        run: |
+          uv run --with "huggingface_hub==2.5.0" python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+
+          snapshot_download(
+              repo_id=os.environ["HF_DATASET_REPO"],
+              repo_type="dataset",
+              local_dir=os.environ["ABRIP_DATA_DIR"],
+              allow_patterns=[f"curated/bgp_elements/date={os.environ['JOUR']}/**"],
+              token=os.environ["HF_TOKEN"],
+          )
+          print(f"curated bgp_elements {os.environ['JOUR']} téléchargé")
+          PY
 
       - name: Synchroniser les référentiels
         run: |
