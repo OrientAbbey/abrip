@@ -72,4 +72,4 @@ demande une nouvelle validation d'équivalence.
 | 2026-12-08 | Audit des sources | 5 points retenus, classés par rapidité |
 | 2026-12-08 | Point 1 | Réessai RIR implémenté et testé |
 | 2026-12-08 | Point 2 | RADB retenu, IPv6 `route6`, plafond configurable et testé |
-| 2026-12-08 | Point 3 | Croisement Cloudflare / rpki-client journalisé, jamais bloquant, testé |
+| 2026-12-08 | Point 3 | Croisement Cloudflare / rpki-client journalisé, jamais bloquant, testé. Mesure CI : 1 044 386 objets communs, 41 seulement Cloudflare, 1 seulement rpki-client (0,004 %) |
