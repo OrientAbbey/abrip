@@ -122,7 +122,7 @@ Plutôt que de dupliquer un « serving dataset », l'API borne sa vue du manifes
 
 ### Synthèse précalculée et rétention (2026-12-08)
 
-- **`analytics/overview_summary`** : la synthèse de l'accueil (compteurs, médiane de visibilité, répartition des événements, top des préfixes instables) est calculée par le pipeline (`abrip analytics overview-summary --day …`, appelée après la détection) et publiée en une table de quelques dizaines de lignes. L'API la lit directement au lieu de relire `metric_visibility` et `events` à chaque appel ; repli sur le calcul en direct si la profondeur demandée n'est pas précalculée.
+- **`analytics/overview_summary`** : la synthèse de l'accueil (compteurs, médiane de visibilité, répartition des événements, top des préfixes instables) est calculée par le pipeline (`abrip analytics overview-summary --day …`, appelée après la détection) et publiée en une table de quelques dizaines de lignes. L'API la lit directement au lieu de relire `metric_visibility` et `events` à chaque appel ; repli sur le calcul en direct si la profondeur demandée n'est pas précalculée. Publiée le 2026-12-08 (run `48047423946`).
 - **Rétention** : le workflow **Purger dataset** tourne aussi chaque dimanche (cron) et supprime les partitions datées de plus de 14 jours (l'API n'en sert que 7). Rappel : l'historique des commits HF n'est pas récupéré automatiquement par cette purge ; le dépôt devra être réinitialisé de loin en loin.
 
 ### Points ouverts (2026-12-06)
