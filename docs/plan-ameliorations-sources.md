@@ -8,7 +8,7 @@ classés par **rapidité d'application** (1 = le plus rapide).
 |---|---|---|---|---|
 | 1 | Réessai des téléchargements RIR (`ref_asn`) | évite un référentiel ASN amputé en silence | faible | fait |
 | 2 | Couverture IRR (plafond de préfixes) | plus d'objets `route` pour le repli RPKI | faible | fait |
-| 3 | Second validateur RPKI | détecte un retard/écart de validation | moyen | à faire |
+| 3 | Second validateur RPKI | détecte un retard/écart de validation | moyen | fait |
 | 4 | Points d'observation africains | meilleure visibilité locale (cœur de mission) | moyen-lent | à faire |
 | 5 | Horodatage RIPE Atlas | verdict de plan de données exact (L1) | élevé | à faire |
 
@@ -42,11 +42,15 @@ RIPE), les requêtes IPv6 passent par `route6`, et le plafond de préfixes
 interrogés est configurable (`enrichment.irr_max_prefixes`, défaut 2 000 au lieu
 de 300 codés en dur).
 
-### 3. Second validateur RPKI
+### 3. Second validateur RPKI - fait
 
-Un seul validateur (Cloudflare) fournit les ROA. Croiser avec un second export
-public et signaler les divergences détecterait un retard de validation. À faire :
-trouver un endpoint public stable, fusionner, journaliser les écarts.
+Un seul validateur (Cloudflare) fournissait les ROA. Le second export retenu est
+celui d'**rpki-client** (`console.rpki-client.org/vrps.json`, public, ~104 Mo,
+1,04 M de VRP, format `asn/prefix/maxLength/ta`). `sync_rpki` télécharge ce
+fichier en best-effort et journalise `comparer_roas` : objets communs, présents
+d'un seul côté, et quelques exemples. Aucun écart ne bloque la synchronisation
+et la table publiée (`ref_roa`) reste celle du validateur principal ; un écart
+supérieur à 10 % des objets communs déclenche un avertissement.
 
 ### 4. Points d'observation africains
 
@@ -68,3 +72,4 @@ demande une nouvelle validation d'équivalence.
 | 2026-12-08 | Audit des sources | 5 points retenus, classés par rapidité |
 | 2026-12-08 | Point 1 | Réessai RIR implémenté et testé |
 | 2026-12-08 | Point 2 | RADB retenu, IPv6 `route6`, plafond configurable et testé |
+| 2026-12-08 | Point 3 | Croisement Cloudflare / rpki-client journalisé, jamais bloquant, testé |

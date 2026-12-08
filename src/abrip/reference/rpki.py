@@ -20,6 +20,7 @@ import json
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
@@ -47,6 +48,32 @@ def parse_roa_payload(payload: dict | list) -> list[RoaEntry]:
 def load_roas(path: Path) -> list[RoaEntry]:
     with path.open(encoding="utf-8") as handle:
         return parse_roa_payload(json.load(handle))
+
+
+def roa_set(entries: list[RoaEntry]) -> set[tuple[str, int, int]]:
+    """Ensemble comparable ``(préfixe, ASN, maxLength)`` d'un export de validateurs."""
+    return {(entry.prefix, int(entry.asn), int(entry.max_len)) for entry in entries}
+
+
+def comparer_roas(
+    primaire: set[tuple[str, int, int]],
+    secondaire: set[tuple[str, int, int]],
+    exemples: int = 5,
+) -> dict[str, Any]:
+    """Écarts entre deux validateurs RPKI, pour diagnostic seulement.
+
+    Un validateur peut avoir quelques minutes de retard sur un ROA publié : un
+    écart isolé n'est pas un bug, un écart massif dans un sens si.
+    """
+    seulement_primaire = sorted(primaire - secondaire)
+    seulement_secondaire = sorted(secondaire - primaire)
+    return {
+        "communs": len(primaire & secondaire),
+        "seulement_primaire": len(seulement_primaire),
+        "seulement_secondaire": len(seulement_secondaire),
+        "exemples_primaire": seulement_primaire[:exemples],
+        "exemples_secondaire": seulement_secondaire[:exemples],
+    }
 
 
 def roas_to_frame(entries: list[RoaEntry], snapshot_date: date | None = None) -> pl.DataFrame:

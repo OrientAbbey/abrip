@@ -117,6 +117,27 @@ class TestClassificationPresence:
         assert classify_presence([], []) == "stable"
 
 
+class TestCroisementRpki:
+    def test_roa_set_depuis_le_format_rpki_client(self):
+        from abrip.reference.rpki import parse_roa_payload, roa_set
+
+        payload = {"roas": [{"asn": 13335, "prefix": "1.0.0.0/24", "maxLength": 24, "ta": "apnic"}]}
+        assert roa_set(parse_roa_payload(payload)) == {("1.0.0.0/24", 13335, 24)}
+
+    def test_comparer_roas(self):
+        from abrip.reference.rpki import comparer_roas
+
+        primaire = {("10.0.0.0/8", 1, 8), ("10.0.0.0/8", 2, 8), ("192.0.2.0/24", 3, 24)}
+        secondaire = {("10.0.0.0/8", 1, 8), ("198.51.100.0/24", 4, 24)}
+
+        rapport = comparer_roas(primaire, secondaire)
+
+        assert rapport["communs"] == 1
+        assert rapport["seulement_primaire"] == 2
+        assert rapport["seulement_secondaire"] == 1
+        assert rapport["exemples_primaire"] == [("10.0.0.0/8", 2, 8), ("192.0.2.0/24", 3, 24)]
+
+
 class TestSynchronisation:
     def test_telechargement_reessaie_avant_d_echouer(self, tmp_path, monkeypatch):
         from abrip.reference import sync as sync_module

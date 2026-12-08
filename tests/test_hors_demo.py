@@ -51,6 +51,7 @@ def _lignes(settings) -> list[dict]:
 class TestSourcesInjoignables:
     def test_telechargement_echoue_journalise_url_et_type(self, environnement, monkeypatch):
         monkeypatch.setattr(httpx.Client, "get", lambda self, url, **kw: _connexion_refusee(url))
+        monkeypatch.setattr(sync.time, "sleep", lambda _: None)
         resultat = CliRunner().invoke(app, ["reference", "sync"])
         assert resultat.exit_code == 1
 
@@ -67,6 +68,7 @@ class TestSourcesInjoignables:
 
     def test_sortie_en_erreur_quand_rien_n_est_synchronise(self, environnement, monkeypatch):
         monkeypatch.setattr(sync, "_download", lambda url, *a, **k: _connexion_refusee(url))
+        monkeypatch.setattr(sync.time, "sleep", lambda _: None)
         resultat = CliRunner().invoke(app, ["reference", "sync"])
         assert resultat.exit_code == 1
         assert "Aucun référentiel synchronisé" in resultat.output

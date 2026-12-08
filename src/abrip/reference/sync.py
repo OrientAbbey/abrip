@@ -23,7 +23,12 @@ from abrip.reference.irr import RadbWhoisClient, RipeDbClient, build_irr_referen
 from abrip.reference.peeringdb import PeeringDbClient, build_relationship_evidence
 from abrip.reference.relationships import parse_as_rel
 from abrip.reference.rir import build_ref_asn
-from abrip.reference.rpki import parse_roa_payload, roas_to_frame
+from abrip.reference.rpki import (
+    comparer_roas,
+    parse_roa_payload,
+    roa_set,
+    roas_to_frame,
+)
 from abrip.storage.catalog import Catalog, RunContext
 from abrip.storage.parquet import write_frame
 
@@ -53,7 +58,13 @@ def _download_avec_reessai(
                 raise
             log.warning(
                 "téléchargement en échec, nouvel essai",
-                extra={"url": url, "tentative": tentative, "error": str(exc)},
+                extra={
+                    "url": url,
+                    "method": "GET",
+                    "error_type": type(exc).__name__,
+                    "tentative": tentative,
+                    "error": str(exc),
+                },
             )
             time.sleep(2 * tentative)
     return destination  # inatteignable : la dernière tentative rend ou lève
@@ -98,6 +109,25 @@ def sync_rpki(settings: Settings, snapshot: date) -> int:
     frame = roas_to_frame(entries, snapshot)
     write_frame(frame, settings.reference_dir / "ref_roa")
     write_frame(frame, settings.reference_dir / "history" / "ref_roa" / f"date={snapshot}")
+
+    # Second validateur (rpki-client) : compare sans jamais faire échouer la
+    # synchronisation ni changer la table publiée.
+    croisement_url = settings.reference.rpki_crosscheck_url
+    if croisement_url:
+        try:
+            second = settings.reference_dir / "_staging" / snapshot.isoformat() / "vrps.json"
+            _download_avec_reessai(croisement_url, second, settings)
+            with second.open(encoding="utf-8") as handle:
+                autres = parse_roa_payload(json.load(handle))
+            rapport = comparer_roas(roa_set(entries), roa_set(autres))
+            log.info("RPKI : croisement des validateurs", extra=rapport)
+            if rapport["seulement_primaire"] > rapport["communs"] * 0.1:
+                log.warning(
+                    "RPKI : écart important entre validateurs",
+                    extra={"seulement_primaire": rapport["seulement_primaire"]},
+                )
+        except Exception as exc:
+            log_http_error(log, "croisement RPKI indisponible", exc, url=croisement_url)
     return frame.height
 
 

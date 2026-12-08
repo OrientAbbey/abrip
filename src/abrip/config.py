@@ -130,6 +130,9 @@ class ReferenceSettings(BaseModel):
     afrinic_delegated_url: str = ""
     rir_delegated_urls: dict[str, str] = Field(default_factory=dict)
     rpki_url: str = ""
+    # Second validateur, pour croiser les ROA et signaler un retard/écart de
+    # validation (rpki-client). Vide = pas de croisement.
+    rpki_crosscheck_url: str = ""
     caida_as_rel_base: str = ""
     caida_as_org_base: str = ""
     extra_african_asns: list[int] = Field(default_factory=list)

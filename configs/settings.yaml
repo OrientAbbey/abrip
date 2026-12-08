@@ -44,6 +44,8 @@ reference:
     apnic: https://ftp.apnic.net/stats/apnic/delegated-apnic-extended-latest
     lacnic: https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest
   rpki_url: https://rpki.cloudflare.com/rpki.json
+  # Second validateur (rpki-client) : croisement de diagnostic, jamais bloquant.
+  rpki_crosscheck_url: https://console.rpki-client.org/vrps.json
   caida_as_rel_base: https://publicdata.caida.org/datasets/as-relationships/serial-2/
   caida_as_org_base: https://publicdata.caida.org/datasets/as-organizations/
   extra_african_asns: []
