@@ -105,6 +105,20 @@ def purger(repo: str, token: str, fichiers: list[tuple[str, int]]) -> int:
     return len(chemins)
 
 
+def rendre_public(repo: str, token: str) -> None:
+    """Bascule le dépôt en public : le stockage public n'a plus de quota strict.
+
+    Les données sont des observations BGP publiques dérivées (carte du dataset
+    en `license: other` avec attributions) ; les MRT bruts ne sont jamais
+    publiés.
+    """
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    api.update_repo_settings(repo_id=repo, repo_type="dataset", private=False)
+    print(f"dépôt désormais public : {repo}")
+
+
 def recreer(repo: str, token: str, *, prive: bool = True) -> None:
     """Supprime puis recrée le dépôt vide.
 
@@ -135,12 +149,24 @@ def main() -> int:
     )
     parser.add_argument("--public", action="store_true", help="recréer en dépôt public")
     parser.add_argument(
+        "--rendre-public",
+        action="store_true",
+        help="basculer le dépôt existant en public (stockage sans quota strict)",
+    )
+    parser.add_argument(
         "--apply", action="store_true", help="supprimer réellement (défaut : simulation)"
     )
     args = parser.parse_args()
     token = os.environ.get("HF_TOKEN")
     if not token:
         parser.error("HF_TOKEN doit être défini")
+
+    if args.rendre_public:
+        if not args.apply:
+            print(f"Simulation : {args.repo} deviendrait public.")
+            return 0
+        rendre_public(_validate_repo(args.repo), token)
+        return 0
 
     if args.recreer:
         if not args.apply:

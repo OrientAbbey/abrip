@@ -31,6 +31,10 @@ on:
         description: "Supprimer puis recréer le dépôt vide (réinitialise l'historique et le quota)"
         type: boolean
         default: false
+      rendre_public:
+        description: "Basculer le dépôt en public (stockage sans quota strict)"
+        type: boolean
+        default: false
       apply:
         description: "Supprimer réellement (sinon simulation)"
         type: boolean
@@ -70,6 +74,7 @@ jobs:
           if [[ -n "$AVANT" ]]; then ARGS+=(--avant "$AVANT"); fi
           if [[ -n "${{ inputs.incidents_jeton }}" ]]; then ARGS+=(--incidents-jeton "${{ inputs.incidents_jeton }}"); fi
           if [[ "${{ inputs.recreer }}" == "true" ]]; then ARGS+=(--recreer); fi
+          if [[ "${{ inputs.rendre_public }}" == "true" ]]; then ARGS+=(--rendre-public); fi
           if [[ "$APPLY" == "true" ]]; then ARGS+=(--apply); fi
           uv run --with "huggingface_hub==2.5.0" python scripts/deploy/purger_dataset.py \
             --repo "$HF_DATASET_REPO" "${ARGS[@]}"
