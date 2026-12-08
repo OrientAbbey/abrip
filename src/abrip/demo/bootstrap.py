@@ -183,7 +183,7 @@ def bootstrap(
     metrics = compute_all(settings, catalog, start, end)
 
     # Le jeu de démonstration porte des ASN et des incidents fictifs :
-    # interroger IODA/RIPE Atlas/Cloudflare Radar à leur sujet n'a jamais de
+    # interroger IODA/Cloudflare Radar à leur sujet n'a jamais de
     # sens, que le réseau soit joignable ou non — on désactive donc cette
     # confirmation pour ce run précis, sans changer le réglage par défaut
     # (activé) utilisé par `abrip detect run` sur de vraies données.

@@ -170,7 +170,7 @@ class EventOut(ApiModel):
     collectors: list[str] = Field(default_factory=list)
     explanation: str = ""
     evidence: dict[str, Any] = Field(default_factory=dict)
-    # L1 — confirmation par le plan de données (IODA, RIPE Atlas, Cloudflare Radar).
+    # L1 — confirmation par le plan de données (IODA, Cloudflare Radar).
     dataplane_verdict: str = "not_attempted"
     dataplane_evidence: dict[str, Any] = Field(default_factory=dict)
 

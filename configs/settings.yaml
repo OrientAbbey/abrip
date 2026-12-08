@@ -74,15 +74,12 @@ enrichment:
   dataplane_enabled: true
   dataplane_min_severity: watch      # ne pas dépenser d'appels réseau sur les `info`
   ioda_base_url: https://api.ioda.inetintel.cc.gatech.edu/v2
-  ripe_atlas_base_url: https://atlas.ripe.net/api/v2
   ioda_outage_threshold: 0.5
-  atlas_connected_floor: 0.6
   peeringdb_base_url: https://www.peeringdb.com/api
   relationship_min_sources_for_critical: 2
   ripedb_base_url: https://rest.db.ripe.net
-  irr_sources: [RADB, RIPE, APNIC, ARIN]
   cloudflare_radar_base_url: https://api.cloudflare.com/client/v4
-  # Jeton optionnel (troisième source de confirmation L1) : laisser vide pour
-  # continuer avec IODA + RIPE Atlas seuls. Ne jamais committer de vrai jeton
+  # Jeton optionnel (seconde source de confirmation L1) : laisser vide pour
+  # continuer avec IODA seul. Ne jamais committer de vrai jeton
   # ici — le passer via la variable d'environnement ABRIP_ENRICHMENT__CLOUDFLARE_RADAR_TOKEN.
   cloudflare_radar_token: null

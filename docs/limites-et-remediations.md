@@ -13,10 +13,11 @@ Les limites de la plateforme viennent de la nature des données BGP, pas de déf
 | Source | Module | Nécessite une clé |
 |---|---|---|
 | IODA (CAIDA / Georgia Tech) | `enrichment.dataplane.IodaClient` | non |
-| RIPE Atlas (ratio de sondes connectées) | `enrichment.dataplane.RipeAtlasClient` | non |
 | Cloudflare Radar (annotations de coupure) | `enrichment.dataplane.CloudflareRadarClient` | oui, gratuite (`ABRIP_ENRICHMENT__CLOUDFLARE_RADAR_TOKEN`) |
 
-`confirm_event()` interroge les trois sources disponibles et rend un verdict `confirmed` / `contradicted` / `inconclusive`. `enrich_events()` est appelée automatiquement après chaque détection (`anomaly.engine._enrich_dataplane`, contrôlé par `enrichment.dataplane_enabled`, activé par défaut) : un événement `critical` contredit par les sources consultées est rétrogradé en `watch`. Sans jeton Cloudflare configuré, les deux premières sources suffisent à faire fonctionner le mécanisme — Cloudflare Radar n'est qu'un renfort optionnel, jamais un prérequis.
+RIPE Atlas a été retiré : son API ne donne que l'état *actuel* des sondes, alors que la confirmation doit porter sur la fenêtre de l'événement (`docs/plan-ameliorations-sources.md`, point 5).
+
+`confirm_event()` interroge les sources disponibles et rend un verdict `confirmed` / `contradicted` / `inconclusive`. `enrich_events()` est appelée automatiquement après chaque détection (`anomaly.engine._enrich_dataplane`, contrôlé par `enrichment.dataplane_enabled`, activé par défaut) : un événement `critical` contredit par les sources consultées est rétrogradé en `watch`. Sans jeton Cloudflare configuré, IODA suffit à faire fonctionner le mécanisme — Cloudflare Radar n'est qu'un renfort optionnel, jamais un prérequis.
 
 Chaque appel réseau échoue en douceur (`inconclusive`, jamais d'exception) : un déploiement sans accès à ces domaines continue de fonctionner normalement.
 

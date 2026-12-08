@@ -628,7 +628,7 @@ def run_detection(
 
 
 def _enrich_dataplane(settings: Settings, events: list[Event]) -> list[Event]:
-    """Confirme les événements ``watch``/``critical`` par IODA et RIPE Atlas (L1).
+    """Confirme les événements ``watch``/``critical`` par IODA et Radar (L1).
 
     Ne lève jamais : une source injoignable (réseau restreint, domaine bloqué)
     laisse simplement les événements concernés en ``inconclusive`` — voir
@@ -638,7 +638,6 @@ def _enrich_dataplane(settings: Settings, events: list[Event]) -> list[Event]:
     from abrip.enrichment.dataplane import (
         CloudflareRadarClient,
         IodaClient,
-        RipeAtlasClient,
         enrich_events,
     )
 
@@ -646,7 +645,6 @@ def _enrich_dataplane(settings: Settings, events: list[Event]) -> list[Event]:
     try:
         with (
             IodaClient(cfg.ioda_base_url, cfg.request_timeout) as ioda,
-            RipeAtlasClient(cfg.ripe_atlas_base_url, cfg.request_timeout) as atlas,
             CloudflareRadarClient(
                 cfg.cloudflare_radar_token, cfg.cloudflare_radar_base_url, cfg.request_timeout
             ) as radar,
@@ -654,11 +652,9 @@ def _enrich_dataplane(settings: Settings, events: list[Event]) -> list[Event]:
             return enrich_events(
                 events,
                 ioda,
-                atlas,
                 radar,
                 min_severity=cfg.dataplane_min_severity,
                 outage_threshold=cfg.ioda_outage_threshold,
-                connected_floor=cfg.atlas_connected_floor,
                 concurrency=cfg.dataplane_concurrency,
                 max_events=cfg.dataplane_max_events,
             )

@@ -6,19 +6,22 @@ la latence, ni de la joignabilité réelle — voir ``docs/adr`` et
 deux sources de mesure indépendantes du contrôle de routage :
 
 - **IODA** (CAIDA / Georgia Tech) : indice de coupure par pays ou par AS,
-  agrégeant BGP, télescope réseau et sondage actif. API publique, sans clé.
-  Schéma de réponse confirmé par le wiki public du projet
-  (``https://github.com/CAIDA/ioda-api/wiki/API-Specification``) :
-  ``{"type":..., "error":..., "data": [...]}``..
-- **RIPE Atlas** : fraction des sondes d'un AS ou d'un pays actuellement
-  connectées (API ``/probes/``, stable depuis des années). Une chute nette de
-  sondes connectées corrobore une coupure réelle, indépendamment de BGP.
+  agrégeant BGP, télescope réseau et sondage actif, **sur la fenêtre de
+  l'événement**. API publique, sans clé. Schéma de réponse confirmé par le wiki
+  public du projet (``https://github.com/CAIDA/ioda-api/wiki/API-Specification``) :
+  ``{"type":..., "error":..., "data": [...]}``.
+- **Cloudflare Radar** : annotations de coupure, également fenêtrées, quand une
+  clé API est fournie.
+
+RIPE Atlas a été retiré : son API ne donne que l'état *actuel* des sondes, et
+comparer un événement passé à une mesure présente peut confirmer ou contredire à
+tort. Voir ``docs/plan-ameliorations-sources.md``.
 
 Chaque appel échoue en douceur : une source indisponible produit un verdict
 ``inconclusive``, jamais une exception qui interromprait la détection. C'est un
 choix de conception assumé — voir ``EnrichmentSettings`` dans ``config.py`` —
 plutôt qu'un mode dégradé optionnel : un déploiement sans accès réseau à ces
-deux domaines continue de fonctionner normalement, simplement sans confirmation.
+domaines continue de fonctionner normalement, simplement sans confirmation.
 """
 
 from __future__ import annotations
@@ -37,9 +40,6 @@ log = get_logger(__name__)
 
 # Seuils de lecture des signaux IODA (0 = coupure totale, 1 = normalité).
 IODA_OUTAGE_THRESHOLD = 0.5
-# En dessous de ce ratio de sondes connectées, RIPE Atlas est jugé confirmer
-# un problème de connectivité plutôt qu'une simple fluctuation normale.
-ATLAS_CONNECTED_FLOOR = 0.6
 
 
 class IodaClient:
@@ -117,78 +117,14 @@ class IodaClient:
         return max(scores) if scores else None
 
 
-class RipeAtlasClient:
-    """Client de l'API RIPE Atlas — probes (``/api/v2/probes/``).
-
-    On s'appuie sur l'état de connexion des sondes plutôt que sur des
-    identifiants de mesure spécifiques : l'API ``/probes/`` est stable et
-    documentée depuis longtemps, alors qu'une mesure « intégrée » donnée peut
-    changer d'identifiant. ``status_name=Connected`` est la valeur officielle
-    de l'API pour une sonde active.
-    """
-
-    def __init__(
-        self,
-        base_url: str = "https://atlas.ripe.net/api/v2",
-        timeout: float = 15.0,
-        transport: httpx.BaseTransport | None = None,
-    ) -> None:
-        self._client = httpx.Client(
-            base_url=base_url,
-            timeout=timeout,
-            transport=transport,
-            headers={"Accept": "application/json"},
-        )
-
-    def close(self) -> None:
-        self._client.close()
-
-    def __enter__(self) -> RipeAtlasClient:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
-    def _count(self, params: dict[str, Any]) -> int | None:
-        try:
-            response = self._client.get("/probes/", params={**params, "page_size": 1})
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            log_http_error(log, "requête RIPE Atlas en échec", exc, params=params)
-            return None
-        try:
-            return int(response.json().get("count", 0))
-        except (ValueError, TypeError):
-            return None
-
-    def connectivity_ratio(
-        self, *, asn: int | None = None, country: str | None = None
-    ) -> float | None:
-        """Part des sondes connectées pour cet AS ou ce pays, ou ``None`` si indéterminable."""
-        base: dict[str, Any] = {}
-        if asn is not None:
-            base["asn_v4"] = asn
-        if country is not None:
-            base["country_code"] = country
-        if not base:
-            return None
-        total = self._count(base)
-        if not total:
-            return None
-        connected = self._count({**base, "status_name": "Connected"})
-        if connected is None:
-            return None
-        return connected / total
-
-
 class CloudflareRadarClient:
     """Client de l'API Cloudflare Radar (``/radar/annotations/outages``).
 
-    Seule des trois sources de ce module à exiger une clé — gratuite, mais à
-    créer (``dashboard.cloudflare.com`` → My Profile → API Tokens). Sans
+    Seule source de ce module à exiger une clé — gratuite, mais à créer
+    (``dashboard.cloudflare.com`` → My Profile → API Tokens). Sans
     ``api_token``, ce client rend systématiquement une liste vide plutôt que
     d'échouer : un déploiement sans clé Cloudflare continue de fonctionner
-    avec IODA et RIPE Atlas seuls, exactement comme le prévoit
+    avec IODA seul, exactement comme le prévoit
     ``docs/limites-et-remediations.md`` (L1).
     """
 
@@ -281,21 +217,19 @@ class DataplaneReport:
 def confirm_event(
     event: Event,
     ioda: IodaClient,
-    atlas: RipeAtlasClient,
     radar: CloudflareRadarClient | None = None,
     outage_threshold: float = IODA_OUTAGE_THRESHOLD,
-    connected_floor: float = ATLAS_CONNECTED_FLOOR,
 ) -> DataplaneReport:
     """Confirme ou contredit un événement de routage par une mesure indépendante.
 
-    Trois sources indépendantes (IODA, RIPE Atlas, Cloudflare Radar) sont
-    consultées quand disponibles ; ``radar`` est optionnel car seule cette
-    troisième source exige une clé API — voir ``CloudflareRadarClient``. Un
-    événement `critical` contredit par les sources consultées est un signal
-    fort que le changement de routage n'a pas eu d'impact perceptible — voir
-    ``anomaly.engine.enrich_with_dataplane`` pour la règle de rétrogradation.
-    Ni confirmation ni contradiction franche ne force le verdict :
-    ``inconclusive`` reste la réponse honnête en l'absence de signal exploitable.
+    Les sources sont consultées **sur la fenêtre de l'événement** (IODA et
+    Radar) ; ``radar`` est optionnel car seule cette source exige une clé API —
+    voir ``CloudflareRadarClient``. Un événement `critical` contredit par les
+    sources consultées est un signal fort que le changement de routage n'a pas eu
+    d'impact perceptible — voir ``anomaly.engine.enrich_with_dataplane`` pour la
+    règle de rétrogradation. Ni confirmation ni contradiction franche ne force le
+    verdict : ``inconclusive`` reste la réponse honnête en l'absence de signal
+    exploitable.
     """
     evidence: dict[str, Any] = {}
     signals: list[bool | None] = []
@@ -306,10 +240,6 @@ def confirm_event(
         if score is not None:
             evidence["ioda_score"] = round(score, 3)
             signals.append(score >= outage_threshold)
-        ratio = atlas.connectivity_ratio(country=entity_code)
-        if ratio is not None:
-            evidence["atlas_connected_ratio"] = round(ratio, 3)
-            signals.append(ratio < connected_floor)
         if radar is not None:
             outage = radar.has_outage(
                 location=entity_code, date_start=event.first_seen, date_end=event.last_seen
@@ -342,11 +272,9 @@ def confirm_event(
 def enrich_events(
     events: list[Event],
     ioda: IodaClient,
-    atlas: RipeAtlasClient,
     radar: CloudflareRadarClient | None = None,
     min_severity: str = "watch",
     outage_threshold: float = IODA_OUTAGE_THRESHOLD,
-    connected_floor: float = ATLAS_CONNECTED_FLOOR,
     concurrency: int = 8,
     max_events: int = 0,
 ) -> list[Event]:
@@ -357,7 +285,7 @@ def enrich_events(
     appel réseau sur un événement déjà ``info`` n'apporterait rien.
 
     Les confirmations sont menées en parallèle (``concurrency``) car chacune
-    coûte jusqu'à trois appels HTTP. ``max_events`` borne le travail total, les
+    coûte plusieurs appels HTTP. ``max_events`` borne le travail total, les
     événements les plus graves étant traités en priorité : au-delà du plafond,
     le verdict reste inconnu au lieu de retarder toute la publication.
     """
@@ -381,9 +309,7 @@ def enrich_events(
 
     def confirmer(index: int) -> tuple[int, DataplaneReport]:
         try:
-            report = confirm_event(
-                events[index], ioda, atlas, radar, outage_threshold, connected_floor
-            )
+            report = confirm_event(events[index], ioda, radar, outage_threshold)
         except Exception as exc:  # une source qui casse ne doit pas arrêter la détection
             log_http_error(log, "confirmation plan de données impossible", exc)
             report = DataplaneReport(DataplaneVerdict.INCONCLUSIVE, {})

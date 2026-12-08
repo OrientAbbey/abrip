@@ -84,7 +84,6 @@ class TestConfigurationCentralisee:
         assert settings.reference.anycast_v4_url.startswith("https://")
         assert settings.reference.anycast_v6_url.startswith("https://")
         assert settings.enrichment.ioda_outage_threshold == 0.5
-        assert settings.enrichment.atlas_connected_floor == 0.6
 
     def test_seuil_moas_anycast_vient_de_detection_yaml(self):
         assert get_settings().detection["detectors"]["moas"]["anycast_overlap_ceiling"] == 0.5
@@ -138,10 +137,8 @@ class TestConfigurationCentralisee:
 
     def test_seuils_d_enrichissement_surchargeables(self, monkeypatch):
         monkeypatch.setenv("ABRIP_ENRICHMENT__IODA_OUTAGE_THRESHOLD", "0.8")
-        monkeypatch.setenv("ABRIP_ENRICHMENT__ATLAS_CONNECTED_FLOOR", "0.4")
         settings = reload_settings()
         assert settings.enrichment.ioda_outage_threshold == 0.8
-        assert settings.enrichment.atlas_connected_floor == 0.4
         # Les autres réglages du bloc gardent leur valeur.
         assert settings.enrichment.request_timeout == 15.0
 

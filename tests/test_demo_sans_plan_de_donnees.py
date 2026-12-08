@@ -1,4 +1,4 @@
-"""La démonstration n'interroge jamais IODA, RIPE Atlas ni Cloudflare Radar.
+"""La démonstration n'interroge jamais IODA ni Cloudflare Radar.
 
 Le jeu de démonstration porte des AS et des incidents fictifs : interroger ces
 sources à leur sujet n'a pas de sens, que le réseau soit joignable ou non
@@ -36,9 +36,6 @@ def test_bootstrap_sans_appel_plan_de_donnees(settings_isolee, monkeypatch):
 
     monkeypatch.setattr(dataplane.IodaClient, "outage_summary", _interdit("ioda.outage_summary"))
     monkeypatch.setattr(dataplane.IodaClient, "worst_score", _interdit("ioda.worst_score"))
-    monkeypatch.setattr(
-        dataplane.RipeAtlasClient, "connectivity_ratio", _interdit("atlas.connectivity_ratio")
-    )
     monkeypatch.setattr(dataplane.CloudflareRadarClient, "outages", _interdit("radar.outages"))
     monkeypatch.setattr(
         dataplane.CloudflareRadarClient, "has_outage", _interdit("radar.has_outage")

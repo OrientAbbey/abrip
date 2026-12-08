@@ -204,10 +204,10 @@ class EnrichmentSettings(BaseModel):
     # borne la durée de la synchronisation tout en élargissant la couverture.
     irr_max_prefixes: int = 2000
 
-    # L1 — confirmation par le plan de données (IODA, RIPE Atlas probes).
+    # L1 — confirmation par le plan de données (IODA, Cloudflare Radar).
     dataplane_enabled: bool = True
     dataplane_min_severity: str = "watch"  # ne pas dépenser d'appels réseau sur des `info`
-    # Confirmation en parallèle : chaque événement éligible coûte jusqu'à trois
+    # Confirmation en parallèle : chaque événement éligible coûte plusieurs
     # appels HTTP. Séquentiel avec un timeout de 15 s, quelques milliers
     # d'événements dépassaient la limite de 6 h d'un job GitHub Actions.
     dataplane_concurrency: int = Field(default=8, ge=1, le=64)
@@ -216,12 +216,8 @@ class EnrichmentSettings(BaseModel):
     # la publication. 0 = pas de plafond.
     dataplane_max_events: int = Field(default=500, ge=0)
     ioda_base_url: str = "https://api.ioda.inetintel.cc.gatech.edu/v2"
-    ripe_atlas_base_url: str = "https://atlas.ripe.net/api/v2"
-    # Seuils de lecture des deux sources (0 = normalité, 1 = coupure totale
-    # pour IODA ; en dessous du plancher, RIPE Atlas est jugé corroborer un
-    # problème plutôt qu'une fluctuation normale).
+    # Seuil de lecture IODA (0 = normalité, 1 = coupure totale).
     ioda_outage_threshold: float = 0.5
-    atlas_connected_floor: float = 0.6
     # Cloudflare Radar : seule source de L1 à exiger une clé. Optionnelle par
     # nature — non configurée, elle se désactive proprement (voir
     # CloudflareRadarClient). Créer un jeton : dashboard.cloudflare.com →

@@ -10,7 +10,7 @@ classés par **rapidité d'application** (1 = le plus rapide).
 | 2 | Couverture IRR (plafond de préfixes) | plus d'objets `route` pour le repli RPKI | faible | fait |
 | 3 | Second validateur RPKI | détecte un retard/écart de validation | moyen | fait |
 | 4 | Points d'observation africains | meilleure visibilité locale (cœur de mission) | moyen-lent | fait (validation) |
-| 5 | Horodatage RIPE Atlas | verdict de plan de données exact (L1) | élevé | à faire |
+| 5 | Horodatage RIPE Atlas | verdict de plan de données exact (L1) | élevé | fait (retrait d'Atlas) |
 
 ## Sources actuelles
 
@@ -23,7 +23,7 @@ classés par **rapidité d'application** (1 = le plus rapide).
 | Anycast | catalogue bgp.tools/anycatch | bonne |
 | MRT | RouteViews, RIPE RIS, PCH (+ broker bgpkit) | canoniques |
 | Temps réel | RIS Live | officielle |
-| Plan de données | IODA, RIPE Atlas, Cloudflare Radar | voir point 5 |
+| Plan de données | IODA, Cloudflare Radar | fenêtrés sur l'événement |
 | IRR | RADB (WHOIS) | meilleure source mesurée |
 
 ## Détail des points
@@ -66,12 +66,15 @@ Disponibilité vérifiée sur `archive.routeviews.org` (updates et RIB au
 La configuration est poussée : le prochain run complet du pipeline les curera et
 les publiera dans le dataset avec les autres collecteurs.
 
-### 5. Horodatage RIPE Atlas
+### 5. Horodatage RIPE Atlas - fait (retrait)
 
-`connectivity_ratio` mesure l'état *actuel* des sondes : le verdict compare un
-passé (l'événement) à un présent (la mesure). Passer par des mesures horodatées
-ou archivées corrigerait la limite L1 documentée. Touche l'enrichissement et
-demande une nouvelle validation d'équivalence.
+`connectivity_ratio` mesurait l'état *actuel* des sondes : le verdict comparait
+un passé (l'événement) à un présent (la mesure), et pouvait donc confirmer ou
+contredire à tort. Aucune source historique fiable et gratuite n'étant
+disponible, RIPE Atlas a été **retiré** : le verdict repose sur IODA (fenêtré sur
+l'événement) et, si une clé est fournie, Cloudflare Radar (fenêtré aussi).
+`RipeAtlasClient`, `ripe_atlas_base_url` et `atlas_connected_floor` sont
+supprimés ; les tests de plan de données sont adaptés.
 
 ## Journal
 
@@ -82,3 +85,4 @@ demande une nouvelle validation d'équivalence.
 | 2026-12-08 | Point 2 | RADB retenu, IPv6 `route6`, plafond configurable et testé |
 | 2026-12-08 | Point 3 | Croisement Cloudflare / rpki-client journalisé, jamais bloquant, testé. Mesure CI : 1 044 386 objets communs, 41 seulement Cloudflare, 1 seulement rpki-client (0,004 %) |
 | 2026-12-08 | Point 4 | IXPN Lagos, MWIX, DE-CIX JHB ajoutés et KIXP activé (GIXA sans données) ; curation réelle validée sur les 4 collecteurs |
+| 2026-12-08 | Point 5 | RIPE Atlas retiré : état actuel incompatible avec la fenêtre de l'événement ; IODA (et Radar si clé) restent seuls décideurs, client et réglages supprimés |
