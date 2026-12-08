@@ -285,6 +285,19 @@ def analytics_precompute(
     console.print(f"Précalcul des préfixes par AS terminé : {result['rows']} lignes")
 
 
+@analytics_app.command("overview-summary")
+def analytics_overview_summary(
+    day: str = typer.Option(..., "--day", help="Dernière journée de la fenêtre"),
+    days: int = typer.Option(7, help="Profondeur de la fenêtre"),
+) -> None:
+    """Précalcule la synthèse de la vue d'ensemble pour une fenêtre."""
+    settings, catalog = _bootstrap_runtime()
+    from abrip.analytics.overview_summary import compute_overview_summary
+
+    rows = compute_overview_summary(settings, catalog, _parse_date(day), days)
+    console.print(f"Synthèse de la vue d'ensemble précalculée : {rows} lignes")
+
+
 # --- détection -------------------------------------------------------------
 @detect_app.command("run")
 def detect_run(

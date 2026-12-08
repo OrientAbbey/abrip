@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from abrip import __version__
 from abrip.api.deps import DataAccess, get_data_access
+from abrip.api.overview import build_overview, overview_from_rows
 from abrip.api.schemas import (
     CollectorInfo,
     CountryCoverage,
@@ -203,12 +204,35 @@ def overview(
     data: DataAccess = Depends(get_data_access),
 ) -> Overview:
     days = int(window.rstrip("d"))
-    return data.cached(f"overview:{days}", lambda: _build_overview(data, days))
+    precalcule = _overview_precalcule(data, days)
+    if precalcule is not None:
+        return precalcule
+    return data.cached(f"overview:{days}", lambda: build_overview(data, days))
+
+
+def _overview_precalcule(data: DataAccess, days: int) -> Overview | None:
+    """Synthèse préparée par le pipeline, si elle correspond à la fenêtre demandée."""
+    if not data.exists("overview_summary"):
+        return None
+    rows = data.query(
+        f"""SELECT window_from, window_to, days, indicator, key, value
+            FROM {data.table("overview_summary")}
+            WHERE days = ?
+            ORDER BY window_to DESC
+            LIMIT 500""",
+        [days],
+    )
+    if not rows:
+        return None
+    dernier = rows[0]["window_to"]
+    return overview_from_rows([row for row in rows if row["window_to"] == dernier])
 
 
 def warm_overview(data: DataAccess) -> None:
     """Remplit le cache de la synthèse par défaut (7 jours) au démarrage."""
-    data.cached("overview:7", lambda: _build_overview(data, 7))
+    if _overview_precalcule(data, 7) is not None:
+        return
+    data.cached("overview:7", lambda: build_overview(data, 7))
 
 
 def _build_overview(data: DataAccess, days: int) -> Overview:

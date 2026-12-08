@@ -328,6 +328,10 @@ def etape_precompute(
     data_dir: Path, jour: str, collecteurs: list[str], **_contexte: object
 ) -> None:
     run("analytics", "precompute", "--day", jour)
+    # Après la détection (les événements du jour existent) : la synthèse de
+    # l'accueil est préparée ici pour que l'API n'ait plus à relire les grosses
+    # tables distantes à chaque appel.
+    run("analytics", "overview-summary", "--day", jour)
 
 
 def etape_publish(

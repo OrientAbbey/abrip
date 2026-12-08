@@ -4,8 +4,16 @@ name: Purger dataset
 # `apply=true` seulement après lecture du rapport de simulation. Le jeton local
 # n'a pas accès au dataset privé, la purge tourne donc en CI.
 on:
+  # Rétention automatique : chaque dimanche, les partitions datées plus
+  # anciennes que RETENTION_DAYS sont supprimées (l'API n'en sert que 7).
+  schedule:
+    - cron: "0 4 * * 0"
   workflow_dispatch:
     inputs:
+      retention_days:
+        description: "Jours conservés (rétention planifiée ; 0 = ignorer)"
+        required: false
+        default: "14"
       couche:
         description: "Couche à vider entièrement (raw = MRT bruts re-téléchargeables)"
         type: choice
@@ -34,7 +42,7 @@ permissions:
 jobs:
   purge:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -47,9 +55,21 @@ jobs:
         run: |
           ARGS=()
           if [[ -n "${{ inputs.couche }}" ]]; then ARGS+=(--couche "${{ inputs.couche }}"); fi
-          if [[ -n "${{ inputs.avant }}" ]]; then ARGS+=(--avant "${{ inputs.avant }}"); fi
+          AVANT="${{ inputs.avant }}"
+          APPLY="${{ inputs.apply }}"
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            # Rétention planifiée : suppression effective, sans confirmation.
+            JOURS="${{ inputs.retention_days }}"
+            JOURS="${JOURS:-14}"
+            if [[ "$JOURS" -gt 0 ]]; then
+              AVANT="$(date -u -d "$JOURS days ago" +%F)"
+              APPLY=true
+              echo "Rétention planifiée : suppression avant $AVANT ($JOURS jours conservés)."
+            fi
+          fi
+          if [[ -n "$AVANT" ]]; then ARGS+=(--avant "$AVANT"); fi
           if [[ -n "${{ inputs.incidents_jeton }}" ]]; then ARGS+=(--incidents-jeton "${{ inputs.incidents_jeton }}"); fi
           if [[ "${{ inputs.recreer }}" == "true" ]]; then ARGS+=(--recreer); fi
-          if [[ "${{ inputs.apply }}" == "true" ]]; then ARGS+=(--apply); fi
+          if [[ "$APPLY" == "true" ]]; then ARGS+=(--apply); fi
           uv run --with "huggingface_hub==2.5.0" python scripts/deploy/purger_dataset.py \
             --repo "$HF_DATASET_REPO" "${ARGS[@]}"

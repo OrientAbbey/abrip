@@ -120,6 +120,11 @@ Sources : [DuckDB HTTP(S)/httpfs](https://duckdb.org/docs/1.4/core_extensions/ht
 
 Plutôt que de dupliquer un « serving dataset », l'API borne sa vue du manifeste : `api.max_days` (Render : `ABRIP_API__MAX_DAYS=7`) ne garde que les 7 derniers jours de partitions datées (le débit HF depuis Render Free est ~2 Mo/s ; 14 jours de table journalière prenaient déjà plusieurs minutes). Aucune donnée n'est recopiée ni republiée, et les pages de détail (`bgp_elements`) restent servies sur cette fenêtre. Le sélecteur de dates reçoit ses bornes à la journée depuis le manifeste (`/api/health`), sans lire de données. Les pages de liste s'appuient sur `daily_prefix_origin` dès qu'elle existe (en distant, le manifeste regénéré fait foi).
 
+### Synthèse précalculée et rétention (2026-12-08)
+
+- **`analytics/overview_summary`** : la synthèse de l'accueil (compteurs, médiane de visibilité, répartition des événements, top des préfixes instables) est calculée par le pipeline (`abrip analytics overview-summary --day …`, appelée après la détection) et publiée en une table de quelques dizaines de lignes. L'API la lit directement au lieu de relire `metric_visibility` et `events` à chaque appel ; repli sur le calcul en direct si la profondeur demandée n'est pas précalculée.
+- **Rétention** : le workflow **Purger dataset** tourne aussi chaque dimanche (cron) et supprime les partitions datées de plus de 14 jours (l'API n'en sert que 7). Rappel : l'historique des commits HF n'est pas récupéré automatiquement par cette purge ; le dépôt devra être réinitialisé de loin en loin.
+
 ### Points ouverts (2026-12-06)
 
 - **Stockage privé HF plein** : la publication échouait (`Private storage limit reached for user …`). Diagnostic : 33 Go de MRT bruts avaient été publiés sous `raw/` (82,7 Go au total). Les 5 736 fichiers bruts ont été supprimés (workflow **Purger dataset**), ramenant le dépôt à 49,7 Go, et une écriture de contrôle a été acceptée. `run_pipeline` n'exclut désormais plus jamais `raw/`. Prévenir la reprise : appliquer une rétention (`--avant`) ou purger les anciens runs d'incidents.
