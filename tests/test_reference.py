@@ -116,6 +116,43 @@ class TestClassificationPresence:
         assert classify_presence([], []) == "stable"
 
 
+class TestRadbWhois:
+    def test_parse_des_objets_route(self):
+        from abrip.reference.irr import _parse_whois_routes
+
+        texte = (
+            "route:      197.155.64.0/22\n"
+            "descr:      example\n"
+            "origin:     AS30844\n"
+            "source:     RADB\n"
+            "\n"
+            "route6:     2001:db8::/32\n"
+            "origin:     AS30844\n"
+            "source:     RIPE\n"
+            "\n"
+            "route:      10.0.0.0/8\n"
+            "descr:      sans origine\n"
+        )
+
+        assert _parse_whois_routes(texte) == [
+            ("197.155.64.0/22", 30844, "radb"),
+            ("2001:db8::/32", 30844, "ripe"),
+        ]
+
+    def test_client_interroge_par_prefixe(self):
+        from abrip.reference.irr import RadbWhoisClient
+
+        requetes: list[str] = []
+
+        def _faux(requete: str) -> str:
+            requetes.append(requete)
+            return "route: 41.0.0.0/8\norigin: AS37000\nsource: RADB\n"
+
+        client = RadbWhoisClient(query=_faux)
+        assert client.lookup_routes("41.0.0.0/8") == [("41.0.0.0/8", 37000, "radb")]
+        assert requetes == ["-T route 41.0.0.0/8"]
+
+
 class TestValleyFree:
     def test_chemin_conforme(self, index):
         # Montée vers un fournisseur puis descente : structure attendue.

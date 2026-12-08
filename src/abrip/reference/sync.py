@@ -18,7 +18,7 @@ from abrip.config import Settings
 from abrip.logging_conf import get_logger, log_http_error
 from abrip.reference.anycast import build_anycast_reference, fetch_anycast_reference
 from abrip.reference.as2org import parse_as2org
-from abrip.reference.irr import RipeDbClient, build_irr_reference
+from abrip.reference.irr import RadbWhoisClient, RipeDbClient, build_irr_reference
 from abrip.reference.peeringdb import PeeringDbClient, build_relationship_evidence
 from abrip.reference.relationships import parse_as_rel
 from abrip.reference.rir import build_ref_asn
@@ -151,10 +151,17 @@ def sync_irr(settings: Settings, snapshot: date, prefixes: list[str] | None = No
         log.warning("aucun préfixe à interroger sur l'IRR — curer des données d'abord")
         return 0
 
-    with RipeDbClient(
-        settings.enrichment.ripedb_base_url, settings.enrichment.request_timeout
-    ) as client:
-        frame = build_irr_reference(client, prefixes, snapshot)
+    try:
+        # RADB (WHOIS) est la source la plus complète ; l'API RIPE reste un
+        # repli si le port 43 est filtré par le réseau.
+        with RadbWhoisClient(timeout=settings.enrichment.request_timeout) as client:
+            frame = build_irr_reference(client, prefixes, snapshot)
+    except OSError as exc:
+        log.warning("WHOIS RADB injoignable, repli sur l'API RIPE", extra={"error": str(exc)})
+        with RipeDbClient(
+            settings.enrichment.ripedb_base_url, settings.enrichment.request_timeout
+        ) as client:
+            frame = build_irr_reference(client, prefixes, snapshot)
 
     if frame.is_empty():
         log.info("IRR : aucun objet route trouvé pour les préfixes interrogés")
