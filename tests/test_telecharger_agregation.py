@@ -33,6 +33,7 @@ def test_motifs_couvrent_le_jour_les_references_et_l_historique():
         "curated/rib_snapshots/date=2026-11-20/collector=*/**",
         "reference/**",
         "analytics/metric_coverage/**",
+        "analytics/metric_visibility/**",
         "analytics/events/*.parquet",
         "analytics/incidents/*.parquet",
     ]

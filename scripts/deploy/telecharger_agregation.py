@@ -42,6 +42,9 @@ def motifs(jour: str) -> list[str]:
         # La détection seule (``stages=detect``) doit conserver le plafond de
         # confiance L2 sans relancer toute l'étape analytics.
         "analytics/metric_coverage/**",
+        # La synthèse de l'accueil (précalculée après la détection) affiche la
+        # médiane de visibilité : sans cette table, la carte reste vide.
+        "analytics/metric_visibility/**",
         "analytics/events/*.parquet",
         "analytics/incidents/*.parquet",
     ]
