@@ -79,16 +79,20 @@ class RipeDbClient:
     def _search(
         self, query: str, type_filter: str, sources: tuple[str, ...]
     ) -> list[dict[str, Any]]:
+        # `source` se répète (source=RIPE&source=RIPE-NONAUTH) : une liste
+        # séparée par des virgules est refusée (400 « Invalid source »).
         try:
             response = self._client.get(
                 "/search.json",
                 params={
                     "query-string": query,
                     "type-filter": type_filter,
-                    "source": ",".join(sources),
                     "flags": "no-referenced",
+                    "source": list(sources),
                 },
             )
+            if response.status_code == 404:
+                return []  # aucun objet pour ce préfixe : résultat normal
             response.raise_for_status()
         except httpx.HTTPError as exc:
             log_http_error(log, "requête RIPE DB en échec", exc, query=query)
