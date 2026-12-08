@@ -38,7 +38,11 @@ from abrip.models import REF_IRR_ROUTE_SCHEMA, IrrStatus
 
 log = get_logger(__name__)
 
-DEFAULT_SOURCES = ("RADB", "RIPE", "APNIC", "ARIN")
+# Sources réellement servies par rest.db.ripe.net : la base RIPE et son miroir
+# non authentifié des objets d'autres registres. Demander RADB, APNIC ou ARIN
+# directement renvoie 400 (source inconnue) et faisait échouer toutes les
+# requêtes de la synchronisation.
+DEFAULT_SOURCES = ("RIPE", "RIPE-NONAUTH")
 
 
 class RipeDbClient:
