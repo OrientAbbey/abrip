@@ -257,11 +257,11 @@ A/B sur rrc19 au 2026-12-05 (même entrée) :
 
 ### 5.2 O6 — cache borné des violations valley-free
 
-- [x] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel : l'agrégation est par `(préfixe, chemin)`, donc une séquence revient sous chaque préfixe ; les logs du prochain run donnent le taux réel (`valley_free_path_cache`).
-- [x] Mettre en place un cache borné par taille ou LRU, indexé par séquence normalisée de chemin : `functools.lru_cache` sur le tuple du chemin, borne `valley_free.path_cache_size` (défaut 100 000, `0` = désactivé).
-- [x] Définir la durée de vie et l'invalidation du cache : un seul appel de détection (l'index de relations est figé pour la fenêtre) ; rien n'est conservé entre runs.
-- [x] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction (`tests/test_detection_valley_free.py` : sans cache = cache large = cache de taille 1, deux chemins distincts non confondus, hits/misses journalisés).
-- [x] Mesurer le taux de réutilisation et le pic mémoire : la borne LRU plafonne la mémoire à `path_cache_size` entrées ; le taux est journalisé à chaque run (`hits`, `misses`, `maxsize`).
+- [x] Confirmer que les mêmes séquences de chemins sont réévaluées dans un run réel : l'agrégation est par `(préfixe, chemin)`, donc une séquence revient sous chaque préfixe.
+- [x] Traiter le coût réel : le premier run avec relations AS publiées a montré que le problème n'était pas la classification répétée mais l'**agrégation** par `(préfixe, chemin)` sur des millions de lignes (OOM Polars à ~15 Go, SIGABRT). Le détecteur classifie désormais les chemins **distincts** (quelques dizaines de milliers) puis n'agrège que les rares chemins fautifs (semi-jointure). Un cache LRU n'est plus nécessaire : chaque chemin est classé une seule fois.
+- [x] Définir la durée de vie : un seul appel de détection (l'index de relations est figé pour la fenêtre) ; rien n'est conservé entre runs.
+- [x] Tester mêmes résultats cache froid/chaud, collisions de clés et éviction (`tests/test_detection_valley_free.py` : résultats identiques quelle que soit la configuration, chemins distincts non confondus, compteurs journalisés).
+- [x] Mesurer le taux de réutilisation et le pic mémoire : le journal donne `distinct_paths` et `violating_paths` à chaque run (`valley_free_paths_classified`) ; la mémoire de la seconde passe est bornée par les seuls chemins fautifs.
 
 ### 5.3 O8 — fusion de `compute_coverage`
 

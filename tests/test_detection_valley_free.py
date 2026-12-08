@@ -80,18 +80,19 @@ def test_cache_ne_change_aucun_evenement():
     assert sans, "le scénario doit produire au moins un incident de fuite"
 
 
-def test_cache_reutilise_les_sequences_repetees(caplog):
+def test_classifie_chaque_chemin_distinct_une_fois(caplog):
     with caplog.at_level(logging.INFO, logger="abrip.anomaly.detectors"):
-        ValleyFreeDetector({"path_cache_size": 10_000}).detect(_contexte(prefixes=50))
+        ValleyFreeDetector({}).detect(_contexte(prefixes=50))
 
-    mesures = [r for r in caplog.records if getattr(r, "event", None) == "valley_free_path_cache"]
+    mesures = [
+        r for r in caplog.records if getattr(r, "event", None) == "valley_free_paths_classified"
+    ]
     assert mesures
     mesure = mesures[0]
-    # Une seule séquence classée (le chemin conforme a moins de 3 AS et est
-    # filtré), réutilisée dans les 50 groupes de préfixes.
-    assert mesure.misses == 1
-    assert mesure.hits == 49
-    assert mesure.maxsize == 10_000
+    # Une seule séquence distincte (le chemin conforme a moins de 3 AS et est
+    # filtré) est classée, quel que soit le nombre de préfixes qui la portent.
+    assert mesure.distinct_paths == 1
+    assert mesure.violating_paths == 1
 
 
 def test_cache_ne_confond_pas_deux_chemins_distincts():

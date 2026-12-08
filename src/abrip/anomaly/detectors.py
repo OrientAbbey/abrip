@@ -12,7 +12,6 @@ import os
 import shutil
 import tempfile
 from datetime import timedelta
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -638,23 +637,48 @@ class ValleyFreeDetector(Detector):
         if context.relationships is None or len(context.relationships) == 0:
             return []
         min_peers = int(self.config.get("min_peers", 2))
-
-        # O6 : un même chemin apparaît sous de nombreux préfixes (chaque peer en
-        # voit une variante, mais les séquences se répètent). On mémoïse la
-        # classification par séquence normalisée, bornée en taille (LRU).
-        # Durée de vie : un seul appel de détection. L'index de relations est
-        # figé pour la fenêtre, et rien n'est conservé entre runs sans
-        # versionnement des règles.
-        cache_size = max(0, int(self.config.get("path_cache_size", 100_000)))
         relations = context.relationships
 
-        def classify(path: tuple[int, ...]) -> int | None:
-            return valley_free_violation(list(path), relations)
+        base = context.elements.filter(
+            (pl.col("elem_type") == "A") & (pl.col("as_path_len") >= 3)
+        ).select(["prefix", "as_path_dedup", "peer_asn", "collector", "ts"])
 
-        position_of = lru_cache(maxsize=cache_size)(classify) if cache_size else classify
+        # Première passe : classifier chaque chemin **distinct** (quelques
+        # dizaines de milliers), pas chaque couple (préfixe, chemin) (des
+        # millions). L'agrégation complète ne porte ensuite que sur les rares
+        # chemins fautifs, ce qui évite le dépassement mémoire observé en
+        # production une fois les relations AS disponibles.
+        chemins = (
+            base.select(pl.col("as_path_dedup").alias("chemin"))
+            .unique()
+            .collect(engine="streaming")
+            .get_column("chemin")
+            .to_list()
+        )
+        positions: dict[tuple[int, ...], int] = {}
+        for chemin in chemins:
+            position = valley_free_violation(list(chemin), relations)
+            if position is not None:
+                positions[tuple(chemin)] = position
+        log.info(
+            "valley_free: chemins distincts=%d fautifs=%d",
+            len(chemins),
+            len(positions),
+            extra={
+                "event": "valley_free_paths_classified",
+                "distinct_paths": len(chemins),
+                "violating_paths": len(positions),
+            },
+        )
+        if not positions:
+            return []
 
+        fautifs = pl.DataFrame(
+            {"as_path_dedup": [list(chemin) for chemin in positions]},
+            schema={"as_path_dedup": base.collect_schema()["as_path_dedup"]},
+        )
         frame = (
-            context.elements.filter((pl.col("elem_type") == "A") & (pl.col("as_path_len") >= 3))
+            base.join(fautifs.lazy(), on="as_path_dedup", how="semi")
             .with_columns(
                 pl.col("as_path_dedup").cast(pl.List(pl.Utf8)).list.join(" ").alias("path_str")
             )
@@ -675,9 +699,7 @@ class ValleyFreeDetector(Detector):
         grouped: dict[tuple[str, int], dict[str, Any]] = {}
         for row in frame.iter_rows(named=True):
             path = [int(a) for a in row["path_str"].split() if a.isdigit()]
-            position = position_of(tuple(path))
-            if position is None:
-                continue
+            position = positions[tuple(path)]
             key = (row["prefix"], path[position])
             bucket = grouped.setdefault(
                 key,
@@ -695,22 +717,6 @@ class ValleyFreeDetector(Detector):
             bucket["collectors"].update(row["collectors"])
             bucket["first_seen"] = min(bucket["first_seen"], row["first_seen"])
             bucket["last_seen"] = max(bucket["last_seen"], row["last_seen"])
-
-        if cache_size:
-            info = position_of.cache_info()  # type: ignore[attr-defined]
-            log.info(
-                "valley_free: cache de chemins hits=%d misses=%d taux=%.2f borne=%d",
-                info.hits,
-                info.misses,
-                info.hits / (info.hits + info.misses) if info.hits + info.misses else 0.0,
-                cache_size,
-                extra={
-                    "event": "valley_free_path_cache",
-                    "hits": info.hits,
-                    "misses": info.misses,
-                    "maxsize": cache_size,
-                },
-            )
 
         events: list[Event] = []
         min_sources_critical = int(self.config.get("min_sources_for_critical", 2))
