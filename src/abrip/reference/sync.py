@@ -120,7 +120,14 @@ def sync_rpki(settings: Settings, snapshot: date) -> int:
             with second.open(encoding="utf-8") as handle:
                 autres = parse_roa_payload(json.load(handle))
             rapport = comparer_roas(roa_set(entries), roa_set(autres))
-            log.info("RPKI : croisement des validateurs", extra=rapport)
+            log.info(
+                "RPKI : croisement des validateurs communs=%d seulement_primaire=%d "
+                "seulement_secondaire=%d",
+                rapport["communs"],
+                rapport["seulement_primaire"],
+                rapport["seulement_secondaire"],
+                extra=rapport,
+            )
             if rapport["seulement_primaire"] > rapport["communs"] * 0.1:
                 log.warning(
                     "RPKI : écart important entre validateurs",
