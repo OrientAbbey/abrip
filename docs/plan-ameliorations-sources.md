@@ -9,7 +9,7 @@ classés par **rapidité d'application** (1 = le plus rapide).
 | 1 | Réessai des téléchargements RIR (`ref_asn`) | évite un référentiel ASN amputé en silence | faible | fait |
 | 2 | Couverture IRR (plafond de préfixes) | plus d'objets `route` pour le repli RPKI | faible | fait |
 | 3 | Second validateur RPKI | détecte un retard/écart de validation | moyen | fait |
-| 4 | Points d'observation africains | meilleure visibilité locale (cœur de mission) | moyen-lent | à faire |
+| 4 | Points d'observation africains | meilleure visibilité locale (cœur de mission) | moyen-lent | fait (validation) |
 | 5 | Horodatage RIPE Atlas | verdict de plan de données exact (L1) | élevé | à faire |
 
 ## Sources actuelles
@@ -52,11 +52,19 @@ d'un seul côté, et quelques exemples. Aucun écart ne bloque la synchronisatio
 et la table publiée (`ref_roa`) reste celle du validateur principal ; un écart
 supérieur à 10 % des objets communs déclenche un avertissement.
 
-### 4. Points d'observation africains
+### 4. Points d'observation africains - fait (validation)
 
-Ajouter des collecteurs africains (RouteViews/RIS/PCH) améliore la visibilité
-locale. La configuration existe déjà ; le travail est de vérifier ce qui est
-réellement publié en amont, puis de valider une journée.
+Disponibilité vérifiée sur `archive.routeviews.org` (updates et RIB au
+2026-12-05) puis curation réelle validée collecteur par collecteur (run
+`48143849578`) :
+
+- `route-views.kixp` (Nairobi, activé), `route-views.mwix` (Malawi, 53 s),
+  `ixpn.los` (Lagos, 10 min), `decix.jhb` (Johannesburg, 9 min), 13 min pour
+  KIXP ;
+- `route-views.gixa` reste désactivé : aucun fichier publié au 2026-12-05.
+
+La configuration est poussée : le prochain run complet du pipeline les curera et
+les publiera dans le dataset avec les autres collecteurs.
 
 ### 5. Horodatage RIPE Atlas
 
@@ -73,3 +81,4 @@ demande une nouvelle validation d'équivalence.
 | 2026-12-08 | Point 1 | Réessai RIR implémenté et testé |
 | 2026-12-08 | Point 2 | RADB retenu, IPv6 `route6`, plafond configurable et testé |
 | 2026-12-08 | Point 3 | Croisement Cloudflare / rpki-client journalisé, jamais bloquant, testé. Mesure CI : 1 044 386 objets communs, 41 seulement Cloudflare, 1 seulement rpki-client (0,004 %) |
+| 2026-12-08 | Point 4 | IXPN Lagos, MWIX, DE-CIX JHB ajoutés et KIXP activé (GIXA sans données) ; curation réelle validée sur les 4 collecteurs |
