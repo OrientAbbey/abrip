@@ -132,6 +132,14 @@ class DataAccess:
         base = self._roots[root_name] / pattern.split("/")[0]
         return base.exists() and any(base.rglob("*.parquet"))
 
+    def manifest_paths(self, table: str) -> list[str]:
+        """Chemins des fichiers d'une table (manifeste en distant, disque local sinon)."""
+        if self.remote_base is not None:
+            return list(self._manifest.get(table, [])) if self._manifest else []
+        root_name, pattern = TABLES[table]
+        base = self._roots[root_name] / pattern.split("/")[0]
+        return [str(path) for path in sorted(base.rglob("*.parquet"))]
+
     def partition_values(self, table: str, key: str) -> set[str]:
         """Retourne les valeurs d'une partition Hive (par ex. ``date=...``)."""
         if table not in TABLES:

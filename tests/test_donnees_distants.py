@@ -98,6 +98,23 @@ def test_mode_local_reste_identique():
     assert data.table("bgp_elements").startswith("read_parquet('")
 
 
+def test_resumer_collecteurs_depuis_le_manifeste():
+    from abrip.api.routers.system import resumer_collecteurs
+
+    stats = resumer_collecteurs(
+        [
+            f"{BASE}/curated/bgp_elements/date=2026-12-04/collector=rrc19/part.parquet",
+            f"{BASE}/curated/bgp_elements/date=2026-12-05/collector=rrc19/part.parquet",
+            f"{BASE}/curated/bgp_elements/date=2026-12-05/collector=rrc00/part.parquet",
+            f"{BASE}/analytics/events/part.parquet",
+        ]
+    )
+
+    assert stats["rrc19"] == {"files": 2, "last": "2026-12-05"}
+    assert stats["rrc00"] == {"files": 1, "last": "2026-12-05"}
+    assert len(stats) == 2
+
+
 def test_limiter_manifeste_a_la_fenetre_recente():
     from abrip.api.deps import limiter_manifeste
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -173,11 +174,29 @@ def quality(data: DataAccess = Depends(get_data_access)) -> DataQuality:
     )
 
 
+def resumer_collecteurs(chemins: list[str]) -> dict[str, dict]:
+    """Fichiers et dernière date par collecteur, à partir des chemins du manifeste."""
+    stats: dict[str, dict] = {}
+    for chemin in chemins:
+        collecteur = re.search(r"collector=([^/]+)", chemin)
+        if not collecteur:
+            continue
+        entree = stats.setdefault(collecteur.group(1), {"files": 0, "last": None})
+        entree["files"] += 1
+        jour = re.search(r"date=(\d{4}-\d{2}-\d{2})", chemin)
+        if jour and (entree["last"] is None or jour.group(1) > entree["last"]):
+            entree["last"] = jour.group(1)
+    return stats
+
+
 @router.get("/meta/collectors", response_model=list[CollectorInfo], summary="Collecteurs suivis")
-def collectors() -> list[CollectorInfo]:
+def collectors(data: DataAccess = Depends(get_data_access)) -> list[CollectorInfo]:
     settings = get_settings()
     stats: dict[str, dict] = {}
-    if settings.catalog_path.exists():
+    if data.remote_base is not None:
+        # Pas de catalogue local sur le service : compter depuis le manifeste.
+        stats = resumer_collecteurs(data.manifest_paths("bgp_elements"))
+    elif settings.catalog_path.exists():
         coverage = Catalog(settings.catalog_path, read_only=True).coverage()
         for row in coverage["ingestion"]:
             entry = stats.setdefault(row["collector"], {"files": 0, "last": None})
