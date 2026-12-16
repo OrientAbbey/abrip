@@ -23,7 +23,9 @@ def file_url(base_url: str, path: str) -> str:
 def load_manifest(base_url: str, token: str | None = None) -> dict[str, list[str]]:
     """Récupère `{"tables": {"<table>": ["chemin/relatif.parquet", ...]}}`."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    with httpx.Client(timeout=30.0) as client:
+    # Hugging Face répond 307 vers son cache de résolution : sans suivi des
+    # redirections, chaque requête de l'API échouait en 500.
+    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         response = client.get(file_url(base_url, MANIFEST_NAME), headers=headers)
         response.raise_for_status()
         payload = response.json()
