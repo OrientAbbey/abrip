@@ -315,7 +315,7 @@ jobs:
 
       - name: Conserver le rapport de comparaison
         if: ${{ always() && inputs.compare_curation_reference }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: curation-comparison-${{ env.JOUR }}-${{ env.COLLECTEUR }}
           path: ${{ runner.temp }}/curation-reference/comparison.json
@@ -357,7 +357,7 @@ jobs:
 
       - name: Conserver les partitions curées de référence
         if: ${{ success() && inputs.preserve_curation_reference && contains(env.STAGES, 'curate') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: curation-reference-${{ env.JOUR }}-${{ env.COLLECTEUR }}
           path: |
@@ -525,7 +525,7 @@ jobs:
         # L'archive du job peut manquer après annulation ou OOM. Cet artefact
         # garde les marqueurs de sous-étapes et les relevés mémoire du moniteur.
         if: ${{ always() && contains(env.STAGES, 'analytics') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: analytics-logs-${{ matrix.day }}
           path: |
@@ -549,7 +549,7 @@ jobs:
 
       - name: "2/4b Conserver les logs de détection"
         if: ${{ always() && contains(env.STAGES, 'detect') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: detection-logs-${{ matrix.day }}
           path: |
@@ -584,7 +584,7 @@ jobs:
 
       - name: "2/4e Conserver le rapport de comparaison détection"
         if: ${{ always() && inputs.compare_detection_reference }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: detection-comparison-${{ matrix.day }}
           path: ${{ runner.temp }}/detection-reference/comparison.json
